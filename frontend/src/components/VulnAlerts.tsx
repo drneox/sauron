@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
-import { Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
+import { Download, Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { VulnAlert, VulnAlertFeed, VulnHost } from '../types/report'
 import { fmtShort, td, th } from './assetTable'
+import { downloadCsv } from './ui'
 
 const COLLAPSED = 5
 
@@ -55,6 +56,73 @@ export function useVulnAlerts() {
     check: (cveId: string, step: 'prepare' | 'approve' | 'reject' | 'run', body?: object) =>
       act(() => axios.post(`/api/vuln-alerts/${cveId}/check/${step}`, body)),
   }
+}
+
+/** A cell that starts with = + - @ would run as a formula when the CSV is opened
+ *  in a spreadsheet; titles come from public feeds and hosts from scans. */
+const safeCell = (v: string | number | null | undefined) => {
+  if (typeof v !== 'string') return v
+  const flat = v.replace(/\s+/g, ' ').trim()  // one row per line in any editor
+  return /^[=+\-@]/.test(flat) ? `'${flat}` : flat
+}
+
+const today = () => new Date().toISOString().slice(0, 10)
+
+/** One row per alert and exposed host (an alert with no host still gets a row). */
+function exportAlerts(
+  t: (key: string) => string, alerts: VulnAlert[], company: string | null, filename: string,
+) {
+  const headers = [
+    t('vulnAlerts.csv.cve'), t('vulnAlerts.csv.title'), t('vulnAlerts.csv.cvss'), t('vulnAlerts.csv.exploited'),
+    t('vulnAlerts.csv.epss'), t('vulnAlerts.csv.published'), t('vulnAlerts.csv.summary'),
+    t('assets.col.host'), t('assets.col.company'), t('assets.col.technology'), t('assets.col.version'),
+    t('vulnAlerts.status'), t('vulnAlerts.csv.notAffected'),
+    t('vulnAlerts.csv.checkResult'), t('vulnAlerts.csv.checkDetail'), t('vulnAlerts.csv.checkedAt'),
+  ]
+  const rows: (string | number | null | undefined)[][] = []
+  for (const a of alerts) {
+    const base = [
+      a.cve_id, a.title, a.cvss, a.kev ? t('vulnAlerts.csv.yes') : t('vulnAlerts.csv.no'),
+      a.epss, a.published?.slice(0, 10), a.summary,
+    ]
+    const hosts = hostsOf(a, company)
+    const tail = (h?: VulnHost) => [
+      h?.check ? t(`vulnAlerts.check.result.${h.check.status}`) : '', h?.check?.detail ?? '', h?.check?.at?.slice(0, 10) ?? '',
+    ]
+    if (hosts.length === 0) {
+      rows.push([...base, '', '', '', '', '', a.not_affected, ...tail()].map(safeCell))
+    }
+    for (const h of hosts) {
+      rows.push([
+        ...base, h.host, h.company, h.tech, h.version ?? '', t(`vulnAlerts.statusLabel.${h.status}`),
+        a.not_affected, ...tail(h),
+      ].map(safeCell))
+    }
+  }
+  downloadCsv(filename, headers, rows)
+}
+
+/** The approved template as a file, with the comment a pentester needs to rerun it. */
+function downloadTemplate(alert: VulnAlert) {
+  const c = alert.check
+  const text = [
+    `# Sauron ASM — read-only detection check for ${alert.cve_id} (${alert.title})`,
+    `# Source: ${c.source === 'official' ? 'official nuclei template' : 'AI-written, human-approved'}` +
+      (c.approved_by ? ` — approved by ${c.approved_by}` : ''),
+    c.hash ? `# sha256 of the template below: ${c.hash}` : '',
+    '# GET/HEAD only, no attack payload. "Not matched" does not mean the host is safe.',
+    '# Run: nuclei -t <this file> -u https://host',
+    '',
+    c.template,
+  ].filter((l, i) => l !== '' || i > 4).join('\n')
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/yaml;charset=utf-8' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `sauron-verify-${alert.cve_id.toLowerCase()}.yaml`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
 }
 
 export const hostsOf = (alert: VulnAlert, company: string | null): VulnHost[] =>
@@ -132,6 +200,15 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }:
                 : t('vulnAlerts.never')}
           </div>
         </div>
+        <button
+          onClick={() => exportAlerts(t, alerts, company, `sauron-vuln-alerts-${today()}.csv`)}
+          disabled={alerts.length === 0}
+          title={t('vulnAlerts.exportAllTitle')}
+          className="btn-secondary disabled:opacity-50"
+        >
+          <Download className="w-3.5 h-3.5" />
+          {t('vulnAlerts.exportCsv')}
+        </button>
         {!readOnly && (
           <>
             <form onSubmit={add} className="flex items-center gap-1.5">
@@ -250,6 +327,15 @@ function CheckBlock({ alert, vulns, readOnly }: {
           <pre className="mt-1 max-h-48 overflow-auto rounded bg-dark-900 p-2 text-[11px] leading-snug">{c.template}</pre>
         </>
       )}
+      {c.status === 'approved' && c.template && (
+        <div className="flex flex-wrap items-center gap-2 mt-2">
+          <button onClick={() => downloadTemplate(alert)} className="btn-secondary">
+            <Download className="w-3.5 h-3.5" />
+            {t('vulnAlerts.check.download')}
+          </button>
+          <span className="text-[11px] text-dark-500 font-mono">{t('vulnAlerts.check.downloadHint')}</span>
+        </div>
+      )}
       {!readOnly && !c.running && (
         <div className="flex flex-wrap gap-2 mt-2">
           {['none', 'rejected', 'unavailable'].includes(c.status) && (
@@ -299,6 +385,14 @@ export function VulnAlertFocus({ alert, company, onClear, vulns, readOnly }: {
         <span className="text-sm font-semibold text-dark-100 flex-1">
           {t('vulnAlerts.filtering', { cve: alert.cve_id })} — {alert.title}
         </span>
+        <button
+          onClick={() => exportAlerts(t, [alert], company, `sauron-${alert.cve_id.toLowerCase()}-hosts-${today()}.csv`)}
+          title={t('vulnAlerts.exportFocusTitle')}
+          className="btn-secondary"
+        >
+          <Download className="w-3.5 h-3.5" />
+          {t('vulnAlerts.exportCsv')}
+        </button>
         <button onClick={onClear} className="btn-secondary">
           <X className="w-3.5 h-3.5" />
           {t('vulnAlerts.clear')}
