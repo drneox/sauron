@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -121,6 +122,100 @@ def leaks_of(http: httpx.Client, email: str) -> dict | None:
         "first": dates[0] if dates else None,
         "last": dates[-1] if dates else None,
     }
+
+
+# ── On-demand lookup of one email (the operator pressed "view") ───────────────
+# Reads the leaked records themselves, so it is never called from a scan and its
+# result is never stored: the caller shows it and drops it.
+LOOKUP_RECORDS = 5               # records opened per email
+LOOKUP_READ_BYTES = 8 * 1024 * 1024   # bytes scanned per record (files can be 100 MB)
+LOOKUP_LINES = 5                 # matching lines kept per record
+LOOKUP_LINE_CHARS = 300
+_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}$")
+
+
+def _matching_lines(chunks, email: str) -> list[dict]:
+    """Lines of a record that contain exactly `email`, with the secret split off
+    only when it is glued to the address by : ; or | (the combo-list format).
+
+    The address must stand alone: `bana@x.com` or `ana@x.com.br` are other
+    people, and `ana@x.com Ana Perez` or a CSV row is not a credential."""
+    boundary = r"(?<![\w.%+\-])" + re.escape(email) + r"(?![\w\-])(?!\.\w)"
+    anywhere = re.compile(boundary, re.IGNORECASE)
+    with_secret = re.compile(boundary + r"[:;|](.+)$", re.IGNORECASE)
+    needle = email.lower().encode()
+    found: list[dict] = []
+    seen: set[str] = set()
+
+    def take(raw: bytes) -> bool:
+        """True once enough lines were collected."""
+        if needle not in raw.lower():
+            return False
+        text = raw.decode("utf-8", errors="replace").strip()[:LOOKUP_LINE_CHARS]
+        if not anyhere_match(text) or text in seen:
+            return False
+        seen.add(text)
+        m = with_secret.search(text)
+        secret = m.group(1).strip() if m else None
+        found.append({"line": text, "secret": secret or None})
+        return len(found) >= LOOKUP_LINES
+
+    def anyhere_match(text: str) -> bool:
+        return anywhere.search(text) is not None
+
+    tail = b""
+    for chunk in chunks:
+        *lines, tail = (tail + chunk).split(b"\n")
+        for raw in lines:
+            if take(raw):
+                return found
+    take(tail)  # a last line with no trailing newline
+    return found
+
+
+def _read_lines(http: httpx.Client, record: dict, email: str) -> list[dict]:
+    params = {"type": 0, "storageid": record.get("storageid"), "bucket": record.get("bucket")}
+    with http.stream("GET", f"{base_url()}/file/read", params=params, headers={"x-key": api_key()}) as resp:
+        if resp.status_code != 200:
+            return []
+        def chunks():
+            read = 0
+            for part in resp.iter_bytes(64 * 1024):
+                read += len(part)
+                yield part
+                if read >= LOOKUP_READ_BYTES:
+                    return
+        return _matching_lines(chunks(), email)
+
+
+def lookup(email: str) -> dict[str, Any]:
+    """{status, records:[{source, name, date, lines:[{line, secret}]}]}; never raises."""
+    email = (email or "").strip()
+    if not _EMAIL_RE.match(email):
+        return {"status": "error", "error": "invalid_term"}
+    if not api_key():
+        return {"status": "not_configured"}
+    try:
+        with httpx.Client(timeout=30, follow_redirects=True) as http:
+            start = _call(http, "POST", "/intelligent/search", json={
+                "term": email, "buckets": [], "lookuplevel": 0, "maxresults": LOOKUP_RECORDS, "timeout": 5,
+                "datefrom": "", "dateto": "", "sort": 4, "media": 0, "terminate": []})
+            found = _poll(http, "/intelligent/search/result", start["id"], SEARCH_DEADLINE, "records")
+            records = []
+            for rec in found[:LOOKUP_RECORDS]:
+                lines = _read_lines(http, rec, email) if rec.get("storageid") else []
+                records.append({
+                    "source": rec.get("bucket"),
+                    "name": str(rec.get("name") or "")[:120],
+                    "date": str(rec.get("date") or "")[:10] or None,
+                    "lines": lines,
+                })
+            return {"status": "ok", "found": len(found), "records": records}
+    except IntelXError as e:
+        return {"status": "error", "error": str(e)}
+    except (httpx.HTTPError, KeyError, ValueError) as e:
+        logger.warning(f"[intelx] lookup failed: {type(e).__name__}")
+        return {"status": "error", "error": "request_failed"}
 
 
 def run(domain: str) -> dict[str, Any]:
