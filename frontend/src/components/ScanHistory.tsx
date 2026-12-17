@@ -3,6 +3,7 @@ import axios from 'axios'
 import { useTranslation } from 'react-i18next'
 import { ScanReport, ScanKind } from '../types/report'
 import { Radar, Play, Square, RotateCcw } from 'lucide-react'
+import { Pager } from './ui'
 
 interface ScanSummary {
   scan_id: string
@@ -25,22 +26,41 @@ interface Props {
   readOnly?: boolean
 }
 
+const PAGE_SIZE = 25
+
 const STATUS_KEYS = ['completed', 'running', 'queued', 'interrupted', 'failed'] as const
 
 export default function ScanHistory({ onViewReport, onScanStarted, readOnly = false }: Props) {
   const { t } = useTranslation()
   const [scans, setScans] = useState<ScanSummary[]>([])
+  const [page, setPage] = useState(1)
+  const [total, setTotal] = useState(0)
+  // null until the first answer, so a slow or failed load is not shown as "no scans"
+  const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState('')
   const [busyId, setBusyId] = useState<string | null>(null)
   // Stop requested from here: the server keeps the scan "running" until its current modules end
   const [stopRequested, setStopRequested] = useState<Set<string>>(new Set())
 
   const load = useCallback(async () => {
     try {
-      // backend returns newest first already
-      const { data } = await axios.get('/api/scans')
-      setScans(data)
-    } catch { /* ignore */ }
-  }, [])
+      // One page at a time (newest first, in-flight scans on top); the total comes in a header
+      const res = await axios.get('/api/scans', {
+        params: { limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE },
+      })
+      const count = Number(res.headers['x-total-count'])
+      const last = Math.max(1, Math.ceil((Number.isFinite(count) ? count : res.data.length) / PAGE_SIZE))
+      if (page > last) { setPage(last); return }  // the list shrank under the current page
+      setScans(res.data)
+      setTotal(Number.isFinite(count) ? count : res.data.length)
+      setLoadError('')
+      setLoaded(true)
+    } catch (err) {
+      setLoadError(axios.isAxiosError(err)
+        ? (err.response ? `${err.response.status} ${err.response.statusText}`.trim() : err.message)
+        : String(err))
+    }
+  }, [page])
 
   useEffect(() => {
     load()
@@ -89,9 +109,23 @@ export default function ScanHistory({ onViewReport, onScanStarted, readOnly = fa
 
   return (
     <div className="max-w-4xl mx-auto space-y-4">
-      <h2 className="text-xl font-semibold tracking-tight text-dark-100">{t('history.title')}</h2>
-      {scans.length === 0 ? (
-        <div className="card text-center text-dark-500 py-12">{t('history.empty')}</div>
+      <div className="flex items-center gap-3">
+        <h2 className="text-xl font-semibold tracking-tight text-dark-100 flex-1">
+          {t('history.title')}
+          {total > 0 && <span className="text-dark-500 text-sm font-normal"> ({total})</span>}
+        </h2>
+        <Pager page={page} total={total} onPage={setPage} pageSize={PAGE_SIZE} />
+      </div>
+      {loadError && (
+        <div className="card border-red-200 bg-red-50 text-red-700 text-sm flex items-center gap-3">
+          <span className="flex-1">{t('history.loadError', { error: loadError })}</span>
+          <button onClick={load} className="btn-secondary">{t('history.retry')}</button>
+        </div>
+      )}
+      {!loaded && !loadError ? (
+        <div className="card text-center text-dark-500 py-12">{t('history.loading')}</div>
+      ) : scans.length === 0 ? (
+        !loadError && <div className="card text-center text-dark-500 py-12">{t('history.empty')}</div>
       ) : (
         <div className="space-y-2">
           {scans.map((s) => {
@@ -172,6 +206,11 @@ export default function ScanHistory({ onViewReport, onScanStarted, readOnly = fa
               </div>
             )
           })}
+        </div>
+      )}
+      {scans.length > 0 && (
+        <div className="flex justify-end">
+          <Pager page={page} total={total} onPage={setPage} pageSize={PAGE_SIZE} />
         </div>
       )}
     </div>
