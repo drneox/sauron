@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { BreachResult } from '../../types/report'
 import { SectionCard, FindingsList, Pager, PAGE_SIZE, downloadCsv } from '../ui'
 import ModuleErrorNote, { isModuleError } from './ModuleErrorNote'
+import IntelxReveal from '../IntelxReveal'
 import clsx from 'clsx'
 import { Download, Skull } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -128,7 +129,8 @@ export default function BreachSection({ data }: { data: BreachResult }) {
           {leakedEmails.length > 0 && (
             <div className="space-y-1">
               {leakedEmails.map((r) => (
-                <div key={r.email} className="flex flex-wrap items-center gap-2 bg-white/60 rounded px-2 py-1.5 text-xs">
+                <div key={r.email} className="bg-white/60 rounded px-2 py-1.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-red-700 flex-1 truncate min-w-[180px]">{r.email}</span>
                   <span className="text-orange-600 font-semibold">{t('report.breach.records', { count: r.records })}</span>
                   {r.first && (
@@ -139,6 +141,8 @@ export default function BreachSection({ data }: { data: BreachResult }) {
                   {(r.sources ?? []).slice(0, 3).map((s) => (
                     <span key={s} className="text-[10px] font-mono bg-dark-800 border border-dark-700 text-dark-400 px-1.5 py-0.5 rounded">{s}</span>
                   ))}
+                  </div>
+                  <div className="mt-1"><IntelxReveal email={r.email} /></div>
                 </div>
               ))}
             </div>
