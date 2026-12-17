@@ -9,6 +9,8 @@ Sources used (all free / no API key required unless noted):
   - LeakCheck public API (no key needed, limited) — domain + per-email combolist names
   - Hunter.io domain search (requires HUNTER_API_KEY env var, optional)
   - grep.app — public code mentions
+  - IntelX (requires INTELX_API_KEY; switched on/off and capped in Settings) —
+    the domain's emails and which of them appear in leak / paste sources
   - HudsonRock Cavalier OSINT API — free info-stealer / botnet combolist lookup per email
   - BreachDirectory public API — combolist names per email
 """
@@ -19,6 +21,8 @@ import logging
 import os
 import re
 from typing import Any
+
+from modules import intelx as intelx_module
 
 logger = logging.getLogger(__name__)
 
@@ -297,12 +301,13 @@ def run(domain: str) -> dict[str, Any]:
     leakcheck = _leakcheck_domain(domain)
     hunter = _hunter_email_finder(domain)
     paste = _check_pastebin_mentions(domain)
+    intelx = intelx_module.run(domain)
 
     breach_count = len(hibp.get("breaches", []))
     combo_count = combo.get("combo_count", 0)
 
     # Merge all discovered emails, deduplicated
-    all_emails: set[str] = set(crt_emails)
+    all_emails: set[str] = set(crt_emails) | set(intelx.get("emails", []))
     for e in hunter.get("emails", []):
         if e.get("email"):
             all_emails.add(e["email"].lower())
@@ -332,6 +337,18 @@ def run(domain: str) -> dict[str, Any]:
         findings.append(
             f"LeakCheck: {leakcheck['found']} records found across {src_str}"
         )
+
+    leaked = intelx.get("leaked", [])
+    if leaked:
+        if risk == "low":
+            risk = "high"
+        total = sum(r["records"] for r in leaked)
+        findings.append(
+            f"IntelX: {len(leaked)} of {intelx['searched']} email address(es) checked appear in "
+            f"leak or paste sources ({total} record(s))"
+        )
+    if intelx.get("error"):
+        findings.append(f"IntelX lookup incomplete: {intelx['error']}")
 
     if combo_count > 0:
         if risk == "low":
@@ -377,6 +394,16 @@ def run(domain: str) -> dict[str, Any]:
             "fields": leakcheck.get("fields", []),
             "error": leakcheck.get("error"),
         },
+        "intelx": {
+            "checked": intelx.get("checked", False),
+            "emails": len(intelx.get("emails", [])),
+            "searched": intelx.get("searched", 0),
+            "truncated": intelx.get("truncated", False),
+            "leaked": leaked,
+            "note": intelx.get("note"),
+            "error": intelx.get("error"),
+        },
+        "leaked_emails": [r["email"] for r in leaked],
         "public_code_mentions": paste.get("public_code_mentions", 0),
         "hibp_checked": hibp.get("checked", False),
         "hibp_note": hibp.get("note"),
