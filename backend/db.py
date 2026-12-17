@@ -118,6 +118,9 @@ class Asset(Model):
     # subdomain|ip|endpoint|technology|admin_panel|exposed_file|port|app|neighbor
     type = fields.CharField(max_length=32)
     value = fields.CharField(max_length=1024)
+    # Host a technology/endpoint/exposed_file/admin_panel was observed on (the
+    # apex or a subdomain); "" for types whose value already names the host.
+    host = fields.CharField(max_length=255, default="")
     metadata = fields.JSONField(null=True)
     first_seen_scan_id = fields.CharField(max_length=36)
     last_seen_scan_id = fields.CharField(max_length=36)
@@ -126,7 +129,7 @@ class Asset(Model):
 
     class Meta:
         table = "assets"
-        unique_together = (("domain", "type", "value"),)
+        unique_together = (("domain", "type", "value", "host"),)
 
 
 class Finding(Model):
@@ -168,6 +171,57 @@ class Finding(Model):
     class Meta:
         table = "findings"
         unique_together = (("domain", "fingerprint"),)
+
+
+class VulnAlert(Model):
+    """A critical or exploited CVE whose product matches the inventory (see
+    vuln_alerts). Affected hosts are computed on read, never stored."""
+    id = fields.IntField(pk=True)
+    cve_id = fields.CharField(max_length=24, unique=True)
+    title = fields.CharField(max_length=255, default="")
+    description = fields.TextField(default="")
+    summary = fields.TextField(default="")      # AI, Spanish
+    conditions = fields.TextField(default="")
+    mitigation = fields.TextField(default="")
+    ai_model = fields.CharField(max_length=64, null=True)
+    cvss = fields.FloatField(null=True)
+    epss = fields.FloatField(null=True)
+    kev = fields.BooleanField(default=False)
+    kev_added = fields.CharField(max_length=10, null=True)
+    published = fields.DatetimeField(null=True)
+    # [{tech, comparable, product, default, versions}]
+    affected = fields.JSONField(default=list)
+    manual = fields.BooleanField(default=False)
+    dismissed = fields.BooleanField(default=False)
+    # Read-only verification (modules/vuln_verify): a nuclei template that a
+    # person approves before it touches any host.
+    check_status = fields.CharField(max_length=16, default="none")  # none|pending|approved|rejected|unavailable
+    check_source = fields.CharField(max_length=16, null=True)        # official|ai
+    check_template = fields.TextField(default="")
+    check_hash = fields.CharField(max_length=64, null=True)          # sha256 of check_template
+    check_note = fields.TextField(default="")                        # why there is none
+    check_by = fields.CharField(max_length=255, null=True)           # who approved
+    check_at = fields.DatetimeField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "vuln_alerts"
+
+
+class VulnCheckResult(Model):
+    """Outcome of an approved check on one host. "not_confirmed" is not "safe"."""
+    id = fields.IntField(pk=True)
+    alert = fields.ForeignKeyField("models.VulnAlert", related_name="results", on_delete=fields.CASCADE)
+    host = fields.CharField(max_length=255)
+    status = fields.CharField(max_length=16)  # confirmed|not_confirmed|inconclusive
+    detail = fields.TextField(default="")
+    template_hash = fields.CharField(max_length=64, null=True)
+    checked_at = fields.DatetimeField()
+
+    class Meta:
+        table = "vuln_check_results"
+        unique_together = (("alert", "host"),)
 
 
 class AssetHistory(Model):

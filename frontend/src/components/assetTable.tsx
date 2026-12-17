@@ -182,7 +182,8 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
 }) {
   const { t } = useTranslation()
   const q = search.trim().toLowerCase()
-  const match = (a: AssetRow) => !q || a.value.toLowerCase().includes(q)
+  const match = (a: AssetRow & { host?: string | null }) =>
+    !q || a.value.toLowerCase().includes(q) || !!a.host?.toLowerCase().includes(q)
   const extraCol = showCompany ? 1 : 0
 
   // Optimistic confirmations of official app developers (per domain id)
@@ -359,7 +360,7 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
           <tr>
             <th className={th}>{t('assets.col.path')}</th>
             <CompanyTh show={showCompany} />
-            <th className={th}>{t('assets.col.domain')}</th>
+            <th className={th}>{t('assets.col.host')}</th>
             <th className={th}>{t('assets.col.source')}</th>
             <th className={th}>{t('assets.col.firstSeen')}</th>
             <th className={th}>{t('assets.col.lastSeen')}</th>
@@ -367,10 +368,10 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
         </thead>
         <tbody className="divide-y divide-dark-800">
           {rows.length === 0 ? emptyRow(5 + extraCol) : rows.map((a) => (
-            <tr key={`${a.company ?? ''}:${a.domain}${a.value}`} className="hover:bg-dark-800/40">
-              <LinkValueCell asset={a} href={pathUrl(a.domain, a.value)} />
+            <tr key={`${a.company ?? ''}:${a.domain}:${a.host ?? ''}:${a.value}`} className="hover:bg-dark-800/40">
+              <LinkValueCell asset={a} href={pathUrl(a.host || a.domain, a.value)} />
               <CompanyCell asset={a} show={showCompany} />
-              <td className={td}>{a.domain}</td>
+              <td className={td}>{a.host || a.domain}</td>
               <td className={td}>
                 <SourceChip source={a.source} className="text-[11px] px-2 py-0.5 rounded-full font-medium border bg-purple-50 text-purple-700 border-purple-200" />
               </td>
@@ -392,14 +393,14 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
             <th className={th}>{t('assets.col.category')}</th>
             <th className={th}>{t('assets.col.version')}</th>
             <CompanyTh show={showCompany} />
-            <th className={th}>{t('assets.col.domain')}</th>
+            <th className={th}>{t('assets.col.host')}</th>
             <th className={th}>{t('assets.col.firstSeen')}</th>
             <th className={th}>{t('assets.col.lastSeen')}</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-dark-800">
           {rows.length === 0 ? emptyRow(6 + extraCol) : rows.map((a) => (
-            <tr key={`${a.company ?? ''}:${a.domain}:${a.value}`} className="hover:bg-dark-800/40">
+            <tr key={`${a.company ?? ''}:${a.domain}:${a.host ?? ''}:${a.value}`} className="hover:bg-dark-800/40">
               <ValueCell asset={a} />
               <td className={td}>
                 <span className="text-[11px] px-2 py-0.5 rounded-full font-medium border bg-cyan-50 text-cyan-700 border-cyan-200">
@@ -408,7 +409,7 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
               </td>
               <td className={`${td} font-mono text-xs`}>{a.version ?? <span className="text-dark-600">—</span>}</td>
               <CompanyCell asset={a} show={showCompany} />
-              <td className={td}>{a.domain}</td>
+              <td className={td}>{a.host || a.domain}</td>
               <SeenCells asset={a} />
             </tr>
           ))}
@@ -425,7 +426,7 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
           <tr>
             <th className={th}>{t('assets.col.url')}</th>
             <CompanyTh show={showCompany} />
-            <th className={th}>{t('assets.col.domain')}</th>
+            <th className={th}>{t('assets.col.host')}</th>
             <th className={th}>{t('assets.col.http')}</th>
             <th className={th}>{t('assets.col.firstSeen')}</th>
             <th className={th}>{t('assets.col.lastSeen')}</th>
@@ -433,10 +434,10 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
         </thead>
         <tbody className="divide-y divide-dark-800">
           {rows.length === 0 ? emptyRow(5 + extraCol) : rows.map((a) => (
-            <tr key={`${a.company ?? ''}:${a.value}`} className="hover:bg-dark-800/40">
+            <tr key={`${a.company ?? ''}:${a.domain}:${a.host ?? ''}:${a.value}`} className="hover:bg-dark-800/40">
               <LinkValueCell asset={a} href={a.value} />
               <CompanyCell asset={a} show={showCompany} />
-              <td className={td}>{a.domain}</td>
+              <td className={td}>{a.host || a.domain}</td>
               <td className={clsx(td, httpStatusColor(a.http_status))}>{a.http_status ?? '—'}</td>
               <SeenCells asset={a} />
             </tr>
@@ -596,7 +597,7 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
         <tr>
           <th className={th}>{t('assets.col.path')}</th>
           <CompanyTh show={showCompany} />
-          <th className={th}>{t('assets.col.domain')}</th>
+          <th className={th}>{t('assets.col.host')}</th>
           <th className={th}>{t('assets.col.risk')}</th>
           <th className={th}>{t('assets.col.firstSeen')}</th>
           <th className={th}>{t('assets.col.lastSeen')}</th>
@@ -604,10 +605,10 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
       </thead>
       <tbody className="divide-y divide-dark-800">
         {rows.length === 0 ? emptyRow(5 + extraCol) : rows.map((a) => (
-          <tr key={`${a.company ?? ''}:${a.domain}${a.value}`} className="hover:bg-dark-800/40">
-            <LinkValueCell asset={a} href={pathUrl(a.domain, a.value)} />
+          <tr key={`${a.company ?? ''}:${a.domain}:${a.host ?? ''}:${a.value}`} className="hover:bg-dark-800/40">
+            <LinkValueCell asset={a} href={pathUrl(a.host || a.domain, a.value)} />
             <CompanyCell asset={a} show={showCompany} />
-            <td className={td}>{a.domain}</td>
+            <td className={td}>{a.host || a.domain}</td>
             <td className={td}><RiskBadge risk={a.risk} /></td>
             <SeenCells asset={a} />
           </tr>

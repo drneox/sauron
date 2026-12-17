@@ -29,6 +29,7 @@ import {
   td,
 } from './assetTable'
 import { HostTable, HostFilter, TaggedHost } from './hostTable'
+import { VulnAlertFocus, VulnAlertPanel, hostsOf, useVulnAlerts } from './VulnAlerts'
 import { downloadFromApi, LinkifyText, RiskBadge } from './ui'
 import AddAppModal from './AddAppModal'
 import AttackSurfaceGraph, { type IpGroup } from './AttackSurfaceGraph'
@@ -588,6 +589,9 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
 
   // Compare mode (aggregated across companies)
   const [compareMode, setCompareMode] = useState(false)
+  // Alert picked in the vulnerability panel: narrows the host list to its hosts
+  const vulns = useVulnAlerts()
+  const [vulnCve, setVulnCve] = useState<string | null>(null)
   const isoDay = (d: Date) => d.toISOString().slice(0, 10)
   const daysAgo = (n: number) => isoDay(new Date(Date.now() - n * 86_400_000))
   const [fromDate, setFromDate] = useState(daysAgo(7))
@@ -718,14 +722,21 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   const scopedHosts = activeDomain ? filterHostsByDomain(companyHosts, activeDomain) : companyHosts
   // A node belongs to the scope it was picked in: changing company/domain drops it
   useEffect(() => { setNodeFocus(null) }, [companyFilter, activeDomain])
+  const vulnFocus = vulns.feed?.alerts.find((a) => a.cve_id === vulnCve) ?? null
+  const vulnKeys = vulnFocus
+    ? new Set(hostsOf(vulnFocus, selectedCompany?.name ?? null).map((h) => `${h.company}|${h.host.toLowerCase()}`))
+    : null
   // The map keeps drawing the scope (not the focused subset), so other nodes stay clickable
-  const visibleHosts = nodeFocus
+  const focusedHosts = nodeFocus
     ? scopedHosts.filter((h) => {
         if (nodeFocus.kind === 'host') return h.value === nodeFocus.value && h.company === nodeFocus.company
         const wanted = nodeFocus.kind === 'ipset' ? nodeFocus.values ?? [] : [nodeFocus.value]
         return h.kind === 'ip' ? wanted.includes(h.value) : (h.ips ?? []).some((ip) => wanted.includes(ip))
       })
     : scopedHosts
+  const visibleHosts = vulnKeys
+    ? focusedHosts.filter((h) => vulnKeys.has(`${h.company}|${h.value.toLowerCase()}`))
+    : focusedHosts
   // The host table sits below the map, often off-screen: bring it into view after a node click
   const hostsCardRef = useRef<HTMLDivElement | null>(null)
   const revealHosts = () => {
@@ -765,6 +776,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   }
   // "Clear filters" on the map: everything a node click can have set
   const clearFilters = () => {
+    setVulnCve(null)
     setNodeFocus(null)
     setDomainSel(null)
     if (!locked) setCompanyFilter('')
@@ -775,6 +787,17 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
     revealHosts()
   }
   const isHostView = HOST_FILTERS.has(category)
+  const selectVuln = (cveId: string | null) => {
+    setVulnCve(cveId)
+    if (!cveId) return
+    setNodeFocus(null)
+    setDomainSel(null)
+    setSearch('')
+    setCategory('hosts')
+    revealHosts()
+  }
+  // Other asset tables are not filtered by the alert: leaving the host list drops it
+  useEffect(() => { if (!HOST_FILTERS.has(category)) setVulnCve(null) }, [category])
   const filteredCompanies = selectedCompany ? [selectedCompany] : companies
 
   const visibleTotal =
@@ -1156,6 +1179,14 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
         />
       )}
 
+      <VulnAlertPanel
+        vulns={vulns}
+        company={selectedCompany?.name ?? null}
+        selected={vulnCve}
+        onSelect={selectVuln}
+        readOnly={readOnly}
+      />
+
       {compareMode && (
         <div className="card space-y-4">
           <div className="flex flex-wrap items-end gap-3">  <h3 className="text-[15px] font-semibold tracking-tight text-dark-100 flex-1 min-w-[120px]">
@@ -1333,7 +1364,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
             />
           )}
 
-          {totalAssets === 0 && visibleHosts.length === 0 && category !== 'companies' && category !== 'domains' ? (
+          {totalAssets === 0 && visibleHosts.length === 0 && !vulnFocus && category !== 'companies' && category !== 'domains' ? (
             <div className="card text-center text-dark-500 py-12 text-sm">
               {t('dashboard.noAssets')}
             </div>
@@ -1374,6 +1405,9 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                   </button>
                 )}
               </div>
+              {vulnFocus && (
+                <VulnAlertFocus alert={vulnFocus} company={selectedCompany?.name ?? null} onClear={() => setVulnCve(null)} vulns={vulns} readOnly={readOnly} />
+              )}
               <div className="overflow-x-auto -mx-4 px-4">
                 {category === 'companies' ? (
                   <CompaniesTable companies={filteredCompanies} search={search} onOpenCompany={onOpenCompany} />

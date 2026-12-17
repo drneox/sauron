@@ -67,6 +67,7 @@ With `AUTH_ENABLED=true` and zero users, the first visit offers **bootstrap**: c
 | `PROXY_ENABLED` / `PROXY_FILE` / `PROXY_GATEWAY` | Outbound IP rotation |
 | `NOTIFY_WEBHOOK_URL` / `NOTIFY_ON` / `DASHBOARD_URL` | Delta notifications |
 | `SECURITYTRAILS_API_KEY` / `OTX_API_KEY` / `HIBP_API_KEY` / `HUNTER_API_KEY` / `GITHUB_TOKEN` | Optional discovery sources |
+| `INTELX_API_KEY` / `INTELX_API_URL` | Optional. IntelX: domain emails and which of them appear in leaks/pastes (breach report). On/off and email cap in Settings; free keys need `INTELX_API_URL=https://free.intelx.io` |
 
 See [`.env.example`](.env.example) for the full annotated list.
 

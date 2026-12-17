@@ -383,6 +383,16 @@ export interface HunterEmail {
   sources: string[]
 }
 
+export interface IntelxLeak {
+  email: string
+  records: number
+  kinds: ('leak' | 'paste' | 'other')[]
+  sources: string[]
+  names: string[]
+  first: string | null
+  last: string | null
+}
+
 export interface BreachResult {
   status: string
   breaches: BreachEntry[]
@@ -404,6 +414,16 @@ export interface BreachResult {
     fields: string[]
     error?: string
   }
+  intelx?: {
+    checked: boolean
+    emails: number          // emails IntelX knows for the domain
+    searched: number        // how many of them were looked up
+    truncated: boolean      // more emails than the Settings cap
+    leaked: IntelxLeak[]
+    note?: string | null
+    error?: string | null
+  }
+  leaked_emails?: string[]
   public_code_mentions: number
   hibp_checked: boolean
   combo_samples: string[]
@@ -792,6 +812,8 @@ export interface AssetBase {
   first_seen: string
   last_seen: string
   is_new: boolean
+  /** Host a technology, path, file or panel was observed on. */
+  host?: string | null
 }
 
 export interface SubdomainAsset extends AssetBase {
@@ -953,12 +975,72 @@ export interface CompanyAssets {
   }
 }
 
+// GET /api/vuln-alerts
+export interface VulnHost {
+  host: string
+  company: string
+  company_id: number | null
+  tech: string
+  version: string | null
+  status: 'affected' | 'verify'
+  check?: {
+    status: 'confirmed' | 'not_confirmed' | 'inconclusive'
+    detail: string
+    stale: boolean
+    at: string
+  } | null
+}
+
+export interface VulnCheck {
+  status: 'none' | 'pending' | 'approved' | 'rejected' | 'unavailable'
+  source: 'official' | 'ai' | null
+  note: string
+  template: string
+  hash: string | null
+  approved_by: string | null
+  approved_at: string | null
+  running: 'queued' | 'running' | null
+}
+
+export interface VulnAlert {
+  cve_id: string
+  title: string
+  summary: string
+  ai: boolean
+  conditions: string
+  mitigation: string
+  cvss: number | null
+  epss: number | null
+  kev: boolean
+  published: string | null
+  manual: boolean
+  products: string[]
+  hosts: VulnHost[]
+  not_affected: number
+  check: VulnCheck
+}
+
+export interface VulnAlertFeed {
+  running: boolean
+  queued: boolean
+  verify_enabled: boolean
+  verifying: boolean
+  last_run_at: string | null
+  errors: string[]
+  interval_hours: number
+  alerts: VulnAlert[]
+}
+
 // GET/PUT /api/settings
 export interface AppSettings {
   enabled_modules: Record<string, boolean>
   agent_default_steps: number
   default_interval_hours: number
   audit_retention_days: number
+  vuln_feed_interval_hours?: number
+  vuln_verify_enabled?: boolean
+  intelx_enabled?: boolean
+  intelx_max_emails?: number
   chain_eval_enabled?: boolean
   chain_eval_max_targets?: number
   chain_eval_fuzz?: boolean
@@ -982,6 +1064,7 @@ export interface AppSettings {
   proxy: { enabled: boolean; pool_size: number }
   notify: { configured: boolean }
   leakcheck: { configured: boolean }
+  intelx?: { configured: boolean }
 }
 
 // Scan diff vs previous scan of the same domain

@@ -35,9 +35,9 @@ class IpModuleSubsetTests(unittest.TestCase):
         result = {"kind": "host", "domain": "8.8.4.4", "modules": {
             "ports": {"ip": "8.8.4.4", "open_ports": [{"port": 443, "service": "HTTPS"}]}}}
         wanted = main._extract_asset_candidates(dom, result)
-        self.assertNotIn(("subdomain", "8.8.4.4"), wanted)
-        self.assertIn(("port", "8.8.4.4:443"), wanted)
-        self.assertTrue(wanted[("ip", "8.8.4.4")]["ports_scanned"])
+        self.assertNotIn(("subdomain", "8.8.4.4", ""), wanted)
+        self.assertIn(("port", "8.8.4.4:443", ""), wanted)
+        self.assertTrue(wanted[("ip", "8.8.4.4", "")]["ports_scanned"])
 
 
 if __name__ == "__main__":
