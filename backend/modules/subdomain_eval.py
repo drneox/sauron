@@ -65,6 +65,8 @@ def run(domain: str, targets: list[str], fuzz: bool = True) -> dict[str, Any]:
             try:
                 r = mod.run(target)
                 entry[label] = {"risk": r.get("risk", "low"), "findings": (r.get("findings") or [])[:5]}
+                # What the asset inventory files under this host
+                entry[label].update({k: r[k] for k in ("technologies", "versions", "exposed", "found") if r.get(k)})
                 risks.append(r.get("risk", "low"))
                 if label == "js_secrets":
                     raw = r.pop("_raw", None)

@@ -24,6 +24,8 @@ import {
   Sparkles,
   X,
   type LucideIcon,
+  ShieldAlert,
+  Skull,
 } from 'lucide-react'
 
 const errorMessage = (err: unknown, fallback: string) =>
@@ -261,6 +263,48 @@ export default function SettingsView() {
     } catch (err) {
       setSettings(prev)
       setError(errorMessage(err, t('settings.fanoutError')))
+    }
+  }
+
+  const saveVulnFeed = async (hours: number) => {
+    if (!settings) return
+    const prev = settings
+    setSettings({ ...settings, vuln_feed_interval_hours: hours })
+    try {
+      const { data } = await axios.put<AppSettings>('/api/settings', { vuln_feed_interval_hours: hours })
+      setSettings(data)
+      setError('')
+    } catch (err) {
+      setSettings(prev)
+      setError(errorMessage(err, t('settings.vulnFeedError')))
+    }
+  }
+
+  const saveVulnVerify = async (enabled: boolean) => {
+    if (!settings) return
+    const prev = settings
+    setSettings({ ...settings, vuln_verify_enabled: enabled })
+    try {
+      const { data } = await axios.put<AppSettings>('/api/settings', { vuln_verify_enabled: enabled })
+      setSettings(data)
+      setError('')
+    } catch (err) {
+      setSettings(prev)
+      setError(errorMessage(err, t('settings.vulnFeedError')))
+    }
+  }
+
+  const saveIntelx = async (patch: Partial<AppSettings>) => {
+    if (!settings) return
+    const prev = settings
+    setSettings({ ...settings, ...patch })
+    try {
+      const { data } = await axios.put<AppSettings>('/api/settings', patch)
+      setSettings(data)
+      setError('')
+    } catch (err) {
+      setSettings(prev)
+      setError(errorMessage(err, t('settings.intelxError')))
     }
   }
 
@@ -721,6 +765,74 @@ export default function SettingsView() {
                 </div>
               </div>
             </div>
+          </SectionCard>
+
+          {/* Vulnerability alerts: how often the public feeds are queried */}
+          <SectionCard title={t('settings.vulnFeedTitle')} icon={<ShieldAlert />}>
+            <p className="text-xs text-dark-500 mb-4 leading-relaxed">{t('settings.vulnFeedDesc')}</p>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="text-sm text-dark-500" htmlFor="vuln-feed-interval">
+                {t('settings.vulnFeedInterval')}
+              </label>
+              <select
+                id="vuln-feed-interval"
+                value={settings.vuln_feed_interval_hours ?? 6}
+                onChange={(e) => saveVulnFeed(Number(e.target.value))}
+                className="bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-200 focus:outline-none focus:border-cyber-500 transition-colors duration-150"
+              >
+                <option value={0}>{t('settings.vulnFeedManual')}</option>
+                {[1, 3, 6, 12, 24, 168].map((h) => (
+                  <option key={h} value={h}>{t('settings.vulnFeedEvery', { count: h })}</option>
+                ))}
+              </select>
+            </div>
+            <div className="mt-5 pt-4 border-t border-dark-800">
+              <div className="flex flex-wrap items-center gap-3">
+                <Switch checked={settings.vuln_verify_enabled ?? false} onChange={saveVulnVerify} />
+                <span className="text-sm text-dark-200">{t('settings.vulnVerifyToggle')}</span>
+              </div>
+              <p className="text-xs text-dark-500 mt-1 leading-relaxed">
+                {t('settings.vulnVerifyDesc')}
+                {!settings.ai?.configured && ` ${t('settings.vulnVerifyNoAi')}`}
+              </p>
+            </div>
+          </SectionCard>
+
+          {/* Leaked emails (IntelX) in the domain breach report */}
+          <SectionCard title={t('settings.intelxTitle')} icon={<Skull />}>
+            <p className="text-xs text-dark-500 mb-4 leading-relaxed">{t('settings.intelxDesc')}</p>
+            <div className="flex flex-wrap items-center gap-3">
+              <Switch checked={settings.intelx_enabled ?? true} onChange={(v) => saveIntelx({ intelx_enabled: v })} />
+              <span className="text-sm text-dark-200">{t('settings.intelxToggle')}</span>
+              <StatusChip
+                ok={!!settings.intelx?.configured}
+                okLabel={t('settings.configured')}
+                badLabel={t('settings.notConfigured')}
+              />
+              {!settings.intelx?.configured && (
+                <span className="text-xs text-dark-500">{t('settings.intelxSetKey')}</span>
+              )}
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <label className="text-sm text-dark-500" htmlFor="intelx-max-emails">
+                {t('settings.intelxMax')}
+              </label>
+              <input
+                id="intelx-max-emails"
+                type="number"
+                min={1}
+                max={100}
+                value={settings.intelx_max_emails ?? 20}
+                disabled={!(settings.intelx_enabled ?? true)}
+                onChange={(e) => setSettings({ ...settings, intelx_max_emails: Number(e.target.value) })}
+                onBlur={(e) => {
+                  const n = Math.min(100, Math.max(1, Math.round(Number(e.target.value) || 20)))
+                  saveIntelx({ intelx_max_emails: n })
+                }}
+                className="w-24 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-200 focus:outline-none focus:border-cyber-500 transition-colors duration-150 disabled:opacity-50"
+              />
+            </div>
+            <p className="text-xs text-dark-500 mt-1 leading-relaxed">{t('settings.intelxMaxHint')}</p>
           </SectionCard>
 
           {/* Audit log retention */}

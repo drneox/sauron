@@ -15,8 +15,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 import httpx
+from tortoise.expressions import Q
 
-from db import Asset, Company, Domain, Scan
+from asset_hosts import HOST_SCOPED_TYPES
+from db import Asset, Company, Domain, Finding, Scan
 from modules.ai_summary import _endpoint_and_headers
 from modules import ip_lookup
 
@@ -29,6 +31,8 @@ MAX_TOOL_RESULT_CHARS = 8_000
 ASSETS_CAP = 50
 SCANS_CAP = 20
 FINDINGS_CAP = 50
+DETAIL_LIST_CAP = 25
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 NEW_ASSET_DAYS = 7
 ASSET_TYPES = ("subdomain", "ip", "endpoint", "technology", "app",
                "admin_panel", "exposed_file", "neighbor", "port")
@@ -45,7 +49,13 @@ SYSTEM_PROMPT = (
     "con grade A-F y score en el scorecard); un inventario de activos por dominio "
     "(tipos: subdomain, ip, endpoint, technology, app, admin_panel, exposed_file, "
     "neighbor, port) con first_seen/last_seen; y findings (hallazgos con riesgo "
-    "low/medium/high/critical) del último scan completado de cada dominio.\n"
+    "low/medium/high/critical; estado open/accepted/fixed/false_positive).\n"
+    "Un ACTIVO o host es el dominio raíz, un subdominio o una IP. Hallazgos, "
+    "tecnologías, endpoints y archivos expuestos pertenecen a un host concreto: "
+    "si preguntan por un subdominio o una IP usa asset_detail (todo sobre ese "
+    "host) o findings con host; nunca atribuyas a un host lo que es de otro. Al "
+    "listar resultados de un dominio entero, di en qué host está cada cosa. Para "
+    "'qué activos usan X' usa company_assets con asset_type=technology y search.\n"
     "La fecha y hora actual es {now} (UTC). Para preguntas relativas como 'esta "
     "semana' u 'ayer', calcula las fechas a partir de hoy.\n"
     "Reglas estrictas:\n"
@@ -94,6 +104,92 @@ async def _domain_ids_for(company_name: str | None, domain: str | None) -> tuple
     return [d.id for d in rows], [d.domain for d in rows]
 
 
+def _clean_host(name: str | None) -> str:
+    """'https://Api.Example.com/x' -> 'api.example.com'."""
+    name = (name or "").strip().lower()
+    name = name.split("://", 1)[-1].split("/", 1)[0]
+    return name.rstrip(".")
+
+
+async def _known_hosts(domain_ids: list[int], **match: str) -> dict[str, set[int]]:
+    """{host: domain ids} for hosts matching `iexact=` or `icontains=`, from the
+    inventory and from the findings."""
+    (op, needle), = match.items()
+    found: dict[str, set[int]] = {}
+    sources = (
+        (Asset.filter(type__in=["subdomain", "ip"], **{f"value__{op}": needle}), "value"),
+        (Asset.filter(**{f"host__{op}": needle}), "host"),
+        (Finding.filter(**{f"host__{op}": needle}), "host"),
+    )
+    for qs, column in sources:
+        for host, dom_id in await qs.filter(domain_id__in=domain_ids).values_list(column, "domain_id"):
+            if host:
+                found.setdefault(host.lower(), set()).add(dom_id)
+    return found
+
+
+async def _resolve_target(company_name: str | None, name: str | None,
+                          host_only: bool = False) -> dict:
+    """What the user named: a whole domain (host=None) or one asset of it.
+    Returns {"ids", "names": {id: apex}, "host"} or {"error", ...}."""
+    ids, names = await _domain_ids_for(company_name, None)
+    by_id = dict(zip(ids, names))
+    if not ids:
+        return {"error": "No company/domain found"}
+    name = _clean_host(name)
+    if not name:
+        return {"ids": ids, "names": by_id, "host": None}
+
+    def scope(dom_ids, host=None) -> dict:
+        return {"ids": sorted(dom_ids), "names": {i: by_id[i] for i in dom_ids}, "host": host}
+
+    apex = [i for i, n in by_id.items() if n.lower() == name]
+    if apex:
+        return scope(apex, name if host_only else None)
+    exact = await _known_hosts(ids, iexact=name)
+    if exact:
+        return scope(exact[name], name)
+    if not host_only:
+        partial = [i for i, n in by_id.items() if name in n.lower()]
+        if partial:
+            return scope(partial)
+    similar = await _known_hosts(ids, icontains=name)
+    if len(similar) == 1:
+        host, dom_ids = next(iter(similar.items()))
+        return scope(dom_ids, host)
+    if similar:
+        return {"error": f"'{name}' matches several hosts, ask which one",
+                "candidates": sorted(similar)[:20]}
+    return {"error": f"No domain or host found matching '{name}'"}
+
+
+def _host_filter(host: str, apex_names: dict[int, str]) -> Q:
+    """Findings of one host. Rows older than the host column are the apex's."""
+    q = Q(host__iexact=host)
+    apex_ids = [i for i, n in apex_names.items() if n.lower() == host]
+    return q | Q(host__isnull=True, domain_id__in=apex_ids) if apex_ids else q
+
+
+def _finding_row(f: Finding, apex: str) -> dict:
+    return {
+        "host": f.host or apex,
+        "domain": apex,
+        "module": f.module,
+        "risk": f.risk,
+        "status": f.status,
+        "finding": f.text,
+        "first_seen_at": _iso(f.first_seen_at),
+        "last_seen_at": _iso(f.last_seen_at),
+    }
+
+
+def _counts(values) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for v in values:
+        out[v] = out.get(v, 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+
 async def _tool_list_companies() -> dict:
     out = []
     for c in await Company.all().order_by("name"):
@@ -101,7 +197,7 @@ async def _tool_list_companies() -> dict:
         dom_list = []
         latest_grade, latest_scan_at = None, None
         for d in domains:
-            latest = await Scan.filter(domain_id=d.id, status="completed") \
+            latest = await Scan.filter(domain_id=d.id, status="completed", kind="full") \
                 .order_by("-completed_at", "-started_at").first()
             grade = (latest.scorecard or {}).get("grade") if latest else None
             scan_at = latest.completed_at if latest else None
@@ -126,7 +222,7 @@ async def _tool_list_companies() -> dict:
     if orphans:
         dom_list = []
         for d in orphans:
-            latest = await Scan.filter(domain_id=d.id, status="completed") \
+            latest = await Scan.filter(domain_id=d.id, status="completed", kind="full") \
                 .order_by("-completed_at", "-started_at").first()
             dom_list.append({
                 "domain": d.domain,
@@ -143,33 +239,45 @@ async def _tool_list_companies() -> dict:
     return {"companies": out, "count": len(out)}
 
 
-async def _tool_company_assets(company_name: str, asset_type: str | None = None,
-                               search: str | None = None, only_new: bool = False) -> dict:
+async def _tool_company_assets(company_name: str | None = None, asset_type: str | None = None,
+                               search: str | None = None, only_new: bool = False,
+                               host: str | None = None) -> dict:
     domain_ids, domain_names = await _domain_ids_for(company_name, None)
     if not domain_ids:
         return {"error": f"No company/domain found matching '{company_name}'", "assets": [], "total_matching": 0}
     qs = Asset.filter(domain_id__in=domain_ids)
     if asset_type:
         qs = qs.filter(type=asset_type)
+    if host:
+        h = _clean_host(host)
+        qs = qs.filter(Q(host__iexact=h) | Q(value__iexact=h))
     if search:
-        qs = qs.filter(value__icontains=search)
+        qs = qs.filter(Q(value__icontains=search) | Q(host__icontains=search))
     if only_new:
         cutoff = datetime.now(timezone.utc) - timedelta(days=NEW_ASSET_DAYS)
         qs = qs.filter(first_seen_at__gte=cutoff)
     total = await qs.count()
     rows = await qs.order_by("-first_seen_at").limit(ASSETS_CAP).prefetch_related("domain")
-    return {
-        "company_scope": domain_names,
-        "only_new_window_days": NEW_ASSET_DAYS if only_new else None,
-        "total_matching": total,
-        "returned": len(rows),
-        "assets": [{
+    assets = []
+    for a in rows:
+        row = {
             "domain": a.domain.domain,
             "type": a.type,
             "value": a.value,
             "first_seen_at": _iso(a.first_seen_at),
             "last_seen_at": _iso(a.last_seen_at),
-        } for a in rows],
+        }
+        if a.type in HOST_SCOPED_TYPES:
+            row["host"] = a.host or a.domain.domain
+        if (a.metadata or {}).get("version"):
+            row["version"] = a.metadata["version"]
+        assets.append(row)
+    return {
+        "company_scope": domain_names,
+        "only_new_window_days": NEW_ASSET_DAYS if only_new else None,
+        "total_matching": total,
+        "returned": len(rows),
+        "assets": assets,
     }
 
 
@@ -193,10 +301,13 @@ async def _tool_list_scans(domain: str | None = None, company_name: str | None =
     qs = Scan.all()
     scope: list[str] = []
     if domain or company_name:
-        domain_ids, scope = await _domain_ids_for(company_name, domain)
-        if not domain_ids:
-            return {"error": "No domain in scope matched the filters", "scans": [], "total_matching": 0}
-        qs = qs.filter(domain_id__in=domain_ids)
+        target = await _resolve_target(company_name, domain)
+        if "error" in target:
+            return target | {"scans": [], "total_matching": 0}
+        scope = [target["host"]] if target["host"] else sorted(target["names"].values())
+        qs = qs.filter(domain_id__in=target["ids"])
+        if target["host"]:
+            qs = qs.filter(scan_target__iexact=target["host"])
     if status:
         qs = qs.filter(status=status)
     if days_back:
@@ -211,6 +322,8 @@ async def _tool_list_scans(domain: str | None = None, company_name: str | None =
         "scans": [{
             "scan_id": s.id,
             "domain": s.domain.domain,
+            "target": s.scan_target or s.domain.domain,
+            "kind": s.kind,
             "status": s.status,
             "grade": (s.scorecard or {}).get("grade"),
             "score": (s.scorecard or {}).get("score"),
@@ -221,41 +334,90 @@ async def _tool_list_scans(domain: str | None = None, company_name: str | None =
 
 
 async def _tool_findings(domain: str | None = None, company_name: str | None = None,
-                         risk: str | None = None, days_back: int | None = None) -> dict:
-    domain_ids, scope = await _domain_ids_for(company_name, domain)
-    if not domain_ids:
-        return {"error": "No domain in scope matched the filters", "findings": [], "total_matching": 0}
-    cutoff = None
+                         risk: str | None = None, days_back: int | None = None,
+                         host: str | None = None, status: str = "open") -> dict:
+    target = await _resolve_target(company_name, host or domain, host_only=bool(host))
+    if "error" in target:
+        return target | {"findings": [], "total_matching": 0}
+    qs = Finding.filter(domain_id__in=target["ids"])
+    if target["host"]:
+        qs = qs.filter(_host_filter(target["host"], target["names"]))
+    if risk:
+        qs = qs.filter(risk=risk)
+    if status != "all":
+        qs = qs.filter(status=status)
     if days_back:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=int(days_back))
-    out: list[dict] = []
-    for dom_id, dom_name in zip(domain_ids, scope):
-        qs = Scan.filter(domain_id=dom_id, status="completed")
-        if cutoff:
-            qs = qs.filter(completed_at__gte=cutoff)
-        latest = await qs.order_by("-completed_at", "-started_at").first()
-        if latest is None or not latest.result:
-            continue
-        for f in (latest.result.get("findings") or []):
-            if not isinstance(f, dict):
-                continue
-            if risk and f.get("risk") != risk:
-                continue
-            out.append({
-                "domain": dom_name,
-                "scan_id": latest.id,
-                "scan_completed_at": _iso(latest.completed_at),
-                "module": f.get("module"),
-                "risk": f.get("risk"),
-                "finding": f.get("finding"),
-            })
-    out.sort(key=lambda f: {"critical": 0, "high": 1, "medium": 2, "low": 3}.get(f.get("risk") or "", 4))
+        qs = qs.filter(last_seen_at__gte=datetime.now(timezone.utc) - timedelta(days=int(days_back)))
+    rows = [_finding_row(f, target["names"][f.domain_id]) for f in await qs]
+    rows.sort(key=lambda f: (SEVERITY_ORDER.get(f["risk"], 4), f["host"]))
     return {
-        "scope": scope,
-        "source": "latest completed scan per domain",
-        "total_matching": len(out),
-        "returned": min(len(out), FINDINGS_CAP),
-        "findings": out[:FINDINGS_CAP],
+        "scope": target["host"] or sorted(target["names"].values()),
+        "status": status,
+        "total_matching": len(rows),
+        "by_risk": _counts(f["risk"] for f in rows),
+        "by_host": dict(list(_counts(f["host"] for f in rows).items())[:DETAIL_LIST_CAP]),
+        "returned": min(len(rows), FINDINGS_CAP),
+        "findings": rows[:FINDINGS_CAP],
+    }
+
+
+async def _tool_asset_detail(host: str, company_name: str | None = None) -> dict:
+    """Everything about one host: addresses, ports, technologies, paths, open
+    findings and its last scan."""
+    target = await _resolve_target(company_name, host, host_only=True)
+    if "error" in target:
+        return target
+    name = target["host"]
+    if not name:
+        return {"error": "Name one host (domain, subdomain or IP)"}
+    ids = target["ids"]
+    apexes = {n.lower() for n in target["names"].values()}
+
+    own = await Asset.filter(domain_id__in=ids, type__in=["subdomain", "ip"], value__iexact=name)
+    ips = sorted({ip for a in own if a.type == "subdomain" for ip in (a.metadata or {}).get("ips") or []}
+                 | {a.value for a in own if a.type == "ip"})
+    ip_rows = await Asset.filter(domain_id__in=ids, type="ip", value__in=ips) if ips else []
+    ports = {p["port"]: p.get("service") for a in ip_rows
+             for p in (a.metadata or {}).get("open_ports") or [] if p.get("port")}
+
+    attrs: dict[str, dict[str, Asset]] = {t: {} for t in HOST_SCOPED_TYPES}
+    for a in await Asset.filter(domain_id__in=ids, type__in=list(HOST_SCOPED_TYPES), host__iexact=name) \
+            .order_by("-last_seen_at"):
+        attrs[a.type].setdefault(a.value, a)  # same host under two companies
+
+    findings = [_finding_row(f, target["names"][f.domain_id]) for f in
+                await Finding.filter(_host_filter(name, target["names"]), domain_id__in=ids, status="open")]
+    findings.sort(key=lambda f: SEVERITY_ORDER.get(f["risk"], 4))
+
+    scan = await Scan.filter(domain_id__in=ids, status="completed", scan_target__iexact=name,
+                             kind__in=["full"] if name in apexes else ["host"]) \
+        .order_by("-completed_at").first()
+
+    def listed(atype: str, *fields: str) -> list[dict]:
+        return [{"value": v, **{k: (a.metadata or {}).get(k) for k in fields}}
+                for v, a in list(attrs[atype].items())[:DETAIL_LIST_CAP]]
+
+    companies = await Domain.filter(id__in=ids).prefetch_related("company")
+    return {
+        "host": name,
+        "kind": "domain" if name in apexes else ("ip" if name in ips else "subdomain"),
+        "domains": sorted(set(target["names"].values())),
+        "companies": sorted({d.company.name for d in companies if d.company}),
+        "ips": ips,
+        "open_ports": [{"port": p, "service": s} for p, s in sorted(ports.items())],
+        "totals": {t: len(v) for t, v in attrs.items()} | {"open_findings": len(findings)},
+        # findings first: if the result is truncated, the lists below go first
+        "findings_by_risk": _counts(f["risk"] for f in findings),
+        "findings": [{k: f[k] for k in ("risk", "module", "finding")} for f in findings[:DETAIL_LIST_CAP]],
+        "technologies": listed("technology", "version", "category"),
+        "exposed_files": listed("exposed_file", "risk"),
+        "admin_panels": listed("admin_panel", "http_status"),
+        "endpoints": listed("endpoint", "source"),
+        "last_scan": {
+            "completed_at": _iso(scan.completed_at),
+            "grade": (scan.scorecard or {}).get("grade"),
+            "score": (scan.scorecard or {}).get("score"),
+        } if scan else None,
     }
 
 
@@ -263,7 +425,7 @@ async def _tool_emails_exposed(domain: str) -> dict:
     dom = await Domain.get_or_none(domain__icontains=domain)
     if dom is None:
         return {"error": f"No domain found matching '{domain}'", "emails": []}
-    latest = await Scan.filter(domain_id=dom.id, status="completed") \
+    latest = await Scan.filter(domain_id=dom.id, status="completed", kind="full") \
         .order_by("-completed_at", "-started_at").first()
     if latest is None or not latest.result:
         return {"domain": dom.domain, "error": "No completed scan for this domain", "emails": []}
@@ -275,6 +437,8 @@ async def _tool_emails_exposed(domain: str) -> dict:
         "scan_completed_at": _iso(latest.completed_at),
         "combo_count": breach.get("combo_count", 0),
         "all_emails": breach.get("all_emails") or [],
+        # Emails IntelX found in leak / paste sources (records, sources, dates)
+        "leaked_emails": (breach.get("intelx") or {}).get("leaked") or [],
         "hunter_emails": [e.get("email") for e in (hunter.get("emails") or []) if isinstance(e, dict)],
         "combo_samples": breach.get("combo_samples") or [],
     }
@@ -335,6 +499,7 @@ TOOL_FUNCS: dict[str, Callable[..., Awaitable[dict]]] = {
     "count_assets": _tool_count_assets,
     "list_scans": _tool_list_scans,
     "findings": _tool_findings,
+    "asset_detail": _tool_asset_detail,
     "emails_exposed": _tool_emails_exposed,
     "ip_lookup": _tool_ip_lookup,
 }
@@ -352,7 +517,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "company_assets",
-            "description": "List assets (subdomains, IPs, endpoints, technologies, apps, admin panels, exposed files, neighbors, ports) of a company, with first_seen/last_seen. Max 50.",
+            "description": "List assets (subdomains, IPs, endpoints, technologies, apps, admin panels, exposed files, neighbors, ports) of a company or of all companies, with first_seen/last_seen. Technologies, endpoints, exposed files and admin panels say which host they are on; search matches the value or the host. Max 50.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -360,8 +525,8 @@ TOOLS = [
                     "asset_type": {"type": "string", "enum": list(ASSET_TYPES)},
                     "search": {"type": "string", "description": "Substring filter on the asset value"},
                     "only_new": {"type": "boolean", "description": "Only assets first seen in the last 7 days"},
+                    "host": {"type": "string", "description": "Only what belongs to this domain, subdomain or IP"},
                 },
-                "required": ["company_name"],
             },
         },
     },
@@ -399,15 +564,32 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "findings",
-            "description": "Findings from the latest completed scan of each domain in scope, filterable by risk and recency. Max 50.",
+            "description": "Tracked findings/vulnerabilities, each with the host it is on. Filter by domain (includes all its hosts), by a single host, by company, risk, status and recency. Max 50.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "domain": {"type": "string"},
                     "company_name": {"type": "string"},
+                    "host": {"type": "string", "description": "One subdomain, IP or apex: only its own findings"},
                     "risk": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
-                    "days_back": {"type": "integer"},
+                    "status": {"type": "string", "enum": ["open", "accepted", "fixed", "false_positive", "all"], "description": "Default open"},
+                    "days_back": {"type": "integer", "description": "Only findings seen in the last N days"},
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "asset_detail",
+            "description": "Everything about ONE asset (subdomain, domain or IP): IPs, open ports, technologies with versions, open findings, exposed files, admin panels, endpoints and last scan.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "e.g. api.example.com or 203.0.113.7"},
+                    "company_name": {"type": "string"},
+                },
+                "required": ["host"],
             },
         },
     },

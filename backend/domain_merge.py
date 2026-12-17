@@ -117,9 +117,9 @@ async def merge_domain_into(source: Domain, target: Domain) -> dict[str, int]:
 
         # Assets (+ their history). last_seen_at is auto_now: only queryset
         # update() keeps explicit timestamps, a save() would stamp "now".
-        target_assets = {(a.type, a.value): a for a in await Asset.filter(domain_id=target.id)}
+        target_assets = {(a.type, a.value, a.host): a for a in await Asset.filter(domain_id=target.id)}
         for a in await Asset.filter(domain_id=source.id):
-            twin = target_assets.get((a.type, a.value))
+            twin = target_assets.get((a.type, a.value, a.host))
             if twin is None:
                 await Asset.filter(id=a.id).update(domain_id=target.id)
                 stats["assets_moved"] += 1
