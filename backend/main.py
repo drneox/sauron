@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from tortoise.expressions import Q
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, field_validator
@@ -2855,47 +2856,86 @@ async def get_scan(scan_id: str, req: Request):
     }
 
 
+def _scan_row_db(s: Scan) -> dict:
+    target = s.scan_target or s.domain.domain
+    return {
+        "scan_id": s.id,
+        "domain": s.domain.domain,
+        "target": target,
+        "status": s.status,
+        "progress": s.progress,
+        "started_at": s.started_at.isoformat() if s.started_at else None,
+        "completed_at": s.completed_at.isoformat() if s.completed_at else None,
+        "grade": (s.scorecard or {}).get("grade"),
+        "kind": s.kind or (s.result or {}).get("kind", "full"),
+        "note": ((s.result or {}).get("interrupted") or {}).get("reason"),
+        "requeued_as": ((s.result or {}).get("interrupted") or {}).get("requeued_as"),
+    }
+
+
+def _scan_row_live(s: dict) -> dict:
+    return {
+        "scan_id": s["scan_id"],
+        "domain": s["domain"],
+        "target": s["domain"],
+        "status": s["status"],
+        "progress": s["progress"],
+        "started_at": s["started_at"],
+        "completed_at": s.get("completed_at"),
+        "grade": None,
+        "kind": s.get("kind", "full"),
+        "stopping": bool(s.get("stop_requested")),
+    }
+
+
+def _live_scans(wanted: str | None) -> list[dict]:
+    live = [s for s in SCANS.values() if s["status"] in ("queued", "running")
+            and not (wanted and s["domain"].lower() != wanted)]
+    return sorted(live, key=lambda s: s["started_at"], reverse=True)
+
+
 @app.get("/api/scans")
-async def list_scans(domain: str | None = Query(default=None)):
-    rows: dict[str, dict] = {}
-    db_scans = await Scan.all().select_related("domain").order_by("-started_at")
+async def list_scans(
+    response: Response,
+    domain: str | None = Query(default=None),
+    limit: int | None = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """Scan history, newest first, in-flight scans on top.
+
+    With `limit` it returns one page and the total in the X-Total-Count header
+    (the History view). Without it the whole list comes back, which the
+    dashboard and the host detail still rely on."""
     wanted = domain.strip().lower() if domain else None
-    for s in db_scans:
+
+    if limit is not None:
+        live = _live_scans(wanted)
+        qs = Scan.exclude(id__in=[s["scan_id"] for s in live])
+        if wanted:
+            # Host/module scans carry the host in scan_target; legacy rows fall back to the apex
+            qs = qs.filter(Q(scan_target__iexact=wanted)
+                           | (Q(scan_target__isnull=True) | Q(scan_target="")) & Q(domain__domain__iexact=wanted))
+        total = len(live) + await qs.count()
+        response.headers["X-Total-Count"] = str(total)
+        rows = [_scan_row_live(s) for s in live[offset:offset + limit]]
+        room = limit - len(rows)
+        if room > 0:
+            db_offset = max(0, offset - len(live))
+            page = await qs.select_related("domain").order_by("-started_at").offset(db_offset).limit(room)
+            rows += [_scan_row_db(s) for s in page]
+        return rows
+
+    rows: dict[str, dict] = {}
+    for s in await Scan.all().select_related("domain").order_by("-started_at"):
         target = s.scan_target or s.domain.domain
         # ?domain=<host> filters by actual scan target (host scans carry the
         # host in scan_target; legacy rows fall back to the apex domain).
         if wanted and target.lower() != wanted:
             continue
-        rows[s.id] = {
-            "scan_id": s.id,
-            "domain": s.domain.domain,
-            "target": target,
-            "status": s.status,
-            "progress": s.progress,
-            "started_at": s.started_at.isoformat() if s.started_at else None,
-            "completed_at": s.completed_at.isoformat() if s.completed_at else None,
-            "grade": (s.scorecard or {}).get("grade"),
-            "kind": s.kind or (s.result or {}).get("kind", "full"),
-            "note": ((s.result or {}).get("interrupted") or {}).get("reason"),
-            "requeued_as": ((s.result or {}).get("interrupted") or {}).get("requeued_as"),
-        }
+        rows[s.id] = _scan_row_db(s)
     # Overlay in-flight scans (live progress)
-    for s in SCANS.values():
-        if s["status"] in ("queued", "running"):
-            if wanted and s["domain"].lower() != wanted:
-                continue
-            rows[s["scan_id"]] = {
-                "scan_id": s["scan_id"],
-                "domain": s["domain"],
-                "target": s["domain"],
-                "status": s["status"],
-                "progress": s["progress"],
-                "started_at": s["started_at"],
-                "completed_at": s.get("completed_at"),
-                "grade": None,
-                "kind": s.get("kind", "full"),
-                "stopping": bool(s.get("stop_requested")),
-            }
+    for s in _live_scans(wanted):
+        rows[s["scan_id"]] = _scan_row_live(s)
     return list(rows.values())
 
 

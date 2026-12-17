@@ -169,9 +169,11 @@ const en = {
     },
     vulnScanLabel: 'Vuln scan',
     discoveryLabel: 'Discovery',
+    noFilterResults: 'No companies match the filter.',
     nextDiscover: 'next discovery: {{date}}',
     discoverySchedule: {
       off: 'Off',
+      daily: 'Daily',
       weekly: 'Weekly',
       monthly: 'Monthly',
     },
@@ -241,6 +243,15 @@ const en = {
     },
   },
   vulnAlerts: {
+    exportCsv: 'Export CSV',
+    exportAllTitle: 'Download every alert with its exposed hosts',
+    exportFocusTitle: 'Download the hosts of this alert',
+    csv: {
+      cve: 'CVE', title: 'Title', cvss: 'CVSS', exploited: 'Actively exploited', epss: 'EPSS',
+      published: 'Published', summary: 'Summary', notAffected: 'Hosts not affected',
+      checkResult: 'Check result', checkDetail: 'Check detail', checkedAt: 'Checked at',
+      yes: 'yes', no: 'no',
+    },
     title: 'New vulnerabilities',
     running: 'Querying the feeds… this takes a couple of minutes.',
     queued: 'Queued — starts when the scans ahead of it finish.',
@@ -271,6 +282,8 @@ const en = {
       intro: 'A read-only check (GET/HEAD requests, no attack) that confirms the product on each host. "Not confirmed" does not mean safe.',
       prepare: 'Prepare check',
       approveRun: 'Approve and run',
+      download: 'Download nuclei template',
+      downloadHint: 'Run it by hand: nuclei -t <file> -u https://host',
       run: 'Run again',
       reject: 'Reject',
       queued: 'Queued — waits behind the scans.',
@@ -441,6 +454,9 @@ const en = {
   history: {
     title: 'Scan History',
     empty: 'No scans yet.',
+    loading: 'Loading scans…',
+    loadError: 'Could not load the scan history ({{error}}).',
+    retry: 'Retry',
     status: {
       completed: 'Completed',
       running: 'Running',
@@ -1499,9 +1515,11 @@ const es: typeof en = {
     },
     vulnScanLabel: 'Escaneo vulns',
     discoveryLabel: 'Descubrimiento',
+    noFilterResults: 'Ninguna empresa coincide con el filtro.',
     nextDiscover: 'próximo descubrimiento: {{date}}',
     discoverySchedule: {
       off: 'Desactivado',
+      daily: 'Diario',
       weekly: 'Semanal',
       monthly: 'Mensual',
     },
@@ -1571,6 +1589,15 @@ const es: typeof en = {
     },
   },
   vulnAlerts: {
+    exportCsv: 'Exportar CSV',
+    exportAllTitle: 'Descargar todas las alertas con sus activos expuestos',
+    exportFocusTitle: 'Descargar los activos de esta alerta',
+    csv: {
+      cve: 'CVE', title: 'Título', cvss: 'CVSS', exploited: 'Explotada activamente', epss: 'EPSS',
+      published: 'Publicada', summary: 'Resumen', notAffected: 'Activos no afectados',
+      checkResult: 'Resultado de la verificación', checkDetail: 'Detalle de la verificación', checkedAt: 'Verificado el',
+      yes: 'sí', no: 'no',
+    },
     title: 'Nuevas vulnerabilidades',
     running: 'Consultando las fuentes… tarda un par de minutos.',
     queued: 'En cola: empieza cuando terminen los scans que van delante.',
@@ -1601,6 +1628,8 @@ const es: typeof en = {
       intro: 'Una prueba de solo lectura (peticiones GET/HEAD, sin ataque) que confirma el producto en cada host. "No confirmada" no significa seguro.',
       prepare: 'Preparar prueba',
       approveRun: 'Aprobar y ejecutar',
+      download: 'Descargar plantilla nuclei',
+      downloadHint: 'Para probar a mano: nuclei -t <archivo> -u https://host',
       run: 'Ejecutar de nuevo',
       reject: 'Rechazar',
       queued: 'En cola: espera detrás de los scans.',
@@ -1771,6 +1800,9 @@ const es: typeof en = {
   history: {
     title: 'Historial de escaneos',
     empty: 'Aún no hay escaneos.',
+    loading: 'Cargando escaneos…',
+    loadError: 'No se pudo cargar el historial de escaneos ({{error}}).',
+    retry: 'Reintentar',
     status: {
       completed: 'Completado',
       running: 'En ejecución',
