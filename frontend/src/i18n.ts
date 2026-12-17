@@ -169,9 +169,11 @@ const en = {
     },
     vulnScanLabel: 'Vuln scan',
     discoveryLabel: 'Discovery',
+    noFilterResults: 'No companies match the filter.',
     nextDiscover: 'next discovery: {{date}}',
     discoverySchedule: {
       off: 'Off',
+      daily: 'Daily',
       weekly: 'Weekly',
       monthly: 'Monthly',
     },
@@ -452,6 +454,9 @@ const en = {
   history: {
     title: 'Scan History',
     empty: 'No scans yet.',
+    loading: 'Loading scans…',
+    loadError: 'Could not load the scan history ({{error}}).',
+    retry: 'Retry',
     status: {
       completed: 'Completed',
       running: 'Running',
@@ -1510,9 +1515,11 @@ const es: typeof en = {
     },
     vulnScanLabel: 'Escaneo vulns',
     discoveryLabel: 'Descubrimiento',
+    noFilterResults: 'Ninguna empresa coincide con el filtro.',
     nextDiscover: 'próximo descubrimiento: {{date}}',
     discoverySchedule: {
       off: 'Desactivado',
+      daily: 'Diario',
       weekly: 'Semanal',
       monthly: 'Mensual',
     },
@@ -1793,6 +1800,9 @@ const es: typeof en = {
   history: {
     title: 'Historial de escaneos',
     empty: 'Aún no hay escaneos.',
+    loading: 'Cargando escaneos…',
+    loadError: 'No se pudo cargar el historial de escaneos ({{error}}).',
+    retry: 'Reintentar',
     status: {
       completed: 'Completado',
       running: 'En ejecución',
