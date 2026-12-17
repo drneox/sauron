@@ -1247,7 +1247,39 @@ def _build_breach(data: dict, styles: dict) -> list:
     hunter = data.get("hunter", {})
     if hunter.get("checked"):
         rows.append(("Hunter.io emails", str(hunter.get("total", 0))))
+    ix = data.get("intelx") or {}
+    if ix.get("checked"):
+        rows.append(("IntelX emails in leaks", f"{len(ix.get('leaked') or [])} of {ix.get('searched', 0)} checked"))
     elems.append(_kv_table(rows))
+
+    leaked = ix.get("leaked") or []
+    if leaked:
+        elems.append(_spacer(0.2))
+        elems.append(Paragraph(f"Emails found in leaks / pastes — IntelX ({len(leaked)})", styles["h2"]))
+        hdr = [["Email", "Records", "Seen", "Sources"]]
+        for r in leaked:
+            seen = r.get("first") or ""
+            if r.get("last") and r.get("last") != seen:
+                seen = f"{seen} → {r['last']}"
+            hdr.append([
+                Paragraph(_e(r.get("email", "")), styles["small_mono"]),
+                Paragraph(str(r.get("records", 0)), styles["small"]),
+                Paragraph(_e(seen), styles["small"]),
+                Paragraph(_e(", ".join(r.get("sources") or [])[:80]), styles["small"]),
+            ])
+        lt = Table(hdr, colWidths=[5.5 * cm, 1.8 * cm, 3.2 * cm, COL_W - 10.5 * cm])
+        lt.setStyle(TableStyle([
+            ("BACKGROUND",    (0, 0), (-1, 0), C_BG_BAND),
+            ("TEXTCOLOR",     (0, 0), (-1, 0), colors.white),
+            ("GRID",          (0, 0), (-1, -1), 0.3, C_BORDER),
+            ("FONTSIZE",      (0, 0), (-1, -1), 7.5),
+            ("ROWBACKGROUNDS",(0, 1), (-1, -1), [colors.white, C_BG_ROW_ALT]),
+            ("TOPPADDING",    (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 5),
+            ("VALIGN",        (0, 0), (-1, -1), "TOP"),
+        ]))
+        elems.append(lt)
 
     breaches = data.get("breaches", [])
     if breaches:
@@ -2493,10 +2525,10 @@ def _build_company_asset_detail(assets: dict, styles: dict) -> list:
         for e in endpoints:
             rows.append([
                 Paragraph(_e(e.get("value", "")), styles["mono"]),
-                Paragraph(_e(e.get("domain", "")), styles["small"]),
+                Paragraph(_e(e.get("host") or e.get("domain", "")), styles["small"]),
                 Paragraph(_e(e.get("source") or "—"), styles["small"]),
             ])
-        elems.append(_asset_table(rows, ["Path", "Domain", "Source"],
+        elems.append(_asset_table(rows, ["Path", "Host", "Source"],
                                    [COL_W - 8 * cm, 4 * cm, 4 * cm]))
         elems.append(_spacer(0.3))
 
@@ -2509,9 +2541,9 @@ def _build_company_asset_detail(assets: dict, styles: dict) -> list:
             rows.append([
                 Paragraph(_e(tch.get("value", "")), styles["small"]),
                 Paragraph(_e(tch.get("category") or "—"), styles["small"]),
-                Paragraph(_e(tch.get("domain", "")), styles["small"]),
+                Paragraph(_e(tch.get("host") or tch.get("domain", "")), styles["small"]),
             ])
-        elems.append(_asset_table(rows, ["Technology", "Category", "Domain"],
+        elems.append(_asset_table(rows, ["Technology", "Category", "Host"],
                                    [6 * cm, 4 * cm, COL_W - 10 * cm]))
         elems.append(_spacer(0.3))
 
@@ -2523,10 +2555,10 @@ def _build_company_asset_detail(assets: dict, styles: dict) -> list:
         for a in admin_panels:
             rows.append([
                 Paragraph(_e(a.get("value", "")), styles["mono"]),
-                Paragraph(_e(a.get("domain", "")), styles["small"]),
+                Paragraph(_e(a.get("host") or a.get("domain", "")), styles["small"]),
                 Paragraph(_e(a.get("http_status") if a.get("http_status") is not None else "—"), styles["small"]),
             ])
-        elems.append(_asset_table(rows, ["URL", "Domain", "HTTP"],
+        elems.append(_asset_table(rows, ["URL", "Host", "HTTP"],
                                    [COL_W - 7 * cm, 4 * cm, 3 * cm]))
         elems.append(_spacer(0.3))
 
@@ -2540,10 +2572,10 @@ def _build_company_asset_detail(assets: dict, styles: dict) -> list:
             sev_col = RISK_COLOR.get(sev, C_INFO)
             rows.append([
                 Paragraph(_e(ef.get("value", "")), styles["mono"]),
-                Paragraph(_e(ef.get("domain", "")), styles["small"]),
+                Paragraph(_e(ef.get("host") or ef.get("domain", "")), styles["small"]),
                 Paragraph(f'<font color="{sev_col.hexval()}">{sev.upper()}</font>', styles["small"]),
             ])
-        elems.append(_asset_table(rows, ["Path", "Domain", "Risk"],
+        elems.append(_asset_table(rows, ["Path", "Host", "Risk"],
                                    [COL_W - 7 * cm, 4 * cm, 3 * cm]))
         elems.append(_spacer(0.3))
 

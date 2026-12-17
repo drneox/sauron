@@ -161,6 +161,7 @@ async def _run_nuclei_async(domain: str, binary: str, extra_tags: list[str] | No
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
+            stdin=asyncio.subprocess.DEVNULL,  # nuclei waits on any non-tty stdin
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
