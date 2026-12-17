@@ -120,3 +120,99 @@ class BreachIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LookupTests(unittest.TestCase):
+    CONTENT = (b"other@acme.com:zzz\nAna@acme.com:S3cret!pass\nhttp://x.io|ana@acme.com|p@ss;word\n"
+               b"nothing here\nana@acme.com\n")
+
+    def setUp(self):
+        env = patch.dict("os.environ", {"INTELX_API_KEY": "k"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def transport(self, content=None, status=200):
+        content = self.CONTENT if content is None else content
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/intelligent/search":
+                return httpx.Response(200, json={"id": "s1"})
+            if path == "/intelligent/search/result":
+                return httpx.Response(200, json={"status": 1, "records": [
+                    {"name": "dump.txt", "bucket": "leaks.public", "date": "2020-05-01T00:00:00Z",
+                     "storageid": "abc", "systemid": "id1"},
+                    {"name": "no-file", "bucket": "pastes", "date": "2021-01-01T00:00:00Z"}]})
+            if path == "/intelligent/search/terminate":
+                return httpx.Response(200, json={})
+            if path == "/file/read":
+                self.read_params = dict(request.url.params)
+                return httpx.Response(status, content=content)
+            return httpx.Response(404)
+        return handle
+
+    def run_lookup(self, **kw):
+        with patch.object(httpx, "Client", lambda **k: client(self.transport(**kw), **k)):
+            return intelx.lookup("ana@acme.com")
+
+    def test_returns_only_matching_lines_with_the_secret_split_off(self):
+        out = self.run_lookup()
+        self.assertEqual(out["status"], "ok")
+        rec = out["records"][0]
+        self.assertEqual((rec["source"], rec["date"]), ("leaks.public", "2020-05-01"))
+        secrets = [l["secret"] for l in rec["lines"]]
+        self.assertEqual(secrets, ["S3cret!pass", "p@ss;word", None])
+        self.assertTrue(all("other@acme.com" not in l["line"] for l in rec["lines"]))
+        self.assertEqual(self.read_params, {"type": "0", "storageid": "abc", "bucket": "leaks.public"})
+        self.assertEqual(out["records"][1]["lines"], [])  # no storageid: nothing to open
+
+    def test_reads_at_most_the_byte_cap_and_the_line_cap(self):
+        big = b"".join(b"ana@acme.com:pw%d\n" % i for i in range(50)) \
+            + b"x" * (intelx.LOOKUP_READ_BYTES + 10) + b"\nana@acme.com:late\n"
+        lines = self.run_lookup(content=big)["records"][0]["lines"]
+        self.assertEqual([l["secret"] for l in lines], [f"pw{i}" for i in range(intelx.LOOKUP_LINES)])
+        # past the byte cap nothing is read: the "late" line is never reached
+        capped = b"x" * (intelx.LOOKUP_READ_BYTES + 10) + b"\nana@acme.com:late\n"
+        self.assertEqual(self.run_lookup(content=capped)["records"][0]["lines"], [])
+
+    def test_invalid_term_and_missing_key(self):
+        self.assertEqual(intelx.lookup("not an email")["error"], "invalid_term")
+        with patch.dict("os.environ", {"INTELX_API_KEY": ""}):
+            self.assertEqual(intelx.lookup("ana@acme.com")["status"], "not_configured")
+
+    def test_errors_are_reported_not_raised(self):
+        with patch.object(httpx, "Client", lambda **k: client(lambda r: httpx.Response(402), **k)):
+            self.assertIn("credits", intelx.lookup("ana@acme.com")["error"])
+
+
+class LineSplittingTests(unittest.TestCase):
+    """What counts as "this email's credential" in a leaked file."""
+
+    def lines(self, data: bytes):
+        return intelx._matching_lines([data], "ana@acme.com")
+
+    def test_other_addresses_are_never_attributed_to_the_email(self):
+        for other in (b"bana@acme.com:HISPASS", b"ana@acme.com.br:X", b"ana@acme.com-old:X",
+                      b"xana@acme.com|X", b"ana@acme.company:X"):
+            self.assertEqual(self.lines(other + b"\n"), [], other)
+
+    def test_only_a_glued_separator_makes_a_secret(self):
+        self.assertIsNone(self.lines(b"Contacto: ana@acme.com Ana Perez, Gerente\n")[0]["secret"])
+        self.assertIsNone(self.lines(b"ana@acme.com,Ana,Perez,2019\n")[0]["secret"])
+        self.assertIsNone(self.lines(b"escribe a ana@acme.com.\n")[0]["secret"])
+        self.assertIsNone(self.lines(b"ana@acme.com\n")[0]["secret"])
+
+    def test_combo_formats(self):
+        self.assertEqual(self.lines(b"ana@acme.com:pw1\n")[0]["secret"], "pw1")
+        self.assertEqual(self.lines(b"ANA@ACME.COM;Pa|ss\r\n")[0]["secret"], "Pa|ss")
+        self.assertEqual(self.lines(b"ana@acme.com|p@ss\n")[0]["secret"], "p@ss")
+        self.assertEqual(self.lines(b"https://x.io/l:ana@acme.com:Cl4ve:con:dos\n")[0]["secret"], "Cl4ve:con:dos")
+
+    def test_last_line_without_newline_and_chunk_boundaries(self):
+        self.assertEqual(self.lines(b"junk\nana@acme.com:LAST")[0]["secret"], "LAST")
+        data = b"junk\nana@acme.com:SPLIT\nmore\n"
+        parts = [data[i:i + 5] for i in range(0, len(data), 5)]  # cut mid-line, mid-address
+        self.assertEqual(intelx._matching_lines(parts, "ana@acme.com")[0]["secret"], "SPLIT")
+
+    def test_duplicates_are_listed_once(self):
+        self.assertEqual(len(self.lines(b"ana@acme.com:pw\nana@acme.com:pw\n")), 1)

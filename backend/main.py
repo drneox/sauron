@@ -1262,7 +1262,7 @@ def _breach_evidence(text: str, mod: dict) -> dict | None:
         leaked = (mod.get("intelx") or {}).get("leaked") or []
         out: dict[str, Any] = {}
         if leaked:
-            out["leaked_emails"] = ", ".join(r["email"] for r in leaked[:10] if r.get("email"))
+            out["leaked_emails"] = [r["email"] for r in leaked[:25] if r.get("email")]
             sources = sorted({s for r in leaked for s in r.get("sources") or []})
             if sources:
                 out["source"] = ", ".join(sources[:6])
@@ -3763,6 +3763,23 @@ async def update_finding_status(
                                detail={"from": old_status, "to": status,
                                        "module": rec.module, "text": rec.text})
     return _serialize_finding(rec)
+
+
+@app.get("/api/intelx/query")
+async def intelx_query(term: str, user=Depends(require_role("operator", "admin"))):
+    """On-demand lookup of one leaked email in IntelX: the records behind it,
+    including the credential lines. Manual only (a scan never reads leaked
+    content) and never persisted — the result goes straight to the caller."""
+    settings = await _load_settings()
+    if not settings["intelx_enabled"]:
+        return {"status": "error", "error": "IntelX is turned off in Settings"}
+    logger.info(f"IntelX manual query by {getattr(user, 'email', user)} (term redacted)")
+    result = await asyncio.to_thread(intelx.lookup, term)
+    await audit_log.record("intelx.query", user,
+                           detail={"term_hash": audit_log.redact_term(term), "result": result.get("status")})
+    if result.get("status") == "error" and result.get("error") == "invalid_term":
+        raise HTTPException(status_code=400, detail="term must be an email address")
+    return result
 
 
 @app.get("/api/leakcheck/query")
