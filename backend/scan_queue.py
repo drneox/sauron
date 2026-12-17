@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """
 In-process asyncio scan queue.
-N workers pull (scan_id, domain, domain_id) items and run the sync scanner
-orchestrator via asyncio.to_thread; persistence happens in the async runner
-callback supplied by main.py.
+N workers pull jobs in order. A scan job runs the sync scanner orchestrator
+via asyncio.to_thread, with persistence in the async runner callback supplied
+by main.py; other background work (the vulnerability feed refresh) takes a
+turn in the same queue.
 """
 import asyncio
 import logging
@@ -13,7 +14,7 @@ from typing import Any, Awaitable, Callable
 
 logger = logging.getLogger("asm.queue")
 
-QueueItem = tuple[str, str, int | None]  # scan_id, domain, domain_id
+QueueItem = tuple[str, Callable[[], Awaitable[Any]]]  # label, job
 Runner = Callable[[str, str, int | None], Awaitable[Any]]
 
 
@@ -23,25 +24,30 @@ class ScanQueue:
         self.workers: list[asyncio.Task] = []
 
     async def start(self, runner: Runner) -> None:
+        self.runner = runner
         worker_count = int(os.getenv("SCAN_WORKERS", "1"))
         for idx in range(worker_count):
-            self.workers.append(asyncio.create_task(self._worker(idx, runner)))
+            self.workers.append(asyncio.create_task(self._worker(idx)))
         logger.info(f"Scan queue started with {worker_count} worker(s)")
 
     async def enqueue(self, scan_id: str, domain: str, domain_id: int | None = None) -> None:
-        await self.queue.put((scan_id, domain, domain_id))
-        logger.info(f"[{scan_id}] Enqueued scan for {domain}")
+        await self.enqueue_job(f"[{scan_id}] scan for {domain}",
+                               lambda: self.runner(scan_id, domain, domain_id))
 
-    async def _worker(self, idx: int, runner: Runner) -> None:
+    async def enqueue_job(self, label: str, job: Callable[[], Awaitable[Any]]) -> None:
+        await self.queue.put((label, job))
+        logger.info(f"Enqueued {label}")
+
+    async def _worker(self, idx: int) -> None:
         while True:
-            scan_id, domain, domain_id = await self.queue.get()
+            label, job = await self.queue.get()
             try:
-                logger.info(f"[{scan_id}] Worker {idx} picked up scan for {domain}")
-                await runner(scan_id, domain, domain_id)
+                logger.info(f"Worker {idx} picked up {label}")
+                await job()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception(f"[{scan_id}] Worker {idx} crashed on scan")
+                logger.exception(f"Worker {idx} crashed on {label}")
             finally:
                 self.queue.task_done()
 

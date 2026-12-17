@@ -39,6 +39,8 @@ export default function BreachSection({ data }: { data: BreachResult }) {
   const allEmails = data.all_emails ?? data.exposed_emails ?? []
   const hunterEmails = data.hunter?.emails ?? []
   const leakcheck = data.leakcheck
+  const intelx = data.intelx
+  const leakedEmails = intelx?.leaked ?? []
   const hunterConfigured = data.hunter?.error !== 'no_api_key'
   // Total emails = max between what we actually have and what Hunter reports
   const totalEmailCount = Math.max(allEmails.length, data.hunter?.total ?? 0)
@@ -104,6 +106,47 @@ export default function BreachSection({ data }: { data: BreachResult }) {
             </p>
           )}
         </div>
+      )}
+
+      {/* IntelX: emails of the domain found in leak / paste sources */}
+      {intelx?.checked && (
+        <div className={clsx(
+          'mb-4 rounded-lg border px-3 py-2.5',
+          leakedEmails.length > 0 ? 'border-red-200 bg-red-50' : 'border-dark-700 bg-dark-800/30'
+        )}>
+          <h4 className="text-[10px] font-bold text-dark-500 uppercase tracking-wider mb-2 flex flex-wrap items-center gap-2">
+            {t('report.breach.intelxTitle')}
+            <span className={clsx('normal-case font-normal', leakedEmails.length > 0 ? 'text-red-600' : 'text-emerald-600')}>
+              {t('report.breach.intelxSummary', { leaked: leakedEmails.length, searched: intelx.searched })}
+            </span>
+            {intelx.truncated && (
+              <span className="text-dark-500 normal-case font-normal">
+                {t('report.breach.intelxTruncated', { searched: intelx.searched, total: intelx.emails })}
+              </span>
+            )}
+          </h4>
+          {leakedEmails.length > 0 && (
+            <div className="space-y-1">
+              {leakedEmails.map((r) => (
+                <div key={r.email} className="flex flex-wrap items-center gap-2 bg-white/60 rounded px-2 py-1.5 text-xs">
+                  <span className="font-mono text-red-700 flex-1 truncate min-w-[180px]">{r.email}</span>
+                  <span className="text-orange-600 font-semibold">{t('report.breach.records', { count: r.records })}</span>
+                  {r.first && (
+                    <span className="text-dark-500 text-[10px]">
+                      {r.last && r.last !== r.first ? `${r.first} → ${r.last}` : r.first}
+                    </span>
+                  )}
+                  {(r.sources ?? []).slice(0, 3).map((s) => (
+                    <span key={s} className="text-[10px] font-mono bg-dark-800 border border-dark-700 text-dark-400 px-1.5 py-0.5 rounded">{s}</span>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {intelx?.error && (
+        <p className="mb-4 text-[11px] text-amber-700">{t('report.breach.intelxError', { error: intelx.error })}</p>
       )}
 
       {/* Breach records HIBP */}
@@ -227,7 +270,7 @@ export default function BreachSection({ data }: { data: BreachResult }) {
         </div>
       )}
 
-      {!hasBreaches && !hasCombos && allEmails.length === 0 && !(leakcheck?.found) && (
+      {!hasBreaches && !hasCombos && allEmails.length === 0 && !(leakcheck?.found) && leakedEmails.length === 0 && (
         <p className="text-emerald-600 text-sm text-center py-4">{t('report.breach.empty')}</p>
       )}
 

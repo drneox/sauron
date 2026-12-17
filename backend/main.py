@@ -35,6 +35,8 @@ from modules import pdf_report
 from version import __version__
 from host_priority import host_priority
 import finding_scope
+import asset_hosts
+import vuln_alerts
 import domain_merge
 import finding_fingerprint
 import learned_paths
@@ -62,6 +64,7 @@ from modules import (
     email_security,
     tech_fingerprint,
     breach_check,
+    intelx,
     exposed_files,
     blacklist_check,
     cors_check,
@@ -94,7 +97,7 @@ from modules import (
     proxy_pool,
 )
 
-from db import AppSetting, Asset, AssetHistory, AuditEvent, Company, Domain, Endpoint, Finding, LearnedPath, Scan, Schedule, Subdomain, User, close_db, init_db
+from db import AppSetting, Asset, AssetHistory, AuditEvent, Company, Domain, Endpoint, Finding, LearnedPath, Scan, Schedule, Subdomain, User, VulnAlert, VulnCheckResult, close_db, init_db
 from modules import compliance
 from modules import triage
 from modules.common import (
@@ -224,6 +227,12 @@ async def lifespan(app: FastAPI):
         await finding_fingerprint.ensure_current()
     except Exception:
         logger.exception("Finding fingerprint re-keying failed (will retry on next start)")
+    try:
+        stats = await asset_hosts.backfill(_extract_asset_candidates)
+        if stats["assigned"]:
+            logger.info(f"Assets attributed to their host: {stats}")
+    except Exception:
+        logger.exception("Attributing assets to hosts failed (will retry on next start)")
     try:
         await _apply_scoring_model()
     except Exception:
@@ -495,10 +504,13 @@ SETTINGS_KEYS = ("enabled_modules", "agent_default_steps", "default_interval_hou
                  "discovery_enabled", "vuln_scan_enabled",
                  "default_discover_interval_hours", "skip_discovery_default",
                  "ai_domain_suggestions", "constellation_enabled", "user_agent",
-                 "audit_retention_days", "triage_enabled", "learned_auto_approve")
+                 "audit_retention_days", "triage_enabled", "learned_auto_approve",
+                 "vuln_feed_interval_hours", "vuln_verify_enabled",
+                 "intelx_enabled", "intelx_max_emails")
 DEFAULT_AGENT_STEPS = 15
 DEFAULT_INTERVAL_HOURS = 24
 DEFAULT_AUDIT_RETENTION_DAYS = 90
+DEFAULT_VULN_FEED_HOURS = 6
 DEFAULT_DISCOVER_INTERVAL_HOURS = 720  # 30 days
 DEFAULT_CHAIN_EVAL_MAX = 10
 DEFAULT_FANOUT_MAX = 5
@@ -584,6 +596,19 @@ def _merge_settings(stored: dict[str, Any]) -> dict[str, Any]:
         "audit_retention_days": stored.get("audit_retention_days")
             if isinstance(stored.get("audit_retention_days"), int) and stored.get("audit_retention_days") >= 1
             else DEFAULT_AUDIT_RETENTION_DAYS,
+        # AI-written, person-approved read-only checks against exposed hosts. Off:
+        # it sends requests to the clients' hosts.
+        "vuln_verify_enabled": stored.get("vuln_verify_enabled") is True,
+        # How often the vulnerability feeds are queried; 0 = only by hand
+        "vuln_feed_interval_hours": stored.get("vuln_feed_interval_hours")
+            if isinstance(stored.get("vuln_feed_interval_hours"), int) and 0 <= stored.get("vuln_feed_interval_hours") <= 168
+            else DEFAULT_VULN_FEED_HOURS,
+        # IntelX leak lookup (needs INTELX_API_KEY too) and how many of the
+        # domain's emails it searches one by one (each search spends credits)
+        "intelx_enabled": stored.get("intelx_enabled") is not False,
+        "intelx_max_emails": stored.get("intelx_max_emails")
+            if isinstance(stored.get("intelx_max_emails"), int) and 1 <= stored.get("intelx_max_emails") <= 100
+            else intelx.DEFAULT_MAX_EMAILS,
         # "" = the built-in default; anything invalid also falls back to it
         "user_agent": clean_user_agent(stored.get("user_agent")) or "",
         **{f"tools_{name}": flag for name, flag in tools.items()},
@@ -610,6 +635,7 @@ def _settings_payload(settings: dict[str, Any]) -> dict[str, Any]:
         },
         "notify": {"configured": bool(os.getenv("NOTIFY_WEBHOOK_URL", "").strip())},
         "leakcheck": {"configured": bool(os.getenv("LEAKCHECK_API_KEY", "").strip())},
+        "intelx": {"configured": bool(intelx.api_key())},
     }
 
 
@@ -683,6 +709,7 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
     # SCAN_WORKERS > 1); modules consult them via tools_runner.tool_enabled().
     tools_runner.set_tool_flags(settings)
     set_user_agent((settings or {}).get("user_agent"))
+    intelx.set_config(settings)
     results: dict[str, Any] = {}
     # Handoff channel for full candidate key values extracted by js_secrets.
     # js_secrets.pop("_raw") fills it; secret_verification reads it via closure.
@@ -1042,7 +1069,7 @@ async def _run_and_persist_scan(scan_id: str, domain: str, domain_id: int | None
         )
     async def on_module_done(module_name: str, results_so_far: dict) -> None:
         try:
-            await _upsert_assets_incremental(dom, results_so_far, scan_id)
+            await _upsert_assets_incremental(dom, results_so_far, scan_id, domain)
         except Exception:
             logger.exception(f"[{scan_id}] Incremental asset upsert failed after {module_name}")
 
@@ -1230,6 +1257,15 @@ def _path_evidence(text: str, mod: dict, list_keys: tuple[str, ...]) -> dict | N
 
 
 def _breach_evidence(text: str, mod: dict) -> dict | None:
+    if text.startswith("IntelX:"):
+        leaked = (mod.get("intelx") or {}).get("leaked") or []
+        out: dict[str, Any] = {}
+        if leaked:
+            out["leaked_emails"] = ", ".join(r["email"] for r in leaked[:10] if r.get("email"))
+            sources = sorted({s for r in leaked for s in r.get("sources") or []})
+            if sources:
+                out["source"] = ", ".join(sources[:6])
+        return out or None
     if text.startswith("LeakCheck:"):
         lc = mod.get("leakcheck") or {}
         out: dict[str, Any] = {}
@@ -1655,10 +1691,11 @@ def _tech_category(name: str) -> str:
     return TECH_CATEGORIES.get(name, "other")
 
 
-def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str], dict]:
-    """Pull unified asset candidates {(type, value): metadata} out of a
+def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str, str], dict]:
+    """Pull unified asset candidates {(type, value, host): metadata} out of a
     completed scan result. Fed from: subdomains, dns, ports, js_secrets,
-    tech, admin, exposed, mobile_apps and reverse_ip modules."""
+    tech, admin, exposed, mobile_apps, reverse_ip and subdomain_eval modules.
+    host is "" for the types whose value already names it (asset_hosts)."""
     modules = result.get("modules", {})
     subs_mod = modules.get("subdomains") or {}
     dns_mod = modules.get("dns") or {}
@@ -1669,12 +1706,13 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str]
     apps_mod = modules.get("mobile_apps") or {}
     reverse_mod = modules.get("reverse_ip") or {}
 
-    wanted: dict[tuple[str, str], dict] = {}
+    wanted: dict[tuple[str, str, str], dict] = {}
 
     # ip -> hostnames that resolve to it (apex A records + subdomain IPs).
     # For host scans result["domain"] is the host itself (dom.domain stays the
     # parent apex), so its A records attribute to the right hostname.
     target = result.get("domain") or dom.domain
+    target_host = target.lower()
     ip_hosts: dict[str, set[str]] = {}
     sub_entries = [s for s in (subs_mod.get("subdomains") or []) if isinstance(s, dict) and s.get("subdomain")]
     for entry in sub_entries:
@@ -1690,10 +1728,10 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str]
     if apex_ip and open_ports:
         ports_by_ip[apex_ip] = [{"port": p["port"], "service": p.get("service")} for p in open_ports]
         for p in ports_by_ip[apex_ip]:
-            wanted[("port", f"{apex_ip}:{p['port']}")] = {"service": p.get("service")}
+            wanted[("port", f"{apex_ip}:{p['port']}", "")] = {"service": p.get("service")}
 
     for entry in sub_entries:
-        wanted[("subdomain", entry["subdomain"])] = {
+        wanted[("subdomain", entry["subdomain"], "")] = {
             "ips": sorted(entry.get("ips") or []),  # sorted: stable metadata, no order-flip history noise
             "http_status": None,  # subdomain_enum does not probe HTTP
             "status": entry.get("status"),
@@ -1704,7 +1742,7 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str]
     # Host scans refresh the scanned host's own subdomain asset in place
     # (fresh IPs from its DNS records; enum/merge blocks only run on full scans).
     if result.get("kind") == "host" and target != dom.domain and not _is_ip(target):
-        key = ("subdomain", target)
+        key = ("subdomain", target, "")
         meta = wanted.get(key)
         host_ips = sorted((dns_mod.get("records") or {}).get("A") or [])
         if meta is None:
@@ -1727,7 +1765,7 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str]
         ip_hosts.setdefault(target, set())
 
     for ip, hosts in ip_hosts.items():
-        wanted[("ip", ip)] = {
+        wanted[("ip", ip, "")] = {
             "domains": sorted(hosts),
             "open_ports": ports_by_ip.get(ip, []),
             # port_scan only probes the apex IP: other IPs' open_ports would
@@ -1737,35 +1775,50 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str]
         }
 
     for path, source in _extract_endpoints(result).items():
-        wanted[("endpoint", path)] = {"source": source}
+        wanted[("endpoint", path, target_host)] = {"source": source}
 
-    tech_versions = tech_mod.get("versions") or {}
-    for tech in tech_mod.get("technologies") or []:
-        if isinstance(tech, str) and tech:
-            meta = {"category": _tech_category(tech)}
-            # Only when known, so assets without a version keep their metadata unchanged
-            if tech_versions.get(tech):
-                meta["version"] = tech_versions[tech]
-            wanted[("technology", tech)] = meta
+    def add_tech(host: str, mod: dict) -> None:
+        versions = mod.get("versions") or {}
+        for tech in mod.get("technologies") or []:
+            if isinstance(tech, str) and tech:
+                meta = {"category": _tech_category(tech)}
+                # Only when known, so assets without a version keep their metadata unchanged
+                if versions.get(tech):
+                    meta["version"] = versions[tech]
+                wanted.setdefault(("technology", tech, host), meta)
 
-    for panel in admin_mod.get("found") or []:
-        if not isinstance(panel, dict):
+    def add_admin(host: str, mod: dict) -> None:
+        for panel in mod.get("found") or []:
+            if not isinstance(panel, dict):
+                continue
+            url = panel.get("url") or panel.get("path")
+            if url:
+                wanted.setdefault(("admin_panel", url, host), {
+                    "http_status": panel.get("status"),
+                    "severity": panel.get("severity"),
+                })
+
+    def add_exposed(host: str, mod: dict) -> None:
+        for exposed in mod.get("exposed") or []:
+            if not isinstance(exposed, dict) or not exposed.get("path"):
+                continue
+            wanted.setdefault(("exposed_file", exposed["path"], host), {
+                "risk": exposed.get("severity") or "low",
+                "url": exposed.get("url"),
+                "description": exposed.get("description"),
+            })
+
+    add_tech(target_host, tech_mod)
+    add_admin(target_host, admin_mod)
+    add_exposed(target_host, exposed_mod)
+    # The chained evaluation looks at other hosts than the scan's target.
+    for entry in (modules.get("subdomain_eval") or {}).get("evaluated") or []:
+        if not isinstance(entry, dict) or not entry.get("subdomain"):
             continue
-        url = panel.get("url") or panel.get("path")
-        if url:
-            wanted[("admin_panel", url)] = {
-                "http_status": panel.get("status"),
-                "severity": panel.get("severity"),
-            }
-
-    for exposed in exposed_mod.get("exposed") or []:
-        if not isinstance(exposed, dict) or not exposed.get("path"):
-            continue
-        wanted[("exposed_file", exposed["path"])] = {
-            "risk": exposed.get("severity") or "low",
-            "url": exposed.get("url"),
-            "description": exposed.get("description"),
-        }
+        host = entry["subdomain"].lower()
+        add_tech(host, entry.get("tech") or {})
+        add_admin(host, entry.get("admin") or {})
+        add_exposed(host, entry.get("exposed") or {})
 
     # Apps rejected in the review workflow never come back (rejection memory).
     rejected_apps = {
@@ -1786,7 +1839,7 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str]
         # the App Store are DIFFERENT assets (the value carries a "store:" prefix
         # that the API serializers strip before display).
         store = app_entry.get("store") or "unknown"
-        wanted[("app", f"{store}:{app_entry['name']}")] = {
+        wanted[("app", f"{store}:{app_entry['name']}", "")] = {
             "name": app_entry["name"],
             "store": app_entry.get("store"),
             "os": app_entry.get("os"),
@@ -1802,7 +1855,7 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str]
     for neighbor in reverse_mod.get("neighbors") or []:
         if not isinstance(neighbor, dict) or not neighbor.get("domain"):
             continue
-        wanted[("neighbor", neighbor["domain"])] = {
+        wanted[("neighbor", neighbor["domain"], "")] = {
             "ip": neighbor.get("ip"),
             "neighbor_of": neighbor.get("neighbor_of"),
         }
@@ -1815,7 +1868,7 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str]
         if attr.get("kind") != "subdomain":
             continue
         host = attr["domain"]
-        key = ("subdomain", host)
+        key = ("subdomain", host, "")
         meta = wanted.get(key)
         if meta is None:
             wanted[key] = {
@@ -1842,10 +1895,10 @@ async def _upsert_assets(dom: Domain, result: dict, scan_id: str) -> None:
     if not candidates:
         return
     existing = await Asset.filter(domain_id=dom.id)
-    seen = {(a.type, a.value): a for a in existing}
+    seen = {(a.type, a.value, a.host): a for a in existing}
     created = updated = 0
-    for (atype, value), meta in candidates.items():
-        key = (atype, value[:1024])
+    for (atype, value, host), meta in candidates.items():
+        key = (atype, value[:1024], host[:255])
         rec = seen.get(key)
         if rec is not None:
             if rec.type == "ip" and not meta.get("domains"):
@@ -1877,17 +1930,17 @@ async def _upsert_assets(dom: Domain, result: dict, scan_id: str) -> None:
             updated += 1
         else:
             await Asset.create(
-                domain_id=dom.id, type=key[0], value=key[1], metadata=meta,
+                domain_id=dom.id, type=key[0], value=key[1], host=key[2], metadata=meta,
                 first_seen_scan_id=scan_id, last_seen_scan_id=scan_id,
             )
             created += 1
     logger.info(f"[{scan_id}] Assets upserted for {dom.domain}: {created} new, {updated} refreshed")
 
 
-async def _upsert_assets_incremental(dom: Domain, results_so_far: dict, scan_id: str) -> None:
+async def _upsert_assets_incremental(dom: Domain, results_so_far: dict, scan_id: str, target: str) -> None:
     """Incremental inventory: upsert assets right after each asset-producing
     module so the inventory is live while the scan is still running."""
-    partial_result = {"domain": dom.domain, "modules": results_so_far}
+    partial_result = {"domain": target, "modules": results_so_far}
     await _upsert_assets(dom, partial_result, scan_id)
 
 
@@ -2201,6 +2254,8 @@ async def _scheduler_loop() -> None:
             if _last_domain_merge is None or now - _last_domain_merge >= timedelta(hours=24):
                 await _merge_duplicate_domains()
                 _last_domain_merge = now
+            if await vuln_alerts.due(settings["vuln_feed_interval_hours"]):
+                await vuln_alerts.request_refresh(scan_queue)
             if settings.get("vuln_scan_enabled", True):
                 due = await Schedule.filter(enabled=True, next_run_at__lte=now).select_related("domain")
                 for sched in due:
@@ -3997,10 +4052,7 @@ async def _build_company_assets(company: Company) -> dict:
     port_count = 0
     new_last_cycle = 0
 
-    for asset in assets:
-        threshold = surface_since.get(asset.domain_id)
-        if threshold and asset.last_seen_at and asset.last_seen_at < threshold and not (asset.metadata or {}).get("manual"):
-            continue  # not seen since the 2nd-last completed scan — no longer current surface
+    for asset in await asset_hosts.current_assets(assets, domains, surface_since):
         meta = asset.metadata or {}
         is_new = asset.first_seen_scan_id == last_scan_by_domain.get(asset.domain_id)
         if is_new:
@@ -4009,6 +4061,7 @@ async def _build_company_assets(company: Company) -> dict:
             "id": asset.id,
             "value": asset.value,
             "domain": dom_names.get(asset.domain_id, ""),
+            "host": asset.host or None,
             "first_seen": asset.first_seen_at.isoformat() if asset.first_seen_at else None,
             "last_seen": asset.last_seen_at.isoformat() if asset.last_seen_at else None,
             "is_new": is_new,
@@ -4300,12 +4353,7 @@ async def _collect_company_hosts(company: Company) -> dict:
     surface_since, last_scan_by_domain = await _surface_thresholds(domains)
 
     assets = await Asset.filter(domain_id__in=list(dom_names)).order_by("type", "value") if dom_names else []
-    current: list[Asset] = []
-    for a in assets:
-        threshold = surface_since.get(a.domain_id)
-        if threshold and a.last_seen_at and a.last_seen_at < threshold and not (a.metadata or {}).get("manual"):
-            continue  # same current-surface rule as _build_company_assets
-        current.append(a)
+    current = await asset_hosts.current_assets(assets, domains, surface_since)
 
     apex_of_domain = {d.id: d.domain.lower() for d in domains}
     hosts: dict[str, dict] = {}
@@ -4442,18 +4490,19 @@ async def _collect_company_hosts(company: Company) -> dict:
         if a.type == "port":
             continue  # already folded into ip_ports
         if a.type == "technology":
-            key = apex_of_domain.get(a.domain_id, "")
+            key = a.host or apex_of_domain.get(a.domain_id, "")
             if key in hosts:
                 hosts[key]["technologies"].append({"name": a.value, "category": meta.get("category") or "other",
                                                    "version": meta.get("version")})
                 host_assets.setdefault(key, []).append(a)
         elif a.type == "endpoint":
-            key = apex_of_domain.get(a.domain_id, "")
+            key = a.host or apex_of_domain.get(a.domain_id, "")
             if key in hosts:
                 hosts[key]["endpoints"].append({"path": a.value, "source": meta.get("source") or ""})
                 host_assets.setdefault(key, []).append(a)
         elif a.type == "admin_panel":
-            key = target_host_key(a.domain_id, _url_hostname(a.value))
+            key = a.host if asset_hosts.on_subdomain(a, apex_of_domain.get(a.domain_id, "")) \
+                else target_host_key(a.domain_id, _url_hostname(a.value))
             if key in hosts:
                 hosts[key]["admin_panels"].append({
                     "url": a.value,
@@ -4463,7 +4512,8 @@ async def _collect_company_hosts(company: Company) -> dict:
                 host_assets.setdefault(key, []).append(a)
                 bump_risk(key, meta.get("severity"))
         elif a.type == "exposed_file":
-            key = target_host_key(a.domain_id, _url_hostname(meta.get("url")))
+            key = a.host if asset_hosts.on_subdomain(a, apex_of_domain.get(a.domain_id, "")) \
+                else target_host_key(a.domain_id, _url_hostname(meta.get("url")))
             if key in hosts:
                 hosts[key]["exposed_files"].append({
                     "path": a.value,
@@ -4604,8 +4654,8 @@ async def company_host_detail(company_id: int, host_value: str):
                     "new": new_meta.get(field),
                 })
 
-    # Recent scans of the parent domain + findings that mention this host.
-    # Host scans are excluded here — the asset detail lists them separately.
+    # Recent scans of the parent domain (host scans are excluded here — the
+    # asset detail lists them separately).
     recent_scans: list[dict] = []
     related_findings: list[dict] = []
     if domain_id is not None:
@@ -4617,18 +4667,17 @@ async def company_host_detail(company_id: int, host_value: str):
             "completed_at": s.completed_at.isoformat() if s.completed_at else None,
             "grade": (s.scorecard or {}).get("grade"),
         } for s in scans]
-        if scans:
-            needle = host["value"].lower()
-            for f in (scans[0].result or {}).get("findings") or []:
-                text = f.get("finding") or ""
-                if needle in text.lower():
-                    related_findings.append({
-                        "module": f.get("module"),
-                        "finding": text,
-                        "risk": f.get("risk"),
-                    })
-                if len(related_findings) >= 50:
-                    break
+
+    # Open findings of this host, plus the domain-level ones that name it (a
+    # "sensitive subdomain" line is filed under the apex).
+    apexes = {d.domain.lower() for d in collected["domains"]}
+    records = await Finding.filter(domain__company_id=company.id, status="open")
+    for f in sorted(records, key=lambda f: -_sev_rank(f.risk)):
+        f_host = (f.host or "").lower()
+        if f_host == key or (key not in apexes and f_host in apexes | {""} and key in f.text.lower()):
+            related_findings.append({"module": f.module, "finding": f.text, "risk": f.risk})
+        if len(related_findings) >= 50:
+            break
 
     return {
         "company_id": company.id,
@@ -4640,9 +4689,149 @@ async def company_host_detail(company_id: int, host_value: str):
     }
 
 
+# ── Vulnerability alerts ─────────────────────────────────────────────────────
+async def _technology_inventory() -> list[dict]:
+    """Every current (host, technology, version) of every domain."""
+    domains = await Domain.all().prefetch_related("company")
+    assets = await Asset.filter(type__in=["technology", "subdomain"])
+    surface_since, _ = await _surface_thresholds(domains)
+    by_id = {d.id: d for d in domains}
+    out = []
+    for a in await asset_hosts.current_assets(assets, domains, surface_since):
+        if a.type != "technology":
+            continue
+        dom = by_id[a.domain_id]
+        out.append({
+            "host": a.host or dom.domain,
+            "company": dom.company.name if dom.company else "",
+            "company_id": dom.company_id,
+            "tech": a.value,
+            "version": (a.metadata or {}).get("version"),
+        })
+    return out
+
+
+@app.get("/api/vuln-alerts")
+async def list_vuln_alerts():
+    inventory = await _technology_inventory()
+    results: dict[int, dict] = {}
+    for r in await VulnCheckResult.all():
+        results.setdefault(r.alert_id, {})[r.host] = r
+    alerts = [vuln_alerts.serialize(a, inventory, results.get(a.id))
+              for a in await VulnAlert.filter(dismissed=False)]
+    alerts.sort(key=lambda a: (not a["kev"], -(a["cvss"] or 0), a["cve_id"]))
+    state = await vuln_alerts.state()
+    settings = await _load_settings()
+    return {
+        "running": vuln_alerts.running(),
+        "queued": vuln_alerts.queued(),
+        "verify_enabled": settings["vuln_verify_enabled"],
+        "verifying": any(a["check"]["running"] for a in alerts),
+        "last_run_at": state.get("last_run_at"),
+        "errors": state.get("errors") or [],
+        "interval_hours": settings["vuln_feed_interval_hours"],
+        "alerts": alerts,
+    }
+
+
+@app.post("/api/vuln-alerts/refresh")
+async def refresh_vuln_alerts(user=Depends(require_role("operator", "admin"))):
+    if await vuln_alerts.request_refresh(scan_queue):
+        await audit_log.record("vuln_alerts.refresh", user)
+    return {"queued": vuln_alerts.queued(), "running": vuln_alerts.running()}
+
+
+class VulnAlertAddRequest(BaseModel):
+    cve_id: str
+
+
+@app.post("/api/vuln-alerts")
+async def add_vuln_alert(request: VulnAlertAddRequest, user=Depends(require_role("operator", "admin"))):
+    try:
+        alert = await vuln_alerts.add_manual(request.cve_id)
+    except vuln_alerts.UnknownCVE as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="CVE.org could not be reached, try again")
+    await audit_log.record("vuln_alerts.add", user, target=alert.cve_id)
+    return vuln_alerts.serialize(alert, await _technology_inventory())
+
+
+@app.post("/api/vuln-alerts/{cve_id}/dismiss")
+async def dismiss_vuln_alert(cve_id: str, user=Depends(require_role("operator", "admin"))):
+    if not await VulnAlert.filter(cve_id=cve_id.upper()).update(dismissed=True):
+        raise HTTPException(status_code=404, detail="Alert not found")
+    await audit_log.record("vuln_alerts.dismiss", user, target=cve_id.upper())
+    return {"dismissed": True}
+
+
+# Read-only verification of an alert on its hosts (see modules/vuln_verify)
+async def _verify_gate() -> None:
+    if not (await _load_settings())["vuln_verify_enabled"]:
+        raise HTTPException(status_code=409, detail="Vulnerability verification is turned off in Settings")
+
+
+def _check_error(e: vuln_alerts.CheckError) -> HTTPException:
+    return HTTPException(status_code=409, detail=str(e))
+
+
+def _actor(user) -> str:
+    return (user.get("email") if isinstance(user, dict) else getattr(user, "email", None)) or "unknown"
+
+
+@app.post("/api/vuln-alerts/{cve_id}/check/prepare")
+async def prepare_vuln_check(cve_id: str, user=Depends(require_role("operator", "admin"))):
+    await _verify_gate()
+    try:
+        alert = await vuln_alerts.prepare_check(cve_id)
+    except vuln_alerts.CheckError as e:
+        raise _check_error(e)
+    await audit_log.record("vuln_alerts.check.prepare", user, target=alert.cve_id,
+                           detail={"source": alert.check_source, "status": alert.check_status})
+    return {"status": alert.check_status}
+
+
+class VulnCheckApproval(BaseModel):
+    hash: str
+
+
+@app.post("/api/vuln-alerts/{cve_id}/check/approve")
+async def approve_vuln_check(cve_id: str, request: VulnCheckApproval,
+                             user=Depends(require_role("operator", "admin"))):
+    await _verify_gate()
+    try:
+        alert = await vuln_alerts.approve_check(cve_id, request.hash, _actor(user))
+    except vuln_alerts.CheckError as e:
+        raise _check_error(e)
+    await audit_log.record("vuln_alerts.check.approve", user, target=alert.cve_id, detail={"hash": alert.check_hash})
+    return {"status": alert.check_status}
+
+
+@app.post("/api/vuln-alerts/{cve_id}/check/reject")
+async def reject_vuln_check(cve_id: str, user=Depends(require_role("operator", "admin"))):
+    await _verify_gate()
+    try:
+        await vuln_alerts.reject_check(cve_id)
+    except vuln_alerts.CheckError as e:
+        raise _check_error(e)
+    await audit_log.record("vuln_alerts.check.reject", user, target=cve_id.upper())
+    return {"status": "rejected"}
+
+
+@app.post("/api/vuln-alerts/{cve_id}/check/run")
+async def run_vuln_check(cve_id: str, user=Depends(require_role("operator", "admin"))):
+    await _verify_gate()
+    try:
+        hosts = await vuln_alerts.request_check_run(scan_queue, cve_id, await _technology_inventory())
+    except vuln_alerts.CheckError as e:
+        raise _check_error(e)
+    await audit_log.record("vuln_alerts.check.run", user, target=cve_id.upper(), detail={"hosts": hosts})
+    return {"queued": hosts}
+
+
 # ── Inventory export (csv|json download) ─────────────────────────────────────
 ASSETS_CSV_COLUMNS = [
-    "type", "value", "domain", "detail", "ips", "ports",
+    "type", "value", "domain", "host", "detail", "ips", "ports",
     "http_status", "risk", "first_seen", "last_seen", "is_new",
 ]
 
@@ -4656,6 +4845,7 @@ def _assets_csv_rows(payload: dict) -> list[dict]:
             "type": atype,
             "value": item.get("value", ""),
             "domain": item.get("domain", ""),
+            "host": item.get("host") or "",
             "detail": "",
             "ips": "",
             "ports": "",
@@ -4852,17 +5042,26 @@ async def company_assets_diff(
 
     from_at, to_at = from_scan.completed_at, to_scan.completed_at
     assets = await Asset.filter(domain_id__in=domain_ids)
+    apexes = {d.id: d.domain for d in await Domain.filter(id__in=domain_ids)}
+    host_scans = await asset_hosts.host_scan_times(list(apexes), until=to_at)
     added: dict[str, list[str]] = {group: [] for group in ASSET_TYPE_GROUPS.values()}
     removed: dict[str, list[str]] = {group: [] for group in ASSET_TYPE_GROUPS.values()}
     for asset in assets:
         group = ASSET_TYPE_GROUPS.get(asset.type)
         if group is None:
             continue
+        apex = apexes.get(asset.domain_id, "")
         if asset.first_seen_at and from_at < asset.first_seen_at <= to_at:
-            added[group].append(asset.value)
+            added[group].append(asset_hosts.label(asset, apex, asset.value))
         elif (asset.last_seen_at and from_at < asset.last_seen_at <= to_at
               and asset.first_seen_at and asset.first_seen_at <= from_at):
-            removed[group].append(asset.value)
+            # A subdomain's technology/path is only gone if a later scan of
+            # that host did not see it; the apex scan never looks there.
+            if asset_hosts.on_subdomain(asset, apex):
+                times = host_scans.get((asset.domain_id, asset.host), [])
+                if not times or times[0] <= asset.last_seen_at:
+                    continue
+            removed[group].append(asset_hosts.label(asset, apex, asset.value))
     for group in added:
         added[group].sort()
         removed[group].sort()
@@ -4886,7 +5085,7 @@ async def company_assets_diff(
                 continue
             key = (row.asset_id, field)
             entry = collapsed.setdefault(key, {
-                "value": row.asset.value,
+                "value": asset_hosts.label(row.asset, apexes.get(row.asset.domain_id, ""), row.asset.value),
                 "field": field,
                 "old": old_meta.get(field),
                 "new": new_meta.get(field),
@@ -4961,6 +5160,7 @@ async def company_changes(company_id: int, from_: str = Query(alias="from"), to:
         else:
             in_period.append(sc)
 
+    host_scans = await asset_hosts.host_scan_times(domain_ids, until=to_at)
     groups = list(ASSET_TYPE_GROUPS.values())
     added: dict[str, list[str]] = {g: [] for g in groups}
     removed: dict[str, list[str]] = {g: [] for g in groups}
@@ -4970,14 +5170,20 @@ async def company_changes(company_id: int, from_: str = Query(alias="from"), to:
             continue
         meta = asset.metadata or {}
         shown = (meta.get("name") or asset.value.split(":", 1)[-1]) if asset.type == "app" else asset.value
+        shown = asset_hosts.label(asset, dom_names.get(asset.domain_id, ""), shown)
         if asset.first_seen_at and from_at < asset.first_seen_at <= to_at:
             added[group].append(shown)
         elif (asset.first_seen_at and asset.first_seen_at <= from_at and not meta.get("manual")
               and asset.last_seen_at and from_at <= asset.last_seen_at):
             # Gone: last seen inside the period AND a later scan (still within it)
             # ran without seeing it. Without that scan we can't say it left.
-            latest = latest_by_domain.get(asset.domain_id)
-            if latest and latest.completed_at > asset.last_seen_at and asset.last_seen_at <= to_at:
+            if asset_hosts.on_subdomain(asset, dom_names.get(asset.domain_id, "")):
+                times = host_scans.get((asset.domain_id, asset.host), [])
+                latest_at = times[0] if times else None
+            else:
+                latest = latest_by_domain.get(asset.domain_id)
+                latest_at = latest.completed_at if latest else None
+            if latest_at and latest_at > asset.last_seen_at and asset.last_seen_at <= to_at:
                 removed[group].append(shown)
     for g in groups:
         added[g].sort(); removed[g].sort()
@@ -4996,7 +5202,8 @@ async def company_changes(company_id: int, from_: str = Query(alias="from"), to:
             if old_meta.get(field) == new_meta.get(field):
                 continue
             entry = collapsed.setdefault((row.asset_id, field), {
-                "value": row.asset.value, "field": field,
+                "value": asset_hosts.label(row.asset, dom_names.get(row.asset.domain_id, ""), row.asset.value),
+                "field": field,
                 "old": old_meta.get(field), "new": new_meta.get(field), "_group": group,
             })
             entry["new"] = new_meta.get(field)
@@ -5138,11 +5345,29 @@ class SettingsUpdateRequest(BaseModel):
     audit_retention_days: int | None = None
     triage_enabled: bool | None = None
     learned_auto_approve: bool | None = None
+    vuln_feed_interval_hours: int | None = None
+    vuln_verify_enabled: bool | None = None
+    intelx_enabled: bool | None = None
+    intelx_max_emails: int | None = None
     tools_subfinder: bool | None = None
     tools_httpx: bool | None = None
     tools_katana: bool | None = None
     tools_naabu: bool | None = None
     tools_trufflehog: bool | None = None
+
+    @field_validator("intelx_max_emails")
+    @classmethod
+    def validate_intelx_max(cls, v: int | None) -> int | None:
+        if v is not None and not (1 <= v <= 100):
+            raise ValueError("intelx_max_emails must be 1..100")
+        return v
+
+    @field_validator("vuln_feed_interval_hours")
+    @classmethod
+    def validate_vuln_feed(cls, v: int | None) -> int | None:
+        if v is not None and not (0 <= v <= 168):
+            raise ValueError("vuln_feed_interval_hours must be 0..168")
+        return v
 
     @field_validator("agent_default_steps")
     @classmethod
@@ -5247,6 +5472,10 @@ async def update_settings(request: SettingsUpdateRequest, user=Depends(require_r
         "audit_retention_days": request.audit_retention_days,
         "triage_enabled": request.triage_enabled,
         "learned_auto_approve": request.learned_auto_approve,
+        "vuln_feed_interval_hours": request.vuln_feed_interval_hours,
+        "vuln_verify_enabled": request.vuln_verify_enabled,
+        "intelx_enabled": request.intelx_enabled,
+        "intelx_max_emails": request.intelx_max_emails,
         "tools_subfinder": request.tools_subfinder,
         "tools_httpx": request.tools_httpx,
         "tools_katana": request.tools_katana,
