@@ -3,6 +3,7 @@ import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router-dom'
+import IntelxReveal from './IntelxReveal'
 import {
   ArrowLeft,
   Bot,
@@ -689,6 +690,17 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                               </p>
                             )}
                             {row.module === 'breach' && <LeakcheckLookup available={leakcheckAvailable} />}
+                            {row.module === 'breach' && !readOnly && Array.isArray(row.evidence?.leaked_emails) && (
+                              <div className="rounded-md bg-dark-900/50 border border-dark-800 px-3 py-2 mt-1 space-y-2">
+                                <p className="text-[11px] text-dark-500">{t('remediation.intelx.label')}</p>
+                                {(row.evidence?.leaked_emails as string[]).map((email) => (
+                                  <div key={email} className="flex flex-wrap items-start gap-3">
+                                    <span className="font-mono text-dark-200 break-all min-w-[200px]">{email}</span>
+                                    <IntelxReveal email={email} />
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                             {row.evidence && Object.keys(row.evidence).length > 0 && (
                               <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5 rounded-md bg-dark-900/50 border border-dark-800 px-3 py-2 mt-1">
                                 {Object.entries(row.evidence).map(([key, value]) => (

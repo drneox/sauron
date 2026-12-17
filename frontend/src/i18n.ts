@@ -902,6 +902,9 @@ const en = {
         noise: 'AI: likely noise',
       },
     },
+    intelx: {
+      label: 'Emails found in leaks (IntelX) — view the credentials on demand',
+    },
     leakcheck: {
       label: 'Check a specific email or username',
       placeholder: 'name@company.com',
@@ -915,6 +918,7 @@ const en = {
     evidence: {
       source: 'Source',
       leaked_fields: 'Leaked fields',
+      leaked_emails: 'Leaked emails',
       endpoints: 'Endpoints',
       cloud_hosts: 'Cloud hosts',
       breach_date: 'Breach date',
@@ -1329,6 +1333,13 @@ const en = {
       title: 'Breach & Leak Detection',
       knownBreaches: 'Known Breaches',
       leakcheckRecords: 'LeakCheck Records',
+      intelxView: 'View credentials',
+      intelxHide: 'Hide',
+      intelxNotConfigured: 'IntelX is not configured on the server.',
+      intelxLookupError: 'Lookup failed: {{msg}}',
+      intelxNoRecords: 'IntelX has no records for this email.',
+      intelxNoContent: 'IntelX lists records but their content could not be read (your plan or credits may not include it).',
+      intelxDisclaimer: 'Queried from IntelX on demand. It is not saved and the lookup is logged in the audit log.',
       intelxTitle: 'Emails found in leaks (IntelX)',
       intelxSummary: '{{leaked}} of {{searched}} emails checked',
       intelxTruncated: '({{searched}} of {{total}} emails known to IntelX were checked — raise the limit in Settings)',
@@ -2248,6 +2259,9 @@ const es: typeof en = {
         noise: 'IA: probable ruido',
       },
     },
+    intelx: {
+      label: 'Correos encontrados en filtraciones (IntelX) — ver las credenciales bajo demanda',
+    },
     leakcheck: {
       label: 'Verificar un correo o usuario específico',
       placeholder: 'nombre@empresa.com',
@@ -2261,6 +2275,7 @@ const es: typeof en = {
     evidence: {
       source: 'Fuente',
       leaked_fields: 'Campos filtrados',
+      leaked_emails: 'Correos filtrados',
       endpoints: 'Endpoints',
       cloud_hosts: 'Hosts de nube',
       breach_date: 'Fecha de la brecha',
@@ -2675,6 +2690,13 @@ const es: typeof en = {
       title: 'Detección de brechas y filtraciones',
       knownBreaches: 'Brechas conocidas',
       leakcheckRecords: 'Registros LeakCheck',
+      intelxView: 'Ver credenciales',
+      intelxHide: 'Ocultar',
+      intelxNotConfigured: 'IntelX no está configurado en el servidor.',
+      intelxLookupError: 'La consulta falló: {{msg}}',
+      intelxNoRecords: 'IntelX no tiene registros de este correo.',
+      intelxNoContent: 'IntelX lista registros pero no se pudo leer su contenido (tu plan o tus créditos pueden no incluirlo).',
+      intelxDisclaimer: 'Consultado en IntelX bajo demanda. No se guarda y la consulta queda en el registro de auditoría.',
       intelxTitle: 'Correos encontrados en filtraciones (IntelX)',
       intelxSummary: '{{leaked}} de {{searched}} correos revisados',
       intelxTruncated: '(se revisaron {{searched}} de {{total}} correos que IntelX conoce — sube el límite en Configuración)',
