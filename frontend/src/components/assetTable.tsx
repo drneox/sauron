@@ -242,6 +242,19 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
     }
   }
 
+  const removeLeakHost = async (a: WithCompany<NeighborAsset>) => {
+    if (a.id == null) return
+    if (!confirm(t('assets.removeExternalConfirm', { name: a.value }))) return
+    try {
+      await axios.delete(`/api/assets/${a.id}`)
+      setRemovedIds((prev) => new Set(prev).add(a.id!))
+      onChanged?.()
+    } catch (err: unknown) {
+      const msg = axios.isAxiosError(err) ? err.response?.data?.detail || err.message : t('common.unknownError')
+      alert(t('assets.reviewError', { msg }))
+    }
+  }
+
   const emptyRow = (cols: number) => (
     <tr>
       <td colSpan={cols} className="px-3 py-8 text-center text-dark-500 text-sm">
@@ -557,7 +570,7 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
   }
 
   if (category === 'neighbors') {
-    const rows = (assets?.neighbors ?? []).filter(match)
+    const rows = (assets?.neighbors ?? []).filter(match).filter((a) => !(a.id != null && removedIds.has(a.id)))
     return (
       <div>
         <p className="px-3 py-2 text-xs text-dark-500 italic">
@@ -569,17 +582,30 @@ export function AssetTable({ category, assets, search, showCompany = false, doma
               <th className={th}>{t('assets.col.neighborDomain')}</th>
               <CompanyTh show={showCompany} />
               <th className={th}>{t('assets.col.sharedIp')}</th>
+              <th className={th}>{t('assets.col.relation')}</th>
               <th className={th}>{t('assets.col.neighborOf')}</th>
               <th className={th}>{t('assets.col.firstSeen')}</th>
               <th className={th}>{t('assets.col.lastSeen')}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-dark-800">
-            {rows.length === 0 ? emptyRow(5 + extraCol) : rows.map((a) => (
+            {rows.length === 0 ? emptyRow(6 + extraCol) : rows.map((a) => (
               <tr key={`${a.company ?? ''}:${a.ip ?? ''}:${a.value}`} className="hover:bg-dark-800/40">
-                <LinkValueCell asset={a} href={`https://${a.value}`} />
+                {/* hosts seen in leaks are never linked: a lookalike should not be one click away */}
+                <LinkValueCell asset={a} href={a.relation && a.relation !== 'cohosted' ? null : `https://${a.value}`} extra={
+                  a.id != null && a.relation && a.relation !== 'cohosted' ? (
+                    <button
+                      onClick={() => removeLeakHost(a)}
+                      title={t('assets.removeExternalTitle')}
+                      className="p-0.5 text-dark-500 hover:text-red-600 hover:bg-red-50 rounded transition-colors duration-150"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  ) : undefined
+                } />
                 <CompanyCell asset={a} show={showCompany} />
                 <td className={clsx(td, 'font-mono whitespace-nowrap')}>{a.ip ?? '—'}</td>
+                <td className={clsx(td, 'whitespace-nowrap')}>{t(`assets.relation.${a.relation ?? 'cohosted'}`)}</td>
                 <td className={td}>{a.neighbor_of ?? a.domain ?? '—'}</td>
                 <SeenCells asset={a} />
               </tr>

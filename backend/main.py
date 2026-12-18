@@ -1740,6 +1740,18 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
             "sources": sorted(entry.get("sources") or []),
         }
 
+    # Hosts outside the domain that the same leaks mention (lookalikes, sister
+    # domains, third-party sites): inventory only, filed with the neighbors but
+    # with no shared IP. Never resolved or scanned.
+    for rel in (subs_mod.get("related_hosts") or []):
+        if isinstance(rel, dict) and rel.get("host"):
+            wanted.setdefault(("neighbor", rel["host"], ""), {
+                "ip": None,
+                "neighbor_of": dom.domain,
+                "relation": rel.get("relation") or "mentioned",
+                "source": rel.get("source") or "intelx",
+            })
+
     # Host scans refresh the scanned host's own subdomain asset in place
     # (fresh IPs from its DNS records; enum/merge blocks only run on full scans).
     if result.get("kind") == "host" and target != dom.domain and not _is_ip(target):
@@ -1908,6 +1920,9 @@ async def _upsert_assets(dom: Domain, result: dict, scan_id: str) -> None:
                 old_ports = (rec.metadata or {}).get("open_ports")
                 if old_ports:
                     meta = meta | {"open_ports": old_ports}
+            if rec.type == "neighbor" and (rec.metadata or {}).get("relation") == "used_by_org":
+                # Confirmed from a leaked credential line: a scan's guess never downgrades it
+                meta = meta | {"relation": "used_by_org", "source": (rec.metadata or {}).get("source") or "intelx"}
             if (rec.metadata or {}).get("manual"):
                 # Added by hand: a scan may refresh its data but never un-approve it
                 meta = meta | {"manual": True, "suspicious": False, "llm_verdict": "official"}
@@ -3765,6 +3780,64 @@ async def update_finding_status(
     return _serialize_finding(rec)
 
 
+LEAK_HOSTS_PER_QUERY = 10
+
+
+async def _adopt_leaked_hosts(email: str, result: dict) -> list[dict]:
+    """Sites that appear next to this email's credentials in the leaked lines
+    join the inventory of the company that owns the email's domain: hosts under
+    that domain as subdomains (only if they resolve in DNS), any other host as an
+    external `neighbor` with relation "used_by_org". Only hostnames are stored —
+    never the line, URL or secret — and nothing is visited. Removable from the
+    assets view like any other asset."""
+    email_domain = email.rsplit("@", 1)[-1].strip().lower()
+    owner = None
+    for d in await Domain.all():
+        name = d.domain.lower()
+        if (email_domain == name or email_domain.endswith("." + name)) and (owner is None or len(name) > len(owner.domain)):
+            owner = d
+    if owner is None:
+        return []
+    apex = owner.domain.lower()
+    hosts: list[str] = []
+    for rec in result.get("records") or []:
+        for line in rec.get("lines") or []:
+            h = line.get("host")
+            if h and h != apex and h not in hosts:
+                hosts.append(h)
+    added: list[dict] = []
+    sem = asyncio.Semaphore(1)
+    for host in hosts[:LEAK_HOSTS_PER_QUERY]:
+        if intelx.in_domain(host, apex):
+            existing = await Asset.get_or_none(domain_id=owner.id, type="subdomain", value=host, host="")
+            if existing is not None:
+                continue
+            resolved = await subdomain_enum._resolve_async(host, sem)
+            if not resolved:
+                continue
+            await Asset.create(
+                domain_id=owner.id, type="subdomain", value=host, host="",
+                metadata={"ips": sorted(resolved["ips"]), "http_status": None, "status": "active",
+                          "sensitive": False, "sources": ["intelx"]},
+                first_seen_scan_id="manual", last_seen_scan_id="manual")
+            added.append({"host": host, "kind": "subdomain"})
+            continue
+        existing = await Asset.get_or_none(domain_id=owner.id, type="neighbor", value=host, host="")
+        if existing is not None:
+            meta = dict(existing.metadata or {})
+            if meta.get("relation") == "used_by_org":
+                continue
+            existing.metadata = meta | {"relation": "used_by_org", "source": "intelx"}
+            await existing.save()
+        else:
+            await Asset.create(
+                domain_id=owner.id, type="neighbor", value=host, host="",
+                metadata={"ip": None, "neighbor_of": apex, "relation": "used_by_org", "source": "intelx"},
+                first_seen_scan_id="manual", last_seen_scan_id="manual")
+        added.append({"host": host, "kind": "external"})
+    return added
+
+
 @app.get("/api/intelx/query")
 async def intelx_query(term: str, user=Depends(require_role("operator", "admin"))):
     """On-demand lookup of one leaked email in IntelX: the records behind it,
@@ -3775,8 +3848,15 @@ async def intelx_query(term: str, user=Depends(require_role("operator", "admin")
         return {"status": "error", "error": "IntelX is turned off in Settings"}
     logger.info(f"IntelX manual query by {getattr(user, 'email', user)} (term redacted)")
     result = await asyncio.to_thread(intelx.lookup, term)
+    if result.get("status") == "ok":
+        try:
+            result["inventory"] = await _adopt_leaked_hosts(term, result)
+        except Exception as e:  # inventory is a bonus: never lose the lookup itself
+            logger.warning(f"IntelX host adoption failed: {type(e).__name__}")
+            result["inventory"] = []
     await audit_log.record("intelx.query", user,
-                           detail={"term_hash": audit_log.redact_term(term), "result": result.get("status")})
+                           detail={"term_hash": audit_log.redact_term(term), "result": result.get("status"),
+                                   "inventory_added": len(result.get("inventory") or [])})
     if result.get("status") == "error" and result.get("error") == "invalid_term":
         raise HTTPException(status_code=400, detail="term must be an email address")
     return result
@@ -4173,6 +4253,7 @@ async def _build_company_assets(company: Company) -> dict:
             grouped["neighbors"].append(base | {
                 "ip": meta.get("ip"),
                 "neighbor_of": meta.get("neighbor_of"),
+                "relation": meta.get("relation") or "cohosted",
             })
 
     return {

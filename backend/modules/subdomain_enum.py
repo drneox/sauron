@@ -10,9 +10,10 @@ import httpx
 import dns.resolver
 import logging
 import re
+import uuid
 from typing import Any
 
-from modules import tools_runner
+from modules import intelx, tools_runner
 from modules.discovery_sources import (
     certspotter_subs,
     crtsh_subs,
@@ -85,6 +86,17 @@ COMMON_SUBS = [
 ]
 
 
+async def _intelx_hosts(domain: str) -> dict:
+    return await asyncio.to_thread(intelx.leaked_hosts, domain)
+
+
+async def _wildcard_ips(domain: str, semaphore: asyncio.Semaphore) -> set[str]:
+    """IPs a made-up label resolves to: non-empty when the domain has wildcard
+    DNS, where any invented name "exists"."""
+    probe = await _resolve_async(f"sauron-nx-{uuid.uuid4().hex[:12]}.{domain}", semaphore)
+    return set(probe["ips"]) if probe else set()
+
+
 async def _resolve_async(domain: str, semaphore: asyncio.Semaphore) -> dict | None:
     async with semaphore:
         # Use get_running_loop() — safe inside a coroutine (get_event_loop() is deprecated in 3.10+)
@@ -144,11 +156,19 @@ async def _run_async(domain: str) -> dict[str, Any]:
         "wayback": wayback_subs(domain),
         "hackertarget": _hackertarget(domain),
         "grep.app": grepapp_hosts(domain),
+        "intelx": _intelx_hosts(domain),
         "securitytrails": securitytrails_subs(domain),
         "otx": otx_subs(domain),
         "subfinder": _subfinder(domain),
     }
-    gathered = await asyncio.gather(*source_funcs.values(), return_exceptions=True)
+    gathered = list(await asyncio.gather(*source_funcs.values(), return_exceptions=True))
+    # IntelX answers with {"subdomains", "related"}: the second part is not an
+    # enumeration source, it is hosts outside the domain (see leaked_hosts).
+    related: dict[str, str] = {}
+    i = list(source_funcs).index("intelx")
+    if isinstance(gathered[i], dict):
+        related = gathered[i]["related"]
+        gathered[i] = gathered[i]["subdomains"]
 
     sources_map: dict[str, set[str]] = {}
     source_counts: dict[str, int] = {}
@@ -175,6 +195,12 @@ async def _run_async(domain: str) -> dict[str, Any]:
     found = [r for r in results if r is not None]
     for item in found:
         item["sources"] = sorted(sources_map.get(item["subdomain"], set()))
+    # A name only a leak mentions proves nothing if the domain answers for any
+    # label: drop those whose IPs are just the wildcard's.
+    if any(i["sources"] == ["intelx"] for i in found):
+        wildcard = await _wildcard_ips(domain, semaphore)
+        if wildcard:
+            found = [i for i in found if not (i["sources"] == ["intelx"] and set(i["ips"]) <= wildcard)]
 
     # Risk: any sensitive subdomain exposed. Matched by whole label token, not
     # substring — "ci" as a raw substring matches "beneficios"/"servicio"/
@@ -214,6 +240,8 @@ async def _run_async(domain: str) -> dict[str, Any]:
         "certspotter_count": source_counts["certspotter"],
         "wayback_count": source_counts["wayback"],
         "grepapp_count": source_counts["grep.app"],
+        "intelx_count": source_counts["intelx"],
+        "related_hosts": [{"host": h, "relation": r, "source": "intelx"} for h, r in sorted(related.items())],
         "subfinder_count": source_counts["subfinder"],
         "passive_count": len(passive_subs),
         "brute_force_count": len([r for r in found if r["subdomain"] not in passive_subs]),
