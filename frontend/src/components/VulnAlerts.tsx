@@ -76,6 +76,12 @@ function wafText(t: (key: string) => string, h: VulnHost): string {
   return t('vulnAlerts.waf.no')
 }
 
+/** These files are built in the browser, so the server never sees the download:
+ *  tell it, for the audit log. A failure here must never block the download. */
+function reportDownload(body: { kind: 'nuclei_template' | 'alerts_csv'; cve_id?: string; rows?: number }) {
+  axios.post('/api/audit/download', body).catch(() => undefined)
+}
+
 /** One row per alert and exposed host (an alert with no host still gets a row). */
 function exportAlerts(
   t: (key: string) => string, alerts: VulnAlert[], company: string | null, filename: string,
@@ -107,6 +113,7 @@ function exportAlerts(
       ].map(safeCell))
     }
   }
+  reportDownload({ kind: 'alerts_csv', rows: rows.length })
   downloadCsv(filename, headers, rows)
 }
 
@@ -133,6 +140,7 @@ function downloadTemplate(alert: VulnAlert) {
     '',
     c.template,
   ]).filter((l, i) => l !== '' || i > 4).join('\n')
+  reportDownload({ kind: 'nuclei_template', cve_id: alert.cve_id })
   const url = URL.createObjectURL(new Blob([text], { type: 'text/yaml;charset=utf-8' }))
   const a = document.createElement('a')
   a.href = url
