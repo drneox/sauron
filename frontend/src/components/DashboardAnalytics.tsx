@@ -57,6 +57,30 @@ interface Analytics {
   rating_trend: { date: string; company: string; score: number }[]
   remediation: { company: string; open: number; accepted: number; fixed: number; false_positive?: number }[]
   assets_per_company: Record<string, string | number>[]
+  coverage: {
+    days: number
+    hosts: { total: number; scanned: number; recent: number }
+    ips: { total: number; scanned: number; loose: number; loose_scanned: number }
+  } | null
+}
+
+const pct = (n: number, total: number) => (total > 0 ? Math.round((n / total) * 100) : 0)
+
+function CoverageBar({ label, hint, value, total, color }: { label: string; hint?: string; value: number; total: number; color: string }) {
+  const p = pct(value, total)
+  return (
+    <div title={hint}>
+      <div className="flex items-baseline justify-between gap-2 text-xs">
+        <span className="text-dark-300">{label}</span>
+        <span className="text-dark-500 tabular-nums">
+          <span className="font-semibold text-dark-200">{value.toLocaleString()}</span> / {total.toLocaleString()} · {p}%
+        </span>
+      </div>
+      <div className="h-2 rounded-full bg-dark-900 overflow-hidden mt-1" role="progressbar" aria-valuenow={p} aria-valuemin={0} aria-valuemax={100} aria-label={label}>
+        <div className="h-full rounded-full" style={{ width: `${p}%`, background: color }} />
+      </div>
+    </div>
+  )
 }
 
 const chartText = { fontSize: 11, fill: '#64748b' }
@@ -109,11 +133,36 @@ export default function DashboardAnalytics({ companyId, domain = null }: { compa
   const hasRatings = ratingRows.length > 1
   const hasRemediation = data.remediation.length > 0
   const hasAssetsPerCompany = data.assets_per_company.length > 1
-  if (!hasFindings && !hasSurface && !hasRatings && !hasRemediation && !hasAssetsPerCompany) return null
+  const cov = data.coverage
+  const hasCoverage = !!cov && cov.hosts.total > 0
+  if (!hasCoverage && !hasFindings && !hasSurface && !hasRatings && !hasRemediation && !hasAssetsPerCompany) return null
 
   return (
     <SectionCard title={t('analytics.title')} icon={<BarChart3 />}>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {hasCoverage && cov && (
+          <div className="border border-dark-800 rounded-xl p-3 space-y-3 md:col-span-2">
+            <div>
+              <h4 className="text-xs font-semibold text-dark-500 uppercase tracking-wider">{t('analytics.coverage.title')}</h4>
+              <p className="text-[11px] text-dark-500 mt-0.5">{t('analytics.coverage.hint')}</p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-3">
+              <CoverageBar label={t('analytics.coverage.hosts')} hint={t('analytics.coverage.hostsHint')}
+                value={cov.hosts.scanned} total={cov.hosts.total} color="#7c3aed" />
+              <CoverageBar label={t('analytics.coverage.hostsRecent', { days: cov.days })}
+                value={cov.hosts.recent} total={cov.hosts.total} color="#059669" />
+              {cov.ips.total > 0 && (
+                <CoverageBar label={t('analytics.coverage.ips')} hint={t('analytics.coverage.ipsHint')}
+                  value={cov.ips.scanned} total={cov.ips.total} color="#0891b2" />
+              )}
+              {cov.ips.loose > 0 && (
+                <CoverageBar label={t('analytics.coverage.loose')} hint={t('analytics.coverage.looseHint')}
+                  value={cov.ips.loose_scanned} total={cov.ips.loose} color="#d97706" />
+              )}
+            </div>
+          </div>
+        )}
+
         {hasFindings && (
           <div className="border border-dark-800 rounded-xl p-3">
             <h4 className="text-xs font-semibold text-dark-500 uppercase tracking-wider mb-2">{t('analytics.bySeverity')}</h4>

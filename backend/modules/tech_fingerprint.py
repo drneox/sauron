@@ -29,6 +29,9 @@ TECH_PATTERNS = [
     ("Apache", "server", r"apache"),
     ("Nginx", "server", r"nginx"),
     ("IIS", "server", r"microsoft-iis"),
+    # HTTP.sys, Windows' own HTTP server: what answers on WinRM (5985/5986), SSRS,
+    # WCF and many API hosts, with no IIS in front
+    ("Microsoft HTTPAPI", "server", r"microsoft-httpapi"),
     ("LiteSpeed", "server", r"litespeed"),
     ("OpenResty", "server", r"openresty"),
     ("Tomcat", "server", r"apache-coyote|tomcat"),
@@ -97,6 +100,7 @@ VERSION_PATTERNS = [
     ("Nginx", "server", r"nginx/(\d[\w.\-]*)"),
     ("Apache", "server", r"apache/(\d[\d.]*)"),
     ("IIS", "server", r"microsoft-iis/(\d[\d.]*)"),
+    ("Microsoft HTTPAPI", "server", r"microsoft-httpapi/(\d[\d.]*)"),
     ("OpenResty", "server", r"openresty/(\d[\d.]*)"),
     ("LiteSpeed", "server", r"litespeed/(\d[\d.]*)"),
     ("PHP", "x-powered-by", r"php/(\d[\d.]*)"),
@@ -132,7 +136,7 @@ MAX_WP_EXTENSIONS = 15
 
 # Wappalyzer (httpx -tech-detect) names → the names used above.
 HTTPX_ALIASES = {
-    "apache http server": "Apache", "microsoft asp.net": "ASP.NET", "microsoft iis": "IIS",
+    "apache http server": "Apache", "microsoft asp.net": "ASP.NET", "microsoft iis": "IIS", "microsoft httpapi": "Microsoft HTTPAPI",
     "amazon cloudfront": "AWS CloudFront", "express": "Express.js", "nginx": "Nginx",
     "openresty": "OpenResty", "litespeed": "LiteSpeed", "apache tomcat": "Tomcat",
 }

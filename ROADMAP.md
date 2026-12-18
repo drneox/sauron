@@ -22,6 +22,9 @@ The agent's tool lines (`[enumerate_subdomains] …`) and the deterministic modu
 ### Proactive insights
 Persist "what changed" notices (new critical chains, KEV alerts touching the inventory, grade drops, new hosts) when a scan or feed refresh finishes, show them as a badge in the app and let SauronBot mention them when opened; optionally reuse the webhook. Deterministic first, LLM narration later.
 
+### Pick the domain when adding an IP by hand
+An IP added to a company by hand is kept by a hidden holder domain (`without.domain`) because nothing resolves to it. When the IP does belong to one of the company's domains, add a domain selector to the add-host modal (default: no domain) so the IP is stored under that domain instead of the holder.
+
 ### Per-host ports
 Ports are measured per IP and rolled up to the hosts that resolve to it. Probing host:port with SNI / Host headers would give real per-host ports on shared IPs.
 
