@@ -302,10 +302,12 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
   // Alerts that touch nothing in scope stay out, unless someone asked for them by id
   const inScope = everything.filter((a) =>
     cvePick.length ? cvePick.includes(a.cve_id) : a.manual || hostsFor(a, scope).length > 0)
-  // New ones first; the sort is stable, so the rest keep the feed's order
-  const alerts = newIds && newIds.size > 0
-    ? [...inScope].sort((a, b) => Number(newIds.has(b.cve_id)) - Number(newIds.has(a.cve_id)))
-    : inScope
+  // Most urgent first: new, then actively exploited, then by CVSS. The sort is
+  // stable, so ties keep the feed's order
+  const alerts = [...inScope].sort((a, b) =>
+    Number(newIds?.has(b.cve_id) ?? false) - Number(newIds?.has(a.cve_id) ?? false)
+    || Number(b.kev) - Number(a.kev)
+    || (b.cvss ?? 0) - (a.cvss ?? 0))
   const shown = showAll ? alerts : alerts.slice(0, COLLAPSED)
   const byCompany = canFilter && groupBy === 'company'
   const exposure = byCompany
