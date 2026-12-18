@@ -475,6 +475,87 @@ SKIP_ON_VULN_ONLY = {"whois", "subdomains", "reverse_ip", "mobile_apps"}
 # that work on the address itself make sense.
 IP_SCAN_MODULES = {"ports", "blacklist"}
 
+# An IP can also serve web on its own (a default site, an admin panel by address),
+# with no hostname involved. These modules probe http(s)://<ip> on the default
+# ports, so they run only after `ports` saw 80 or 443 open. ssl and tls are left
+# out: they judge the certificate against a hostname, and an IP has none, so every
+# certificate would read as "rejected".
+IP_WEB_MODULES = {
+    "headers", "cors", "cookies", "tech", "waf", "robots", "admin", "exposed",
+    "frontend_cve", "js_secrets", "api_exposure", "nuclei", "kev",
+}
+IP_ALL_MODULES = IP_SCAN_MODULES | IP_WEB_MODULES
+DEFAULT_WEB_PORTS = (80, 443)   # what a bare http(s)://<ip> reaches
+# Ports of the scanner's list that speak HTTP(S), and any other port whose banner
+# opens like an HTTP response, are web too: they get their own pass as ip:port
+WEB_LIKE_PORTS = {3000, 4848, 5601, 7474, 8080, 8443, 8888, 9000, 9200, 15672, 28017}
+MAX_EXTRA_WEB_PORTS = 4
+
+
+def _web_targets(ip: str, ports_result: Any) -> list[str]:
+    """Where the web modules should look on `ip`: the bare IP when 80 or 443 is open
+    (modules try https, then http), plus `ip:port` for each other web port. Empty
+    when nothing web is open. Unknown (the ports module did not run or failed) is
+    the bare IP: the modules fail fast if nothing answers."""
+    if not isinstance(ports_result, dict) or ports_result.get("status") in (None, "error", "skipped"):
+        return [ip]
+    targets: list[str] = []
+    extra: list[int] = []
+    for p in ports_result.get("open_ports") or []:
+        if not isinstance(p, dict) or not isinstance(p.get("port"), int):
+            continue
+        port = p["port"]
+        if port in DEFAULT_WEB_PORTS:
+            if not targets:
+                targets.append(ip)
+        elif port in WEB_LIKE_PORTS or str(p.get("banner") or "").upper().startswith("HTTP/"):
+            extra.append(port)
+    return targets + [f"{ip}:{port}" for port in sorted(extra)[:MAX_EXTRA_WEB_PORTS]]
+
+
+def _run_on_web_targets(func, targets: list[str]) -> dict:
+    """One module over every web target of an IP, as a single result: findings of a
+    non-default port carry `[port N]`, lists are joined, the risk is the highest."""
+    runs: list[tuple[str, dict]] = []
+    last_error: Exception | None = None
+    for target in targets:
+        try:
+            res = func(target)
+        except Exception as e:   # one port failing must not lose the others
+            last_error = e
+            continue
+        if isinstance(res, dict):
+            runs.append((target, res))
+    if not runs:
+        if last_error is not None:
+            raise last_error
+        return {"status": "error", "error": "no result", "findings": [], "risk": "low"}
+
+    def tagged(target: str, res: dict) -> list:
+        port = target.rpartition(":")[2] if ":" in target else None
+        return [f"{f} [port {port}]" if port and isinstance(f, str) else f for f in res.get("findings") or []]
+
+    merged = dict(runs[0][1])
+    merged["findings"] = tagged(*runs[0])
+    risks = [merged.get("risk", "low")]
+    ok = merged.get("status") not in ("error", "skipped")
+    for target, res in runs[1:]:
+        merged["findings"] += tagged(target, res)
+        risks.append(res.get("risk", "low"))
+        ok = ok or res.get("status") not in ("error", "skipped")
+        for key, value in res.items():
+            if key in ("findings", "risk", "status"):
+                continue
+            if isinstance(value, list) and isinstance(merged.get(key), list):
+                merged[key] = merged[key] + [v for v in value if v not in merged[key]]
+            elif key not in merged:
+                merged[key] = value
+    merged["risk"] = _max_risk(*risks)
+    if ok and merged.get("status") in ("error", "skipped"):
+        merged["status"] = "ok"
+    merged["web_targets"] = [t for t, _ in runs]
+    return merged
+
 HOST_SCAN_MODULES = {
     "dns", "ssl", "tls", "headers", "cors", "cookies",
     "tech", "waf", "robots", "admin", "frontend_cve",
@@ -501,14 +582,14 @@ MODULE_SCAN_MAX = 5
 SETTINGS_KEYS = ("enabled_modules", "agent_default_steps", "default_interval_hours",
                  "chain_eval_enabled", "chain_eval_max_targets",
                  "chain_eval_fuzz", "chain_eval_scope",
-                 "fanout_enabled", "fanout_max_targets", "fanout_scope",
+                 "fanout_enabled", "fanout_max_targets", "fanout_scope", "fanout_ips_with_host",
                  "agent_mode_default", "auto_discover_domains",
                  "smart_fuzz_enabled", "smart_fuzz_max_requests",
                  "tools_subfinder", "tools_httpx", "tools_katana",
                  "tools_naabu", "tools_trufflehog",
                  "discovery_enabled", "vuln_scan_enabled",
                  "default_discover_interval_hours", "skip_discovery_default",
-                 "ai_domain_suggestions", "constellation_enabled", "user_agent",
+                 "ai_domain_suggestions", "constellation_enabled", "user_agent", "mobile_apps_by_name",
                  "audit_retention_days", "triage_enabled", "learned_auto_approve",
                  "vuln_feed_interval_hours", "vuln_verify_enabled", "vuln_verify_auto",
                  "intelx_enabled", "intelx_max_emails", "breach_sources")
@@ -581,6 +662,9 @@ def _merge_settings(stored: dict[str, Any]) -> dict[str, Any]:
         "fanout_enabled": fanout_enabled if isinstance(fanout_enabled, bool) else False,
         "fanout_max_targets": fanout_max if isinstance(fanout_max, int) and 1 <= fanout_max <= 30 else DEFAULT_FANOUT_MAX,
         "fanout_scope": fanout_scope if fanout_scope in ("new", "changed", "new_or_changed", "all_alive") else "new_or_changed",
+        # Fan-out also scans IPs: always the ones no hostname points to; with this on,
+        # the ones that have a hostname too (their hostname is scanned on its own already)
+        "fanout_ips_with_host": stored.get("fanout_ips_with_host") is True,
         "agent_mode_default": agent_mode_default if isinstance(agent_mode_default, bool) else False,
         "auto_discover_domains": auto_discover if isinstance(auto_discover, bool) else False,
         "smart_fuzz_enabled": fuzz_enabled if isinstance(fuzz_enabled, bool) else True,
@@ -590,6 +674,9 @@ def _merge_settings(stored: dict[str, Any]) -> dict[str, Any]:
         "default_discover_interval_hours": discover_interval if isinstance(discover_interval, int) and discover_interval >= 1 else DEFAULT_DISCOVER_INTERVAL_HOURS,
         "skip_discovery_default": skip_discovery_default if isinstance(skip_discovery_default, bool) else False,
         "ai_domain_suggestions": ai_domain_suggestions if isinstance(ai_domain_suggestions, bool) else False,
+        # Mobile apps: add what a store search by the brand name finds (on), or
+        # only the catalogs of developers a person confirmed (off)
+        "mobile_apps_by_name": stored.get("mobile_apps_by_name") is not False,
         # AI triage of path findings after each scan (suggestions only). Off by
         # default: it sends short redacted response snippets to the AI provider.
         "triage_enabled": stored.get("triage_enabled") is True,
@@ -727,7 +814,8 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
     SCANS[scan_id]["status"] = "running"
     kind = SCANS[scan_id].get("kind", "full")
     enabled_modules = (settings or {}).get("enabled_modules") or {}
-    host_modules = IP_SCAN_MODULES if _is_ip(domain) else HOST_SCAN_MODULES
+    ip_target = _is_ip(domain)
+    host_modules = IP_ALL_MODULES if ip_target else HOST_SCAN_MODULES
     # Snapshot tools_* flags for this scan (context-local — safe with
     # SCAN_WORKERS > 1); modules consult them via tools_runner.tool_enabled().
     tools_runner.set_tool_flags(settings)
@@ -743,7 +831,8 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
         return secret_verification.run(d, handoff.get("raw"))
 
     def _mobile_apps_run(d: str) -> dict:
-        return mobile_apps.run(d, app_developers=SCANS[scan_id].get("app_developers"))
+        return mobile_apps.run(d, app_developers=SCANS[scan_id].get("app_developers"),
+                               by_name=(settings or {}).get("mobile_apps_by_name", True))
 
     def _smart_fuzz_run(d: str) -> dict:
         # Manual module scans are explicit intent: the settings toggle does
@@ -801,6 +890,11 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
     ]
     if kind == "agent":
         modules, tier1_modules = [], []   # agent-only recon: no deterministic pipeline
+    if ip_target:
+        # Web checks go after `ports`, which says whether there is any web to check
+        web = [m for m in modules + tier1_modules if m[0] in IP_WEB_MODULES]
+        modules = [m for m in modules if m[0] not in IP_WEB_MODULES]
+        tier1_modules = web
     all_modules = modules + tier1_modules
 
     module_allowlist = SCANS[scan_id].get("modules_allowlist") or []
@@ -864,6 +958,12 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
             return
         if SCANS[scan_id].get("stop_requested"):
             return
+        web_targets = _web_targets(domain, results.get("ports")) if ip_target and name in IP_WEB_MODULES else None
+        if web_targets is not None and not web_targets:
+            results[name] = {"status": "skipped", "reason": "no_web_port", "findings": [], "risk": "low"}
+            SCANS[scan_id].setdefault("modules_done", []).append(
+                {"name": name, "status": "skipped", "findings": 0, "risk": "low", "duration": 0})
+            return
         async with semaphore:
             if SCANS[scan_id].get("stop_requested"):
                 return  # waited for a slot while the stop arrived: don't start now
@@ -872,7 +972,10 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
             start = time.time()
             try:
                 logger.info(f"[{scan_id}] Running module: {name}")
-                results[name] = await asyncio.to_thread(func, domain)
+                if web_targets:
+                    results[name] = await asyncio.to_thread(_run_on_web_targets, func, web_targets)
+                else:
+                    results[name] = await asyncio.to_thread(func, domain)
                 if name == "js_secrets":
                     handoff["raw"] = results[name].pop("_raw", None)
                 elapsed = round(time.time() - start, 2)
@@ -1735,7 +1838,7 @@ async def _upsert_endpoints(domain_id: int, result: dict, scan_id: str) -> None:
 # Coarse category map for tech_fingerprint's technology names; the module
 # itself does not categorize. Unknown names fall back to "other".
 TECH_CATEGORIES = {
-    "Apache": "server", "Nginx": "server", "IIS": "server",
+    "Apache": "server", "Nginx": "server", "IIS": "server", "Microsoft HTTPAPI": "server",
     "LiteSpeed": "server", "OpenResty": "server",
     "PHP": "language", "ASP.NET": "framework", "Express.js": "framework",
     "Ruby on Rails": "framework", "Next.js": "framework",
@@ -1918,6 +2021,9 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
         # The LLM already judged this app unrelated to the brand — never
         # persist it (not even as suspicious): it's review noise.
         if app_entry.get("llm_verdict") == "unrelated":
+            continue
+        # Reported as a finding only (name search is off): not an asset
+        if app_entry.get("inventory") is False:
             continue
         # Identity is store-scoped: "Instagram" on Google Play and "Instagram" on
         # the App Store are DIFFERENT assets (the value carries a "store:" prefix
@@ -2148,6 +2254,84 @@ async def _fanout_host_scans(scan_id: str, dom: Domain, result: dict) -> None:
         )
 
 
+async def _fanout_ip_scans(scan_id: str, dom: Domain, result: dict) -> None:
+    """After a full scan, queue an asset scan for the domain's IPs (and the company's
+    holder IPs: those no domain owns), the way _fanout_host_scans does for its
+    subdomains. An IP that a hostname points to is
+    covered when that hostname is scanned, so by default only the loose ones (no
+    hostname, anywhere in the inventory) are queued; fanout_ips_with_host adds the
+    rest. Same scope and cap as the subdomain fan-out, counted separately so a
+    long list of subdomains never starves the IPs. Public IPv4 only."""
+    if result.get("kind") != "full" or result.get("status") == "error":
+        return
+    settings = await _load_settings()
+    if not settings.get("fanout_enabled", False):
+        return
+
+    # The IPs a company keeps with no domain hang from its holder; any full scan of the
+    # company serves them, since nothing ever scans the holder itself
+    owners = {dom.id: dom}
+    holder = await _holder_domain(dom.company_id) if dom.company_id else None
+    if holder is not None and holder.id != dom.id:
+        owners[holder.id] = holder
+    rows: dict[str, Asset] = {}
+    for a in await Asset.filter(domain_id__in=list(owners), type="ip").order_by("domain_id"):
+        if _public_ipv4(a.value):
+            rows.setdefault(a.value, a)
+    if not rows:
+        return
+    # Loose = nothing resolves to it under ANY domain: the same IP can sit under several
+    hostnames: dict[str, int] = {}
+    for value, meta in await Asset.filter(type="ip", value__in=list(rows)).values_list("value", "metadata"):
+        hostnames[value] = hostnames.get(value, 0) + len((meta or {}).get("domains") or [])
+    with_host = settings.get("fanout_ips_with_host", False)
+    eligible = {ip for ip in rows if with_host or hostnames.get(ip, 0) == 0}
+    if not eligible:
+        return
+
+    scope = settings.get("fanout_scope", "new_or_changed")
+    scans = await Scan.filter(domain_id__in=list(owners), kind="host").values_list("scan_target", "status", "completed_at")
+    scanned = {t for t, st, _ in scans if st in ("completed", "queued", "running")}
+    if scope == "all_alive":
+        targets = set(eligible)
+    else:
+        new_set: set[str] = set()
+        changed_set: set[str] = set()
+        if scope in ("new", "new_or_changed"):
+            new_set = {ip for ip in eligible if rows[ip].first_seen_scan_id == scan_id} | (eligible - scanned)
+        if scope in ("changed", "new_or_changed"):
+            history = await AssetHistory.filter(scan_id=scan_id).select_related("asset")
+            changed_set = {h.asset.value for h in history if h.asset.type == "ip"}
+        targets = (new_set | changed_set) & eligible
+    if not targets:
+        return
+
+    cap = settings.get("fanout_max_targets") or DEFAULT_FANOUT_MAX
+    in_flight = {s.get("domain") for s in SCANS.values() if s.get("status") in ("queued", "running")}
+    last_done: dict[str, datetime] = {}
+    for target, status, done_at in scans:
+        if status == "completed" and done_at and (target not in last_done or done_at > last_done[target]):
+            last_done[target] = done_at
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    # Never scanned first, then the longest ago; the loose ones before the rest
+    ordered = sorted(targets, key=lambda ip: (ip in last_done, hostnames.get(ip, 0) > 0, last_done.get(ip, oldest), ip))
+    queued = 0
+    for ip in ordered:
+        if queued >= cap:
+            break
+        if ip in in_flight:
+            continue
+        # Results are saved under the domain the IP hangs from
+        owner_id = rows[ip].domain_id
+        ip_scan_id = _create_scan_entry(ip, owner_id, kind="host")
+        await _insert_queued_scan(ip_scan_id, ip, owner_id)
+        await scan_queue.enqueue(ip_scan_id, ip, owner_id)
+        queued += 1
+    if queued:
+        logger.info(f"[{scan_id}] IP fan-out: queued {queued} asset scan(s) for {dom.domain} "
+                    f"(scope={scope}, {len(targets)} eligible, cap={cap}, with_host={with_host})")
+
+
 async def _persist_completed_scan(scan_id: str, domain: str, domain_id: int | None, result: dict) -> None:
     result = _sanitize_json(result)
     dom = await Domain.get_or_none(id=domain_id) if domain_id is not None else None
@@ -2218,6 +2402,10 @@ async def _persist_completed_scan(scan_id: str, domain: str, domain_id: int | No
         await _fanout_host_scans(scan_id, dom, result)
     except Exception:
         logger.exception(f"[{scan_id}] Fan-out step failed")
+    try:
+        await _fanout_ip_scans(scan_id, dom, result)
+    except Exception:
+        logger.exception(f"[{scan_id}] IP fan-out step failed")
 
 
 async def _persist_failed_scan(scan_id: str, domain: str, domain_id: int | None, error: str) -> None:
@@ -2799,7 +2987,7 @@ async def start_host_scan(request: HostScanRequest, req: Request, user=Depends(r
     if _is_ip(host):
         if request.agent_mode:
             raise HTTPException(status_code=422, detail="agent_mode is not available for IP scans")
-        extra = sorted(set(request.modules or []) - IP_SCAN_MODULES)
+        extra = sorted(set(request.modules or []) - IP_ALL_MODULES)
         if extra:
             raise HTTPException(status_code=422, detail=f"Not available for IP scans: {', '.join(extra)}")
     dom = await _resolve_host_domain(host)
@@ -3397,7 +3585,7 @@ async def list_companies():
     companies = await Company.all().order_by("-created_at")
     out = []
     for c in companies:
-        domains = await Domain.filter(company_id=c.id).order_by("domain")
+        domains = _real(await Domain.filter(company_id=c.id).order_by("domain"))
         dom_list = []
         for d in domains:
             latest = await Scan.filter(domain_id=d.id, status="completed",
@@ -3430,6 +3618,25 @@ async def list_companies():
             "assets_count": await Asset.filter(domain_id__in=[d.id for d in domains]).count() if domains else 0,
         })
     return out
+
+
+HOLDER_ORIGIN = "holder"   # Domain.origin of the hidden holder domain (asset_import.HOLDER_DOMAIN)
+
+
+def _real(domains) -> list:
+    """Only the domains a person registered: the hidden holder of loose IPs is no domain
+    to list, scan, schedule or report on."""
+    return [d for d in domains if d.origin != HOLDER_ORIGIN]
+
+
+async def _holder_domain(company_id: int, create: bool = False) -> Domain | None:
+    """The company's hidden holder of IPs that no domain owns. It never gets a schedule
+    or a scan of its own: a full scan of it would have no DNS to resolve."""
+    holder = await Domain.get_or_none(company_id=company_id, origin=HOLDER_ORIGIN)
+    if holder is None and create:
+        holder = await Domain.create(company_id=company_id, domain=asset_import.HOLDER_DOMAIN,
+                                     origin=HOLDER_ORIGIN)
+    return holder
 
 
 async def _register_company_domain(company: Company, domain: str) -> Domain:
@@ -3482,54 +3689,122 @@ async def create_domain(company_id: int, request: DomainCreateRequest,
     return {"id": dom.id, "company_id": company.id, "domain": dom.domain, "created_at": dom.created_at}
 
 
-class IpCreateRequest(BaseModel):
-    ip: str
+_MANUAL_SCAN = "manual"   # first/last_seen_scan_id of what a person added
 
-    @field_validator("ip")
+
+async def _company_asset_state(company: Company) -> dict:
+    """What the company already has, in the shapes asset_import.plan wants."""
+    domain_rows = _real(await Domain.filter(company_id=company.id).order_by("id"))
+    state = {"domain_rows": domain_rows, "domains": {d.domain for d in domain_rows},
+             "known_ips": set(), "known_subdomains": set(), "known_paths": set()}
+    for atype, value, host in await Asset.filter(
+            domain__company_id=company.id, type__in=["ip", "subdomain", "endpoint"],
+    ).values_list("type", "value", "host"):
+        if atype == "ip":
+            state["known_ips"].add(value)
+        elif atype == "subdomain":
+            state["known_subdomains"].add(value)
+        else:
+            state["known_paths"].add((host, value))
+    return state
+
+
+async def _plan_company_assets(company: Company, parsed: list) -> list[dict]:
+    st = await _company_asset_state(company)
+    rows = asset_import.plan(parsed, domains=st["domains"],
+                             known_ips=st["known_ips"], known_subdomains=st["known_subdomains"],
+                             known_paths=st["known_paths"])
+    # The path/host a path row needs to be created, kept next to the plan
+    for row, src in zip(rows, parsed):
+        if row["kind"] == "path":
+            row["host"], row["path"] = src.host, src.path
+    return rows
+
+
+async def _apply_company_assets(company: Company, rows: list[dict]) -> None:
+    """Creates what `rows` plan as new. Nothing is scanned. One failing row is
+    marked and does not undo the others."""
+    def fail(row: dict, e: Exception) -> None:
+        logger.warning(f"Manual add: could not add {row['kind']} {row['value']}: {e}")
+        row["status"], row["error"] = "error", "failed"
+
+    # Apex domains first: the rest may hang from one created just now
+    for row in rows:
+        if row["status"] == "new" and row["kind"] == "domain":
+            try:
+                await _register_company_domain(company, row["value"])
+            except Exception as e:
+                fail(row, e)
+    parents = {d.domain: d for d in await Domain.filter(company_id=company.id)}
+    for row in rows:
+        if row["status"] != "new" or row["kind"] == "domain":
+            continue
+        if row["kind"] == "ip" and row["parent"] not in parents:
+            parents[row["parent"]] = await _holder_domain(company.id, create=True)
+        parent = parents.get(row["parent"])
+        try:
+            if parent is None:
+                raise LookupError(f"no domain {row['parent']}")
+            if row["kind"] == "ip":
+                await Asset.create(
+                    domain_id=parent.id, type="ip", value=row["value"],
+                    metadata={"domains": [], "open_ports": [], "ports_scanned": False,
+                              "sources": ["manual"], "manual": True},
+                    first_seen_scan_id=_MANUAL_SCAN, last_seen_scan_id=_MANUAL_SCAN)
+            elif row["kind"] == "subdomain":
+                await Asset.create(
+                    domain_id=parent.id, type="subdomain", value=row["value"],
+                    metadata={"ips": [], "http_status": None, "status": None, "sensitive": False,
+                              "sources": ["manual"], "manual": True},
+                    first_seen_scan_id=_MANUAL_SCAN, last_seen_scan_id=_MANUAL_SCAN)
+            else:  # path
+                await Asset.create(
+                    domain_id=parent.id, type="endpoint", value=row["path"], host=row["host"],
+                    metadata={"source": "manual", "manual": True},
+                    first_seen_scan_id=_MANUAL_SCAN, last_seen_scan_id=_MANUAL_SCAN)
+        except Exception as e:
+            fail(row, e)
+
+
+def _import_summary(rows: list[dict]) -> dict:
+    summary = {k: sum(1 for r in rows if r["status"] == k) for k in ("new", "exists", "error")}
+    for kind in ("domain", "subdomain", "ip", "path"):
+        summary[kind + "s"] = sum(1 for r in rows if r["status"] == "new" and r["kind"] == kind)
+    return summary
+
+
+class HostCreateRequest(BaseModel):
+    value: str
+
+    @field_validator("value")
     @classmethod
-    def validate_ip(cls, v: str) -> str:
-        ip = _public_ipv4(v)
-        if ip is None:
-            raise ValueError("Only public IPv4 addresses can be added")
-        return ip
+    def validate_value(cls, v: str) -> str:
+        v = v.strip()
+        if not v or len(v) > 1024:
+            raise ValueError("Enter an IP, a domain, a subdomain or a path (host/path)")
+        return v
 
 
-async def _company_parent_domain(company_id: int) -> Domain | None:
-    """The domain an IP added by hand hangs from: assets belong to a domain, and
-    a company's oldest one is as good a container as any."""
-    return await Domain.filter(company_id=company_id).order_by("id").first()
-
-
-async def _company_has_ip(company_id: int, ip: str) -> bool:
-    return await Asset.filter(domain__company_id=company_id, type="ip", value=ip).exists()
-
-
-async def _add_company_ip(parent: Domain, ip: str) -> Asset:
-    """An IP added by hand: kept across scans (they never remove what they stop
-    seeing) and flagged `manual`. No scan is launched."""
-    return await Asset.create(
-        domain_id=parent.id, type="ip", value=ip,
-        metadata={"domains": [], "open_ports": [], "ports_scanned": False,
-                  "sources": ["manual"], "manual": True},
-        first_seen_scan_id="manual", last_seen_scan_id="manual",
-    )
-
-
-@app.post("/api/companies/{company_id}/ips")
-async def create_company_ip(company_id: int, request: IpCreateRequest,
-                            user=Depends(require_role("operator", "admin"))):
+@app.post("/api/companies/{company_id}/hosts")
+async def create_company_host(company_id: int, request: HostCreateRequest,
+                              user=Depends(require_role("operator", "admin"))):
+    """Adds one asset by hand: a public IPv4, a domain, a subdomain of one of the
+    company's domains, or a path on one of its hosts (`app.example.com/admin`)."""
     company = await Company.get_or_none(id=company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
-    if await _company_has_ip(company.id, request.ip):
-        raise HTTPException(status_code=409, detail="IP already in this company's inventory")
-    parent = await _company_parent_domain(company.id)
-    if parent is None:
-        raise HTTPException(status_code=422, detail="Add a domain to the company first: IPs are kept under one")
-    asset = await _add_company_ip(parent, request.ip)
-    await audit_log.record("asset.create", user, target=f"ip:{request.ip}",
-                           detail={"company": company.name, "type": "ip"})
-    return {"id": asset.id, "company_id": company.id, "ip": request.ip}
+    parsed = asset_import.parse_value(1, request.value, None, _normalize_domain, _public_ipv4)
+    (row,) = await _plan_company_assets(company, [parsed])
+    if row["status"] == "error":
+        raise HTTPException(status_code=422, detail={"code": row["error"]})
+    if row["status"] == "exists":
+        raise HTTPException(status_code=409, detail={"code": "exists"})
+    await _apply_company_assets(company, [row])
+    if row["status"] == "error":
+        raise HTTPException(status_code=500, detail={"code": row["error"]})
+    await audit_log.record("asset.create", user, target=f"{row['kind']}:{row['value']}",
+                           detail={"company": company.name, "type": row["kind"]})
+    return {"company_id": company.id, "kind": row["kind"], "value": row["value"], "parent": row["parent"]}
 
 
 class AssetImportRequest(BaseModel):
@@ -3555,46 +3830,10 @@ async def import_company_assets(company_id: int, request: AssetImportRequest,
         parsed = asset_import.parse(request.csv, _normalize_domain, _public_ipv4)
     except asset_import.TooManyRows as e:
         raise HTTPException(status_code=422, detail=str(e))
-
-    domains = {d.domain: d for d in await Domain.filter(company_id=company.id).order_by("id")}
-    known_ips = set(await Asset.filter(domain__company_id=company.id, type="ip").values_list("value", flat=True))
-    parent = next(iter(domains.values()), None)
-    new_domains = [r for r in parsed if not r.error and r.kind == "domain" and r.value not in domains]
-
-    rows = []
-    for r in parsed:
-        if r.error:
-            status, error = "error", r.error
-        elif r.kind == "domain":
-            status, error = ("exists", None) if r.value in domains else ("new", None)
-        elif r.value in known_ips:
-            status, error = "exists", None
-        elif parent is None and not new_domains:
-            status, error = "error", "no_domain"
-        else:
-            status, error = "new", None
-        rows.append({"line": r.line, "kind": r.kind, "value": r.value, "status": status, "error": error})
-
+    rows = await _plan_company_assets(company, parsed)
     if request.apply:
-        # Domains first: a company with none can take its IPs under the first new one
-        for row in rows:
-            if row["status"] == "new" and row["kind"] == "domain":
-                try:
-                    dom = await _register_company_domain(company, row["value"])
-                    parent = parent or dom
-                except Exception as e:  # one bad row must not undo the others
-                    logger.warning(f"Import: could not add domain {row['value']}: {e}")
-                    row["status"], row["error"] = "error", "failed"
-        for row in rows:
-            if row["status"] == "new" and row["kind"] == "ip":
-                try:
-                    await _add_company_ip(parent, row["value"])
-                except Exception as e:
-                    logger.warning(f"Import: could not add IP {row['value']}: {e}")
-                    row["status"], row["error"] = "error", "failed"
-    summary = {k: sum(1 for r in rows if r["status"] == k) for k in ("new", "exists", "error")}
-    summary["domains"] = sum(1 for r in rows if r["status"] == "new" and r["kind"] == "domain")
-    summary["ips"] = sum(1 for r in rows if r["status"] == "new" and r["kind"] == "ip")
+        await _apply_company_assets(company, rows)
+    summary = _import_summary(rows)
     if request.apply:
         await audit_log.record("assets.import", user, target=f"company:{company.name}",
                                detail={"rows": len(rows), **summary})
@@ -3696,7 +3935,7 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
     """Latest-scan findings per domain. With `host`, only the findings about
     that host (a subdomain's findings live in its parent domain's scan)."""
     host = (host or "").strip().lower() or None
-    domains = await Domain.filter(company_id=company.id).order_by("domain")
+    domains = _real(await Domain.filter(company_id=company.id).order_by("domain"))
     # Findings resolved or accepted in the remediation tracker are excluded so
     # the report (and the PDF built from it) reflects the same open backlog as
     # the remediation view instead of the raw scan snapshot.
@@ -3819,7 +4058,7 @@ def _serialize_finding(rec: Finding) -> dict:
 
 
 async def _company_findings_records(company_id: int) -> tuple[list[Domain], list[Finding]]:
-    domains = await Domain.filter(company_id=company_id).order_by("domain")
+    domains = _real(await Domain.filter(company_id=company_id).order_by("domain"))
     if not domains:
         return [], []
     records = await Finding.filter(domain_id__in=[d.id for d in domains])
@@ -4026,7 +4265,7 @@ async def _adopt_leaked_hosts(email: str, result: dict) -> list[dict]:
     assets view like any other asset."""
     email_domain = email.rsplit("@", 1)[-1].strip().lower()
     owner = None
-    for d in await Domain.all():
+    for d in _real(await Domain.all()):
         name = d.domain.lower()
         if (email_domain == name or email_domain.endswith("." + name)) and (owner is None or len(name) > len(owner.domain)):
             owner = d
@@ -4381,6 +4620,47 @@ async def company_rating_history(company_id: int):
 
 
 # ── Dashboard analytics (charts) ─────────────────────────────────────────────
+COVERAGE_DAYS = 30
+
+
+async def _scan_coverage(domains: list, subdomains: set[str], ip_hostnames: dict[str, int]) -> dict:
+    """How much of the inventory has actually been scanned, in two ways: ever, and
+    within COVERAGE_DAYS. A domain counts through its latest completed full scan;
+    a subdomain or an IP only through a completed host scan aimed at it (the light
+    chained evaluation of a full scan does not count: no ports, no nuclei)."""
+    since = datetime.now(timezone.utc) - timedelta(days=COVERAGE_DAYS)
+    domain_ids = [d.id for d in domains]
+    host_done: dict[str, datetime] = {}
+    for target, done_at in await Scan.filter(
+        domain_id__in=domain_ids, kind="host", status="completed",
+    ).values_list("scan_target", "completed_at"):
+        if target and done_at and (target.lower() not in host_done or done_at > host_done[target.lower()]):
+            host_done[target.lower()] = done_at
+    apex_done: dict[int, datetime] = {}
+    for dom_id, done_at in await Scan.filter(
+        domain_id__in=domain_ids, kind="full", status="completed",
+    ).values_list("domain_id", "completed_at"):
+        if done_at and (dom_id not in apex_done or done_at > apex_done[dom_id]):
+            apex_done[dom_id] = done_at
+
+    # Hosts: the apex domains plus their subdomains, each counted once by name
+    hosts: dict[str, datetime | None] = {d.domain.lower(): apex_done.get(d.id) for d in _real(domains)}
+    for sub in subdomains:
+        hosts.setdefault(sub, host_done.get(sub))
+    ever = sum(1 for v in hosts.values() if v is not None)
+    recent = sum(1 for v in hosts.values() if v is not None and v >= since)
+
+    ips = list(ip_hostnames)
+    ip_ever = sum(1 for ip in ips if ip in host_done)
+    loose = [ip for ip in ips if ip_hostnames[ip] == 0]
+    return {
+        "days": COVERAGE_DAYS,
+        "hosts": {"total": len(hosts), "scanned": ever, "recent": recent},
+        "ips": {"total": len(ips), "scanned": ip_ever,
+                "loose": len(loose), "loose_scanned": sum(1 for ip in loose if ip in host_done)},
+    }
+
+
 @app.get("/api/dashboard/analytics")
 async def dashboard_analytics(company_id: int | None = Query(default=None), domain: str | None = Query(default=None)):
     """Aggregated chart data: findings by severity/category, per-company
@@ -4401,7 +4681,7 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
         "findings_by_severity": {"critical": 0, "high": 0, "medium": 0, "low": 0},
         "findings_by_category": {"vulnerability": 0, "misconfiguration": 0, "exposure": 0, "info": 0},
         "per_company": [], "surface_timeline": [], "rating_trend": [], "remediation": [],
-        "assets_per_company": [],
+        "assets_per_company": [], "coverage": None,
     }
     if not domain_ids:
         return empty
@@ -4447,7 +4727,13 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
     # asset counts per company by type — same pass over the same rows.
     surface: dict[str, dict[str, Any]] = {}
     assets_per_company: dict[int, dict] = {}
+    subdomain_values: set[str] = set()
+    ip_hostnames: dict[str, int] = {}   # ip -> how many hostnames resolve to it, over every row
     async for a in Asset.filter(domain_id__in=domain_ids):
+        if a.type == "subdomain":
+            subdomain_values.add(a.value.lower())
+        elif a.type == "ip":
+            ip_hostnames[a.value] = ip_hostnames.get(a.value, 0) + len((a.metadata or {}).get("domains") or [])
         day = a.first_seen_at.date().isoformat() if a.first_seen_at else None
         if day:
             bucket = surface.setdefault(day, {"date": day})
@@ -4478,8 +4764,11 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
         })
         rm[f.status if f.status in ("open", "accepted", "fixed", "false_positive") else "open"] += 1
 
+    coverage = await _scan_coverage(domains, subdomain_values, ip_hostnames)
+
     return {
         "scope_company": comp_map.get(company_id),
+        "coverage": coverage,
         "findings_by_severity": sev_totals,
         "findings_by_category": cat_totals,
         "per_company": sorted(per_company.values(), key=lambda p: p["company"]),
@@ -4873,6 +5162,7 @@ async def _collect_company_hosts(company: Company) -> dict:
 
     assets = await Asset.filter(domain_id__in=list(dom_names)).order_by("type", "value") if dom_names else []
     current = await asset_hosts.current_assets(assets, domains, surface_since)
+    holder_ids = {d.id for d in domains if d.origin == HOLDER_ORIGIN}   # an IP of the holder has no domain to name
 
     apex_of_domain = {d.id: d.domain.lower() for d in domains}
     hosts: dict[str, dict] = {}
@@ -4892,7 +5182,7 @@ async def _collect_company_hosts(company: Company) -> dict:
             host = hosts[key] = {
                 "kind": kind,
                 "value": value,
-                "domain": dom_names.get(domain_id, "") if domain_id else "",
+                "domain": dom_names.get(domain_id, "") if domain_id and domain_id not in holder_ids else "",
                 "ips": [],
                 "http_status": None,
                 "first_seen": None,
@@ -4944,7 +5234,7 @@ async def _collect_company_hosts(company: Company) -> dict:
     # enum often reports the apex itself as a subdomain entry; creating apexes
     # first makes those rows merge into the "domain" host instead of
     # duplicating it as a "subdomain".
-    for d in domains:
+    for d in _real(domains):
         ensure_host("domain", d.domain, d.id)
 
     # 2) subdomain hosts
@@ -6553,7 +6843,9 @@ class SettingsUpdateRequest(BaseModel):
     fanout_enabled: bool | None = None
     fanout_max_targets: int | None = None
     fanout_scope: str | None = None
+    fanout_ips_with_host: bool | None = None
     ai_domain_suggestions: bool | None = None
+    mobile_apps_by_name: bool | None = None
     constellation_enabled: bool | None = None
     user_agent: str | None = None
     audit_retention_days: int | None = None
@@ -6697,7 +6989,9 @@ async def update_settings(request: SettingsUpdateRequest, user=Depends(require_r
         "fanout_enabled": request.fanout_enabled,
         "fanout_max_targets": request.fanout_max_targets,
         "fanout_scope": request.fanout_scope,
+        "fanout_ips_with_host": request.fanout_ips_with_host,
         "ai_domain_suggestions": request.ai_domain_suggestions,
+        "mobile_apps_by_name": request.mobile_apps_by_name,
         "constellation_enabled": request.constellation_enabled,
         "user_agent": request.user_agent,
         "audit_retention_days": request.audit_retention_days,
@@ -6770,7 +7064,7 @@ async def scan_all_company_domains(company_id: int, request: BatchScanRequest | 
     company = await Company.get_or_none(id=company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
-    domains = await Domain.filter(company_id=company_id)
+    domains = _real(await Domain.filter(company_id=company_id))
     if not domains:
         raise HTTPException(status_code=400, detail="Company has no domains")
     agent_mode = bool(request and request.agent_mode)
@@ -6809,7 +7103,7 @@ async def discover_company_assets(company_id: int, user=Depends(require_role("op
     company = await Company.get_or_none(id=company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
-    domains = await Domain.filter(company_id=company_id)
+    domains = _real(await Domain.filter(company_id=company_id))
     if not domains:
         raise HTTPException(status_code=400, detail="Company has no domains")
     scan_ids: list[str] = []
@@ -6844,7 +7138,7 @@ async def schedule_all_company_domains(company_id: int, request: ScheduleRequest
     company = await Company.get_or_none(id=company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
-    domains = await Domain.filter(company_id=company_id)
+    domains = _real(await Domain.filter(company_id=company_id))
     if not domains:
         raise HTTPException(status_code=400, detail="Company has no domains")
     updated = 0

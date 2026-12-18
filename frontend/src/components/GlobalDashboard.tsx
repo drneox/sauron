@@ -34,6 +34,7 @@ import DashSection, { SectionBadge } from './DashSection'
 import DashNav, { NavItem } from './DashNav'
 import { LinkifyText, RiskBadge } from './ui'
 import AddAppModal from './AddAppModal'
+import AddHostModal from './AddHostModal'
 import AttackSurfaceGraph, { type IpGroup } from './AttackSurfaceGraph'
 import RatingTrendCard from './RatingTrend'
 import DashboardAnalytics from './DashboardAnalytics'
@@ -605,6 +606,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   const [diffLoading, setDiffLoading] = useState(false)
   const [diffError, setDiffError] = useState('')
   const [addAppOpen, setAddAppOpen] = useState(false)
+  const [addHostOpen, setAddHostOpen] = useState(false)
   // Optional visualization, toggled in Settings
   const [constellationOn, setConstellationOn] = useState(false)
   useEffect(() => {
@@ -1245,6 +1247,15 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
         />
       )}
 
+      {addHostOpen && activeCompany && (
+        <AddHostModal
+          companyId={activeCompany.id}
+          companyName={activeCompany.name}
+          onClose={() => setAddHostOpen(false)}
+          onAdded={() => load(true)}
+        />
+      )}
+
       {addAppOpen && (
         <AddAppModal
           domains={activeCompany?.domains ?? companies.flatMap((c) => c.domains)}
@@ -1419,6 +1430,12 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                   >
                     <RefreshCw className={clsx('w-3.5 h-3.5', rescanning && 'animate-spin')} />
                     {t('dashboard.rescanModule')}
+                  </button>
+                )}
+                {activeCompany && !readOnly && category !== 'apps' && category !== 'companies' && (
+                  <button onClick={() => setAddHostOpen(true)} className="btn-secondary" title={t('companies.addHost.hint')}>
+                    <Plus className="w-3.5 h-3.5" />
+                    {t('companies.addHost.submit')}
                   </button>
                 )}
                 {category === 'apps' && !readOnly && (

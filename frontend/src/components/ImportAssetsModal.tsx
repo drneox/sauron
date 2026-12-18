@@ -4,11 +4,11 @@ import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
 import { Download, FileUp, X } from 'lucide-react'
 
-interface ImportRow { line: number; kind: 'domain' | 'ip' | null; value: string; status: 'new' | 'exists' | 'error'; error: string | null }
+interface ImportRow { line: number; kind: 'domain' | 'subdomain' | 'ip' | 'path' | null; value: string; status: 'new' | 'exists' | 'error'; error: string | null }
 interface ImportResult {
   applied: boolean
   rows: ImportRow[]
-  summary: { new: number; exists: number; error: number; domains: number; ips: number }
+  summary: { new: number; exists: number; error: number; domains: number; subdomains: number; ips: number; paths: number }
 }
 
 interface Props {
@@ -18,7 +18,7 @@ interface Props {
   onImported: (added: number) => void
 }
 
-const TEMPLATE = 'tipo,valor\ndominio,ejemplo.com\nip,93.184.216.34\n'
+const TEMPLATE = 'tipo,valor\ndominio,ejemplo.com\nsubdominio,app.ejemplo.com\nip,93.184.216.34\nruta,app.ejemplo.com/admin\n'
 
 /** The server's error text, whether `detail` is a string or a validation list. */
 export const detailText = (err: unknown, fallback: string): string => {
@@ -114,7 +114,10 @@ export default function ImportAssetsModal({ companyId, companyName, onClose, onI
                 {result.applied
                   ? t('companies.importAssets.added', { count: s.new })
                   : t('companies.importAssets.toAdd', { count: s.new })}
-                {s.new > 0 && ` (${t('companies.importAssets.split', { domains: s.domains, ips: s.ips })})`}
+                {s.new > 0 && ` (${(['domains', 'subdomains', 'ips', 'paths'] as const)
+                  .filter((k) => s[k] > 0)
+                  .map((k) => `${s[k]} ${t(`companies.importAssets.kinds.${k === 'domains' ? 'domain' : k === 'subdomains' ? 'subdomain' : k === 'ips' ? 'ip' : 'path'}`).toLowerCase()}`)
+                  .join(', ')})`}
               </span>
               {s.exists > 0 && <span className="chip bg-dark-900 text-dark-300 border-dark-700">{t('companies.importAssets.existing', { count: s.exists })}</span>}
               {s.error > 0 && <span className="chip bg-red-50 text-red-700 border-red-200">{t('companies.importAssets.errors', { count: s.error })}</span>}
@@ -133,7 +136,7 @@ export default function ImportAssetsModal({ companyId, companyName, onClose, onI
                   {result.rows.map((r) => (
                     <tr key={r.line} className="border-t border-dark-800">
                       <td className="px-3 py-1 text-dark-500">{r.line}</td>
-                      <td className="px-3 py-1 text-dark-400">{r.kind === 'ip' ? 'IP' : r.kind === 'domain' ? t('companies.importAssets.domain') : '—'}</td>
+                      <td className="px-3 py-1 text-dark-400">{r.kind ? t(`companies.importAssets.kinds.${r.kind}`) : '—'}</td>
                       <td className="px-3 py-1 font-mono text-dark-200 break-all">{r.value || '—'}</td>
                       <td className={clsx('px-3 py-1', r.status === 'new' && 'text-emerald-700', r.status === 'error' && 'text-red-600', r.status === 'exists' && 'text-dark-500')}>
                         {statusLabel(r)}

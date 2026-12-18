@@ -3,8 +3,7 @@ import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
 import { Company, CompanyDomain, DiscoveredDomain, DiscoveryResult } from '../types/report'
-import ImportAssetsModal, { detailText } from './ImportAssetsModal'
-import { Bot, CalendarClock, Check, ChevronDown, ExternalLink, FileUp, Play, Plus, Radar, Search, Smartphone, Trash2, X } from 'lucide-react'
+import { Bot, CalendarClock, Check, ChevronDown, ExternalLink, Play, Plus, Radar, Search, Smartphone, Trash2, X } from 'lucide-react'
 
 interface Props {
   readOnly?: boolean
@@ -671,7 +670,6 @@ function CompanyCard({
   const { t } = useTranslation()
   const [domain, setDomain] = useState('')
   const [adding, setAdding] = useState(false)
-  const [importOpen, setImportOpen] = useState(false)
   const [discovering, setDiscovering] = useState(false)
   const [batchBusy, setBatchBusy] = useState(false)
   // The company-level AI checkbox reflects the persisted per-domain schedules
@@ -794,17 +792,11 @@ function CompanyCard({
     if (!clean) return
     setAdding(true)
     try {
-      // The same box takes a domain or an IPv4 address
-      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) {
-        await axios.post(`/api/companies/${company.id}/ips`, { ip: clean })
-        setNotice(t('companies.ipAdded', { ip: clean }))
-      } else {
-        await axios.post(`/api/companies/${company.id}/domains`, { domain: clean })
-      }
+      await axios.post(`/api/companies/${company.id}/domains`, { domain: clean })
       setDomain('')
       onChanged()
     } catch (err) {
-      onError(detailText(err, t('companies.addDomainError', { domain: clean })))
+      onError(errorMessage(err, t('companies.addDomainError', { domain: clean })))
     } finally {
       setAdding(false)
     }
@@ -988,7 +980,7 @@ function CompanyCard({
             type="text"
             value={domain}
             onChange={(e) => setDomain(e.target.value)}
-            placeholder={t('companies.addAssetPlaceholder')}
+            placeholder={t('companies.addDomainPlaceholder')}
             spellCheck={false}
             className="flex-1 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-xs font-mono text-dark-100 placeholder:text-dark-600 focus:outline-none focus:border-cyber-500 focus:ring-2 focus:ring-cyber-500/20 transition-colors duration-150"
           />
@@ -998,24 +990,9 @@ function CompanyCard({
             className="btn-secondary"
           >
             <Plus className="w-3.5 h-3.5" />
-            {adding ? t('companies.adding') : t('companies.addAsset')}
-          </button>
-          <button type="button" className="btn-secondary" onClick={() => setImportOpen(true)} title={t('companies.importAssets.open')}>
-            <FileUp className="w-3.5 h-3.5" />
-            CSV
+            {adding ? t('companies.adding') : t('companies.addDomain')}
           </button>
         </form>
-      )}
-      {importOpen && (
-        <ImportAssetsModal
-          companyId={company.id}
-          companyName={company.name}
-          onClose={() => setImportOpen(false)}
-          onImported={(added) => {
-            setNotice(t('companies.importAssets.done', { count: added }))
-            onChanged()
-          }}
-        />
       )}
     </div>
   )

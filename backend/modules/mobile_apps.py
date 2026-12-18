@@ -347,7 +347,11 @@ def _llm_classify_apps(domain: str, brand: str, candidates: list[dict]) -> dict[
         return {}
 
 
-def run(domain: str, app_developers: list[dict] | None = None) -> dict[str, Any]:
+def run(domain: str, app_developers: list[dict] | None = None, by_name: bool = True) -> dict[str, Any]:
+    """`by_name` False keeps the inventory to the apps of confirmed developers:
+    what the brand-name search finds is no longer added. Apps that look like
+    impersonation are still reported as findings (marked `inventory: False`),
+    since that alert is the point of searching by name at all."""
     brand = _brand_of(domain)
     locale = _play_locale(domain)
     result: dict[str, Any] = {
@@ -519,4 +523,9 @@ def run(domain: str, app_developers: list[dict] | None = None) -> dict[str, Any]
 
     result["risk"] = "medium" if confirmed else "low"
 
+    if not by_name:
+        result["apps"] = [a for a in result["apps"] if a.get("official_developer")]
+        for entry in result["suspicious"]:
+            entry["inventory"] = False
+    result["by_name"] = by_name
     return result
