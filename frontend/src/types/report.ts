@@ -866,6 +866,8 @@ export interface AppAsset extends AssetBase {
 export interface NeighborAsset extends AssetBase {
   ip: string | null
   neighbor_of: string | null
+  /** cohosted (same IP) | similar_name / mentioned (seen in leaks, never scanned) | used_by_org (next to a leaked credential) */
+  relation?: 'cohosted' | 'similar_name' | 'mentioned' | 'used_by_org'
 }
 
 // Asset row merged across companies (global dashboard) — carries its origin company name
@@ -983,6 +985,8 @@ export interface VulnHost {
   tech: string
   version: string | null
   status: 'affected' | 'verify'
+  /** From the host's latest scan that ran the waf module. "no" = none detected. */
+  waf?: { status: 'yes' | 'no' | 'unchecked'; names: string[]; cdn: string[]; at: string | null }
   check?: {
     status: 'confirmed' | 'not_confirmed' | 'inconclusive'
     detail: string
@@ -1039,6 +1043,7 @@ export interface AppSettings {
   audit_retention_days: number
   vuln_feed_interval_hours?: number
   vuln_verify_enabled?: boolean
+  vuln_verify_auto?: boolean
   intelx_enabled?: boolean
   intelx_max_emails?: number
   chain_eval_enabled?: boolean

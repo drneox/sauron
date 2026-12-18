@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
-import { Download, Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
+import { Check, Download, Minus, Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { VulnAlert, VulnAlertFeed, VulnHost } from '../types/report'
 import { fmtShort, td, th } from './assetTable'
 import { downloadCsv } from './ui'
@@ -68,6 +68,14 @@ const safeCell = (v: string | number | null | undefined) => {
 
 const today = () => new Date().toISOString().slice(0, 10)
 
+/** WAF verdict as text: "Cloudflare", "No WAF detected" or "Not checked". */
+function wafText(t: (key: string) => string, h: VulnHost): string {
+  const w = h.waf
+  if (!w || w.status === 'unchecked') return t('vulnAlerts.waf.unchecked')
+  if (w.status === 'yes') return w.names.length ? w.names.join(', ') : t('vulnAlerts.waf.yes')
+  return t('vulnAlerts.waf.no')
+}
+
 /** One row per alert and exposed host (an alert with no host still gets a row). */
 function exportAlerts(
   t: (key: string) => string, alerts: VulnAlert[], company: string | null, filename: string,
@@ -76,7 +84,7 @@ function exportAlerts(
     t('vulnAlerts.csv.cve'), t('vulnAlerts.csv.title'), t('vulnAlerts.csv.cvss'), t('vulnAlerts.csv.exploited'),
     t('vulnAlerts.csv.epss'), t('vulnAlerts.csv.published'), t('vulnAlerts.csv.summary'),
     t('assets.col.host'), t('assets.col.company'), t('assets.col.technology'), t('assets.col.version'),
-    t('vulnAlerts.status'), t('vulnAlerts.csv.notAffected'),
+    t('vulnAlerts.status'), t('vulnAlerts.waf.column'), t('vulnAlerts.csv.notAffected'),
     t('vulnAlerts.csv.checkResult'), t('vulnAlerts.csv.checkDetail'), t('vulnAlerts.csv.checkedAt'),
   ]
   const rows: (string | number | null | undefined)[][] = []
@@ -90,12 +98,12 @@ function exportAlerts(
       h?.check ? t(`vulnAlerts.check.result.${h.check.status}`) : '', h?.check?.detail ?? '', h?.check?.at?.slice(0, 10) ?? '',
     ]
     if (hosts.length === 0) {
-      rows.push([...base, '', '', '', '', '', a.not_affected, ...tail()].map(safeCell))
+      rows.push([...base, '', '', '', '', '', '', a.not_affected, ...tail()].map(safeCell))
     }
     for (const h of hosts) {
       rows.push([
         ...base, h.host, h.company, h.tech, h.version ?? '', t(`vulnAlerts.statusLabel.${h.status}`),
-        a.not_affected, ...tail(h),
+        wafText(t, h), a.not_affected, ...tail(h),
       ].map(safeCell))
     }
   }
@@ -412,6 +420,7 @@ export function VulnAlertFocus({ alert, company, onClear, vulns, readOnly }: {
               <th className={th}>{t('assets.col.technology')}</th>
               <th className={th}>{t('assets.col.version')}</th>
               <th className={th}>{t('vulnAlerts.status')}</th>
+              <th className={th}>{t('vulnAlerts.waf.column')}</th>
               {verify && <th className={th}>{t('vulnAlerts.check.column')}</th>}
             </tr>
           </thead>
@@ -424,6 +433,23 @@ export function VulnAlertFocus({ alert, company, onClear, vulns, readOnly }: {
                 <td className={td}>{h.version ?? '—'}</td>
                 <td className={clsx(td, h.status === 'affected' ? 'text-red-700' : 'text-amber-700')}>
                   {t(`vulnAlerts.statusLabel.${h.status}`)}
+                </td>
+                <td className={td}
+                    title={[h.waf?.cdn?.length ? `CDN: ${h.waf.cdn.join(', ')}` : '', h.waf?.at ? h.waf.at.slice(0, 10) : '']
+                      .filter(Boolean).join(' · ') || t('vulnAlerts.waf.hintUnchecked')}>
+                  {h.waf?.status === 'yes' ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-700">
+                      <Check className="w-3.5 h-3.5" /> {h.waf.names.join(', ') || t('vulnAlerts.waf.yes')}
+                    </span>
+                  ) : h.waf?.status === 'no' ? (
+                    <span className="inline-flex items-center gap-1 text-red-700 font-medium">
+                      <X className="w-3.5 h-3.5" /> {t('vulnAlerts.waf.no')}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-dark-500">
+                      <Minus className="w-3.5 h-3.5" /> {t('vulnAlerts.waf.unchecked')}
+                    </span>
+                  )}
                 </td>
                 {verify && (
                   <td className={clsx(td, h.check?.status === 'confirmed' ? 'text-red-700 font-semibold'
