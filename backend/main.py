@@ -5389,6 +5389,15 @@ def _assets_csv_rows(payload: dict) -> list[dict]:
     return rows
 
 
+CSV_BOM = "\ufeff"   # without it Excel/Numbers read UTF-8 as MacRoman and show accents as "√"
+
+
+def _csv_response(text: str, filename: str) -> Response:
+    """A CSV download that spreadsheets open with the right encoding."""
+    return Response(content=CSV_BOM + text, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
 # ── Host × IP export ──────────────────────────────────────────────────────────
 # One row per (host, IP) pair — a host with two IPs gets two rows and the host
 # repeats; an IP no known name resolves to gets a row with an empty host. Ports
@@ -5578,8 +5587,7 @@ def _hosts_export_response(rows: list[dict], fmt: str, filename: str) -> Respons
     writer = csv.DictWriter(buf, fieldnames=HOSTS_CSV_COLUMNS)
     writer.writeheader()
     writer.writerows(rows)
-    return Response(content=buf.getvalue(), media_type="text/csv",
-                    headers={"Content-Disposition": f'attachment; filename="{filename}.csv"'})
+    return _csv_response(buf.getvalue(), f"{filename}.csv")
 
 
 @app.get("/api/companies/host-inventory/export")
@@ -5644,8 +5652,7 @@ def _paths_export_response(rows: list[dict], fmt: str, filename: str) -> Respons
     writer = csv.DictWriter(buf, fieldnames=PATHS_CSV_COLUMNS)
     writer.writeheader()
     writer.writerows(rows)
-    return Response(content=buf.getvalue(), media_type="text/csv",
-                    headers={"Content-Disposition": f'attachment; filename="{filename}.csv"'})
+    return _csv_response(buf.getvalue(), f"{filename}.csv")
 
 
 @app.get("/api/companies/host-paths/export")
@@ -5701,11 +5708,7 @@ async def export_all_companies_assets_summary(format: str = Query(default="csv")
     writer.writeheader()
     for row in rows:
         writer.writerow(row)
-    return Response(
-        content=buf.getvalue(),
-        media_type="text/csv",
-        headers={"Content-Disposition": 'attachment; filename="assets_summary_by_company.csv"'},
-    )
+    return _csv_response(buf.getvalue(), "assets_summary_by_company.csv")
 
 
 ALL_ASSETS_CSV_COLUMNS = ["company_id", "company_name", *ASSETS_CSV_COLUMNS]
@@ -5732,11 +5735,7 @@ async def export_all_companies_assets(format: str = Query(default="csv")):
     writer.writeheader()
     for row in rows:
         writer.writerow(row)
-    return Response(
-        content=buf.getvalue(),
-        media_type="text/csv",
-        headers={"Content-Disposition": 'attachment; filename="all_assets.csv"'},
-    )
+    return _csv_response(buf.getvalue(), "all_assets.csv")
 
 
 @app.get("/api/companies/{company_id}/assets/export")
@@ -5759,11 +5758,7 @@ async def export_company_assets(company_id: int, format: str = Query(default="cs
     writer.writeheader()
     for row in _assets_csv_rows(payload):
         writer.writerow(row)
-    return Response(
-        content=buf.getvalue(),
-        media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}_assets.csv"'},
-    )
+    return _csv_response(buf.getvalue(), f"{safe_name}_assets.csv")
 
 
 # ── Inventory diff between two arbitrary points ──────────────────────────────
