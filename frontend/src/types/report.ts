@@ -985,6 +985,8 @@ export interface VulnHost {
   tech: string
   version: string | null
   status: 'affected' | 'verify'
+  /** From the host's latest scan that ran the waf module. "no" = none detected. */
+  waf?: { status: 'yes' | 'no' | 'unchecked'; names: string[]; cdn: string[]; at: string | null }
   check?: {
     status: 'confirmed' | 'not_confirmed' | 'inconclusive'
     detail: string
@@ -1041,6 +1043,7 @@ export interface AppSettings {
   audit_retention_days: number
   vuln_feed_interval_hours?: number
   vuln_verify_enabled?: boolean
+  vuln_verify_auto?: boolean
   intelx_enabled?: boolean
   intelx_max_emails?: number
   chain_eval_enabled?: boolean
