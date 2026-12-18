@@ -29,7 +29,9 @@ import {
   td,
 } from './assetTable'
 import { HostTable, HostFilter, TaggedHost } from './hostTable'
-import { VulnAlertFocus, VulnAlertPanel, hostsOf, useVulnAlerts } from './VulnAlerts'
+import { NewVulnStrip, VulnAlertFocus, VulnAlertPanel, hostsOf, useNewVulns, useVulnAlerts } from './VulnAlerts'
+import DashSection, { SectionBadge } from './DashSection'
+import DashNav, { NavItem } from './DashNav'
 import { LinkifyText, RiskBadge } from './ui'
 import AddAppModal from './AddAppModal'
 import AttackSurfaceGraph, { type IpGroup } from './AttackSurfaceGraph'
@@ -593,6 +595,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   const [compareMode, setCompareMode] = useState(false)
   // Alert picked in the vulnerability panel: narrows the host list to its hosts
   const vulns = useVulnAlerts()
+  const newVulns = useNewVulns(vulns.feed?.alerts)
   const [vulnCve, setVulnCve] = useState<string | null>(null)
   const isoDay = (d: Date) => d.toISOString().slice(0, 10)
   const daysAgo = (n: number) => isoDay(new Date(Date.now() - n * 86_400_000))
@@ -1031,6 +1034,22 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   ]
   const cards = allCards.filter((c) => !locked || (c.key !== 'companies' && c.key !== 'domains'))
 
+  // The "needs attention" section: vulnerabilities that touch something in scope, and which are new
+  const vulnScope = selectedCompany?.name ?? null
+  const vulnsInScope = (vulns.feed?.alerts ?? []).filter((a) => a.manual || hostsOf(a, vulnScope).length > 0)
+  const newInScope = vulnsInScope.filter((a) => newVulns.newIds.has(a.cve_id) && hostsOf(a, vulnScope).length > 0).length
+  const attentionBadges: SectionBadge[] = [
+    ...(newInScope > 0 ? [{ text: t('dashboard.section.newCount', { count: newInScope }), tone: 'red' as const }] : []),
+    ...(vulnsInScope.length > 0 ? [{ text: t('dashboard.section.vulns', { count: vulnsInScope.length }) }] : []),
+  ]
+  const navItems: NavItem[] = [
+    { id: 'summary', label: t('dashboard.nav.summary') },
+    { id: 'attention', label: t('dashboard.nav.attention'), badge: newInScope > 0 ? String(newInScope) : undefined },
+    { id: 'overview', label: t('dashboard.nav.overview') },
+    { id: 'detail', label: t('dashboard.nav.detail') },
+    ...(activeCompany ? [{ id: 'compliance', label: t('dashboard.nav.compliance') }] : []),
+  ]
+
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -1098,6 +1117,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
 
       {/* Filters — always visible under the header */}
       {companies.length > 0 && (
+        <div className="sticky top-14 z-40 -mx-4 px-4 py-2 bg-dark-950/90 backdrop-blur">
         <div className="card flex flex-wrap items-center gap-3 py-3">
           {locked ? (
             <span className="chip bg-cyan-50 text-cyan-700 border-cyan-200">{locked.name}</span>
@@ -1140,12 +1160,14 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
               </button>
             </span>
           )}
+          <DashNav items={navItems} />
+        </div>
         </div>
       )}
 
       {/* Compare panel: right under the filters so opening it is visible */}
       {compareMode && (
-        <div ref={comparePanelRef} className="card space-y-4 scroll-mt-4">
+        <div ref={comparePanelRef} className="card space-y-4 scroll-mt-32">
           <div className="flex flex-wrap items-end gap-3">  <h3 className="text-[15px] font-semibold tracking-tight text-dark-100 flex-1 min-w-[120px]">
               {t('dashboard.compareTitle')}{selectedCompany ? ` — ${selectedCompany.name}` : ` — ${t('dashboard.compareAll')}`}
             </h3>
@@ -1211,11 +1233,16 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
         </div>
       )}
 
-      {/* Compliance coverage — only in single-company context */}
-      {activeCompany && <ComplianceSection companyId={activeCompany.id} />}
-
-      {/* MITRE ATT&CK techniques and attack chains — same single-company context */}
-      {activeCompany && <AttackSection companyId={activeCompany.id} canReview={!readOnly} />}
+      {/* Vulnerabilities that appeared since the last visit and touch something in scope */}
+      {!newVulns.dismissed && (
+        <NewVulnStrip
+          alerts={vulns.feed?.alerts ?? []}
+          newIds={newVulns.newIds}
+          company={vulnScope}
+          onView={() => document.getElementById('dash-attention')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+          onDismiss={newVulns.dismiss}
+        />
+      )}
 
       {addAppOpen && (
         <AddAppModal
@@ -1225,16 +1252,6 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
           onAdded={() => load(true)}
         />
       )}
-
-      <VulnAlertPanel
-        vulns={vulns}
-        company={selectedCompany?.name ?? null}
-        selected={vulnCve}
-        onSelect={selectVuln}
-        readOnly={readOnly}
-        assetCounts={assetCounts}
-        onPickCompany={locked ? undefined : (id) => setCompanyFilter(String(id))}
-      />
 
       {error && (
         <div className="card border-red-200 bg-red-50 text-red-700 text-sm flex items-center justify-between gap-4">
@@ -1280,6 +1297,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
         </div>
       ) : (
         <>
+          <section id="dash-summary" className="scroll-mt-32 space-y-4">
           {/* Rating trend for the active company (locked, or picked from the
               filter dropdown) / Portfolio across every company otherwise —
               this must track the same selection the dropdown drives, or the
@@ -1326,6 +1344,24 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
             })}
           </div>
 
+          </section>
+
+          <DashSection id="attention" title={t('dashboard.section.attention')} badges={attentionBadges}>
+            <VulnAlertPanel
+              vulns={vulns}
+              company={selectedCompany?.name ?? null}
+              selected={vulnCve}
+              onSelect={selectVuln}
+              readOnly={readOnly}
+              assetCounts={assetCounts}
+              onPickCompany={locked ? undefined : (id) => setCompanyFilter(String(id))}
+              newIds={newVulns.newIds}
+            />
+            {/* MITRE ATT&CK techniques and attack chains — single-company context */}
+            {activeCompany && <AttackSection companyId={activeCompany.id} canReview={!readOnly} />}
+          </DashSection>
+
+          <DashSection id="overview" title={t('dashboard.section.overview')} defaultOpen={false}>
           {/* Analytics charts — same scope as the cards (global or filtered company) */}
           <DashboardAnalytics companyId={selectedCompany?.id ?? null} domain={activeDomain || null} />
 
@@ -1345,13 +1381,15 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
               onClearFilters={clearFilters}
             />
           )}
+          </DashSection>
 
+          <section id="dash-detail" className="scroll-mt-32">
           {totalAssets === 0 && visibleHosts.length === 0 && !vulnFocus && category !== 'companies' && category !== 'domains' ? (
             <div className="card text-center text-dark-500 py-12 text-sm">
               {t('dashboard.noAssets')}
             </div>
           ) : (
-            <div className="card scroll-mt-4" ref={hostsCardRef}>
+            <div className="card scroll-mt-32" ref={hostsCardRef}>
               <div className="flex flex-wrap items-center gap-3 mb-3">
                 <h3 className="text-[15px] font-semibold tracking-tight text-dark-100 flex-1">
                   {isHostView && category !== 'hosts'
@@ -1422,6 +1460,14 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                 )}
               </div>
             </div>
+          )}
+          </section>
+
+          {/* Compliance coverage — only in single-company context */}
+          {activeCompany && (
+            <DashSection id="compliance" title={t('dashboard.section.compliance')} defaultOpen={false}>
+              <ComplianceSection companyId={activeCompany.id} />
+            </DashSection>
           )}
         </>
       )}

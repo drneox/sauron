@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
-import { Check, Download, Minus, Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
+import { AlertTriangle, Check, Download, Minus, Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { VulnAlert, VulnAlertFeed, VulnHost } from '../types/report'
 import { fmtShort, td, th } from './assetTable'
 import { downloadCsv } from './ui'
@@ -58,6 +58,68 @@ export function useVulnAlerts() {
     check: (cveId: string, step: 'prepare' | 'approve' | 'reject' | 'run', body?: object) =>
       act(() => axios.post(`/api/vuln-alerts/${cveId}/check/${step}`, body)),
   }
+}
+
+const SEEN_KEY = 'sauron.vulns.seen'
+
+const saveSeen = (ids: string[]) => {
+  try { localStorage.setItem(SEEN_KEY, JSON.stringify(ids)) } catch { /* storage unavailable */ }
+}
+
+/** Which alerts the user has not seen yet, remembered per browser. The first visit
+ *  only records what exists (everything would otherwise be "new"); from then on an
+ *  alert is new until the user dismisses the notice. The set is decided once per
+ *  page load, so the "new" marks stay while the page is open. */
+export function useNewVulns(alerts: VulnAlert[] | undefined) {
+  const [newIds, setNewIds] = useState<Set<string>>(new Set())
+  const [dismissed, setDismissed] = useState(false)
+  const decided = useRef(false)
+
+  useEffect(() => {
+    if (decided.current || !alerts || alerts.length === 0) return
+    decided.current = true
+    let seen: unknown = null
+    try { seen = JSON.parse(localStorage.getItem(SEEN_KEY) || 'null') } catch { seen = null }
+    if (!Array.isArray(seen)) { saveSeen(alerts.map((a) => a.cve_id)); return }
+    const known = new Set(seen as string[])
+    setNewIds(new Set(alerts.filter((a) => !known.has(a.cve_id)).map((a) => a.cve_id)))
+  }, [alerts])
+
+  return {
+    newIds,
+    dismissed,
+    dismiss: () => { saveSeen((alerts ?? []).map((a) => a.cve_id)); setDismissed(true) },
+  }
+}
+
+/** Banner for vulnerabilities that appeared since the last visit and touch something in scope. */
+export function NewVulnStrip({ alerts, newIds, company, onView, onDismiss }: {
+  alerts: VulnAlert[]
+  newIds: Set<string>
+  company: string | null
+  onView: () => void
+  onDismiss: () => void
+}) {
+  const { t } = useTranslation()
+  const fresh = alerts.filter((a) => newIds.has(a.cve_id) && hostsOf(a, company).length > 0)
+  if (fresh.length === 0) return null
+  const hosts = fresh.flatMap((a) => hostsOf(a, company))
+  return (
+    <div role="alert" className="card border-red-200 bg-red-50 text-red-800 flex flex-wrap items-center gap-3 py-3">
+      <AlertTriangle className="w-4 h-4 shrink-0" />
+      <div className="flex-1 min-w-[240px] text-sm">
+        <span className="font-semibold">{t('vulnAlerts.new.strip', { count: fresh.length })}</span>
+        {' · '}
+        {t('vulnAlerts.new.detail', {
+          kev: fresh.filter((a) => a.kev).length,
+          companies: new Set(hosts.map((h) => h.company)).size,
+          hosts: new Set(hosts.map((h) => `${h.company}|${h.host}`)).size,
+        })}
+      </div>
+      <button onClick={onView} className="btn-secondary">{t('vulnAlerts.new.view')}</button>
+      <button onClick={onDismiss} className="btn-secondary">{t('vulnAlerts.new.dismiss')}</button>
+    </div>
+  )
 }
 
 /** A cell that starts with = + - @ would run as a formula when the CSV is opened
@@ -210,7 +272,7 @@ function CveLink({ id }: { id: string }) {
   )
 }
 
-export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, assetCounts, onPickCompany }: {
+export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, assetCounts, onPickCompany, newIds }: {
   vulns: ReturnType<typeof useVulnAlerts>
   company: string | null
   selected: string | null
@@ -219,6 +281,8 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
   /** Hosts per company name; with it the panel can filter and group by company */
   assetCounts?: Record<string, number>
   onPickCompany?: (companyId: number) => void
+  /** Alerts not seen on the previous visit: marked and listed first */
+  newIds?: Set<string>
 }) {
   const { t } = useTranslation()
   const [showAll, setShowAll] = useState(false)
@@ -236,8 +300,12 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
   const scope = canFilter ? companyPick : company ? [company] : []
   const everything = feed?.alerts ?? []
   // Alerts that touch nothing in scope stay out, unless someone asked for them by id
-  const alerts = everything.filter((a) =>
+  const inScope = everything.filter((a) =>
     cvePick.length ? cvePick.includes(a.cve_id) : a.manual || hostsFor(a, scope).length > 0)
+  // New ones first; the sort is stable, so the rest keep the feed's order
+  const alerts = newIds && newIds.size > 0
+    ? [...inScope].sort((a, b) => Number(newIds.has(b.cve_id)) - Number(newIds.has(a.cve_id)))
+    : inScope
   const shown = showAll ? alerts : alerts.slice(0, COLLAPSED)
   const byCompany = canFilter && groupBy === 'company'
   const exposure = byCompany
@@ -378,6 +446,11 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
                 <div className="flex-1 min-w-[260px]">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-dark-100">{a.title}</span>
+                    {newIds?.has(a.cve_id) && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full font-semibold border bg-cyber-600 text-white border-cyber-600 whitespace-nowrap">
+                        {t('vulnAlerts.new.badge')}
+                      </span>
+                    )}
                     <Badges alert={a} />
                     <CveLink id={a.cve_id} />
                     {a.published && <span className="text-xs text-dark-500">{a.published.slice(0, 10)}</span>}
