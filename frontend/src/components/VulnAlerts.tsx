@@ -6,6 +6,8 @@ import { Check, Download, Minus, Plus, RefreshCw, ShieldAlert, X } from 'lucide-
 import { VulnAlert, VulnAlertFeed, VulnHost } from '../types/report'
 import { fmtShort, td, th } from './assetTable'
 import { downloadCsv } from './ui'
+import VulnByCompany, { CompanyExposure, exposureByCompany } from './VulnByCompany'
+import MultiSelect from './MultiSelect'
 
 const COLLAPSED = 5
 
@@ -84,7 +86,7 @@ function reportDownload(body: { kind: 'nuclei_template' | 'alerts_csv'; cve_id?:
 
 /** One row per alert and exposed host (an alert with no host still gets a row). */
 function exportAlerts(
-  t: (key: string) => string, alerts: VulnAlert[], company: string | null, filename: string,
+  t: (key: string) => string, alerts: VulnAlert[], companies: string[], filename: string,
 ) {
   const headers = [
     t('vulnAlerts.csv.cve'), t('vulnAlerts.csv.title'), t('vulnAlerts.csv.cvss'), t('vulnAlerts.csv.exploited'),
@@ -99,7 +101,7 @@ function exportAlerts(
       a.cve_id, a.title, a.cvss, a.kev ? t('vulnAlerts.csv.yes') : t('vulnAlerts.csv.no'),
       a.epss, a.published?.slice(0, 10), a.summary,
     ]
-    const hosts = hostsOf(a, company)
+    const hosts = hostsFor(a, companies)
     const tail = (h?: VulnHost) => [
       h?.check ? t(`vulnAlerts.check.result.${h.check.status}`) : '', h?.check?.detail ?? '', h?.check?.at?.slice(0, 10) ?? '',
     ]
@@ -115,6 +117,26 @@ function exportAlerts(
   }
   reportDownload({ kind: 'alerts_csv', rows: rows.length })
   downloadCsv(filename, headers, rows)
+}
+
+/** One row per company and vulnerability that could touch it. */
+function exportByCompany(t: (key: string) => string, rows: CompanyExposure[], filename: string) {
+  const headers = [
+    t('assets.col.company'), t('vulnAlerts.co.assets'), t('vulnAlerts.co.exposed'), t('vulnAlerts.csv.cve'),
+    t('vulnAlerts.csv.title'), t('vulnAlerts.csv.cvss'), t('vulnAlerts.csv.exploited'), t('vulnAlerts.csv.epss'),
+    t('vulnAlerts.co.affectedHosts'), t('vulnAlerts.co.toVerify'),
+  ]
+  const out: (string | number | null | undefined)[][] = []
+  for (const r of rows) {
+    for (const { alert, affected, verify } of r.cves) {
+      out.push([
+        r.name, r.assets, r.exposedHosts, alert.cve_id, alert.title, alert.cvss,
+        alert.kev ? t('vulnAlerts.csv.yes') : t('vulnAlerts.csv.no'), alert.epss, affected, verify,
+      ].map(safeCell))
+    }
+  }
+  reportDownload({ kind: 'alerts_csv', rows: out.length })
+  downloadCsv(filename, headers, out)
 }
 
 /** Keep the warning and provenance outside the hashed template body. */
@@ -151,8 +173,12 @@ function downloadTemplate(alert: VulnAlert) {
   URL.revokeObjectURL(url)
 }
 
+/** The alert's hosts inside the chosen companies (none chosen = every company). */
+export const hostsFor = (alert: VulnAlert, companies: string[]): VulnHost[] =>
+  companies.length ? alert.hosts.filter((h) => companies.includes(h.company)) : alert.hosts
+
 export const hostsOf = (alert: VulnAlert, company: string | null): VulnHost[] =>
-  company ? alert.hosts.filter((h) => h.company === company) : alert.hosts
+  hostsFor(alert, company ? [company] : [])
 
 function Badges({ alert }: { alert: VulnAlert }) {
   const { t } = useTranslation()
@@ -184,21 +210,41 @@ function CveLink({ id }: { id: string }) {
   )
 }
 
-export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }: {
+export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, assetCounts, onPickCompany }: {
   vulns: ReturnType<typeof useVulnAlerts>
   company: string | null
   selected: string | null
   onSelect: (cveId: string | null) => void
   readOnly: boolean
+  /** Hosts per company name; with it the panel can filter and group by company */
+  assetCounts?: Record<string, number>
+  onPickCompany?: (companyId: number) => void
 }) {
   const { t } = useTranslation()
   const [showAll, setShowAll] = useState(false)
+  const [groupBy, setGroupBy] = useState<'vuln' | 'company'>('vuln')
+  const [companyPick, setCompanyPick] = useState<string[]>(company ? [company] : [])
+  const [cvePick, setCvePick] = useState<string[]>([])
   const [cve, setCve] = useState('')
   const [adding, setAdding] = useState(false)
   const { feed, error } = vulns
+  // The dashboard's own company choice becomes the panel's starting selection
+  useEffect(() => { setCompanyPick(company ? [company] : []) }, [company])
+
+  const companyNames = Object.keys(assetCounts ?? {}).sort((a, b) => a.localeCompare(b))
+  const canFilter = !company && companyNames.length > 1
+  const scope = canFilter ? companyPick : company ? [company] : []
+  const everything = feed?.alerts ?? []
   // Alerts that touch nothing in scope stay out, unless someone asked for them by id
-  const alerts = (feed?.alerts ?? []).filter((a) => a.manual || hostsOf(a, company).length > 0)
+  const alerts = everything.filter((a) =>
+    cvePick.length ? cvePick.includes(a.cve_id) : a.manual || hostsFor(a, scope).length > 0)
   const shown = showAll ? alerts : alerts.slice(0, COLLAPSED)
+  const byCompany = canFilter && groupBy === 'company'
+  const exposure = byCompany
+    ? exposureByCompany(alerts.map((a) => ({ ...a, hosts: hostsFor(a, scope) })), assetCounts!)
+    : []
+  const exposedHosts = new Set(alerts.flatMap((a) => hostsFor(a, scope).map((h) => `${h.company}|${h.host}`))).size
+  const filtering = (canFilter && companyPick.length > 0) || cvePick.length > 0
 
   const add = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -227,9 +273,11 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }:
           </div>
         </div>
         <button
-          onClick={() => exportAlerts(t, alerts, company, `sauron-vuln-alerts-${today()}.csv`)}
+          onClick={() => byCompany
+            ? exportByCompany(t, exposure, `sauron-vuln-by-company-${today()}.csv`)
+            : exportAlerts(t, alerts, scope, `sauron-vuln-alerts-${today()}.csv`)}
           disabled={alerts.length === 0}
-          title={t('vulnAlerts.exportAllTitle')}
+          title={byCompany ? t('vulnAlerts.co.exportTitle') : t('vulnAlerts.exportAllTitle')}
           className="btn-secondary disabled:opacity-50"
         >
           <Download className="w-3.5 h-3.5" />
@@ -258,6 +306,51 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }:
         )}
       </div>
 
+      {everything.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 mt-3">
+          {canFilter && (
+            <MultiSelect
+              label={t('vulnAlerts.co.filterCompanies')}
+              allLabel={t('vulnAlerts.co.all')}
+              options={companyNames.map((n) => ({ value: n, label: n }))}
+              value={companyPick}
+              onChange={setCompanyPick}
+            />
+          )}
+          <MultiSelect
+            label={t('vulnAlerts.co.filterVulns')}
+            allLabel={t('vulnAlerts.co.all')}
+            options={everything.map((a) => ({ value: a.cve_id, label: `${a.cve_id} — ${a.title}` }))}
+            value={cvePick}
+            onChange={setCvePick}
+          />
+          {canFilter && (
+            <div className="flex items-center gap-1.5 text-xs text-dark-500">
+              {t('vulnAlerts.co.groupBy')}
+              <div className="flex rounded-lg border border-dark-700 overflow-hidden" role="tablist">
+                {(['vuln', 'company'] as const).map((v) => (
+                  <button key={v} role="tab" aria-selected={groupBy === v} onClick={() => setGroupBy(v)}
+                          className={clsx('px-3 py-1.5', groupBy === v ? 'bg-dark-800 text-dark-100 font-semibold' : 'text-dark-400 hover:text-dark-200')}>
+                    {t(v === 'vuln' ? 'vulnAlerts.co.byVuln' : 'vulnAlerts.co.byCompany')}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {filtering && (
+            <>
+              <span className="text-xs text-dark-500">
+                {t('vulnAlerts.co.scope', { count: alerts.length, vulns: alerts.length, hosts: exposedHosts })}
+              </span>
+              <button onClick={() => { setCompanyPick(company ? [company] : []); setCvePick([]) }}
+                      className="text-xs text-cyber-700 hover:underline">
+                {t('vulnAlerts.co.clearAll')}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {error && <p className="text-xs text-red-600 mt-2">{error}</p>}
       {!!feed?.errors.length && (
         <p className="text-xs text-amber-700 mt-2">{t('vulnAlerts.sourceErrors', { errors: feed.errors.join(' · ') })}</p>
@@ -266,10 +359,19 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }:
         <p className="text-sm text-dark-500 mt-3">{t('vulnAlerts.empty')}</p>
       )}
 
-      {shown.length > 0 && (
+      {byCompany && (
+        <VulnByCompany
+          rows={exposure}
+          companiesWithoutAlerts={Math.max(0, (companyPick.length || companyNames.length) - exposure.length)}
+          selected={selected}
+          onSelect={onSelect}
+          onPickCompany={onPickCompany}
+        />
+      )}
+      {!byCompany && shown.length > 0 && (
         <ul className="mt-3 divide-y divide-dark-800">
           {shown.map((a) => {
-            const hosts = hostsOf(a, company)
+            const hosts = hostsFor(a, scope)
             const affected = hosts.filter((h) => h.status === 'affected').length
             return (
               <li key={a.cve_id} className={clsx('py-2.5 flex flex-wrap items-start gap-3', selected === a.cve_id && 'bg-red-50/50')}>
@@ -309,7 +411,7 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }:
           })}
         </ul>
       )}
-      {alerts.length > COLLAPSED && (
+      {!byCompany && alerts.length > COLLAPSED && (
         <button onClick={() => setShowAll((v) => !v)} className="text-xs text-cyber-700 hover:underline mt-1">
           {showAll ? t('vulnAlerts.less') : t('vulnAlerts.more', { count: alerts.length })}
         </button>
@@ -436,7 +538,7 @@ export function VulnAlertFocus({ alert, company, onClear, vulns, readOnly }: {
           {t('vulnAlerts.filtering', { cve: alert.cve_id })} — {alert.title}
         </span>
         <button
-          onClick={() => exportAlerts(t, [alert], company, `sauron-${alert.cve_id.toLowerCase()}-hosts-${today()}.csv`)}
+          onClick={() => exportAlerts(t, [alert], company ? [company] : [], `sauron-${alert.cve_id.toLowerCase()}-hosts-${today()}.csv`)}
           title={t('vulnAlerts.exportFocusTitle')}
           className="btn-secondary"
         >
