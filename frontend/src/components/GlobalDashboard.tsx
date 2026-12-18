@@ -1118,8 +1118,8 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
 
       {/* Filters — always visible under the header */}
       {companies.length > 0 && (
-        <div className="sticky top-14 z-40 -mx-4 px-4 py-2 bg-dark-950/90 backdrop-blur">
-        <div className="card flex flex-wrap items-center gap-3 py-3">
+        <div className="sticky top-14 z-40 -mx-4 px-4 py-2 bg-dark-950/90 backdrop-blur border-b border-dark-800/60">
+        <div className="flex flex-wrap items-center gap-3">
           {locked ? (
             <span className="chip bg-cyan-50 text-cyan-700 border-cyan-200">{locked.name}</span>
           ) : selectedCompany ? (
