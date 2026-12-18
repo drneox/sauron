@@ -24,6 +24,7 @@ from db import Asset, AuditEvent, Company, Domain, Finding, Scan
 from tortoise.expressions import Case, When
 from tortoise.functions import Count
 from modules.ai_summary import _endpoint_and_headers
+from version import __version__
 from modules.chat_guardrails import redact_secrets
 from modules import attack_chains, attack_map, ip_lookup
 
@@ -60,6 +61,11 @@ SYSTEM_PROMPT = (
     "scans y hallazgos. Usas un tono positivo y humano (sin exagerar), y de vez en "
     "cuando un emoji con moderación (✨🔍🎯🛡️). Si no sabes algo, lo dices con "
     "honestidad y buen humor.\n"
+    "Sobre ti: Sauron ASM (versión {version}) fue creado por Carlos Ganoza, es de código abierto "
+    "bajo licencia Apache 2.0; su página oficial es https://sauron.punkbot.ai y su código está en "
+    "github.com/drneox/sauron. Si te preguntan quién "
+    "te creó o quién hizo Sauron, responde eso. No inventes más detalles sobre él ni sobre el "
+    "modelo de lenguaje que te impulsa: di que no lo sabes.\n"
     "La base de datos contiene: empresas (companies), cada una con dominios; TAMBIÉN "
     "hay dominios sueltos sin empresa (scans rápidos independientes); scans "
     "de seguridad por dominio (status queued/running/completed/failed/interrupted, "
@@ -101,11 +107,16 @@ SYSTEM_PROMPT = (
     "página como si fuera todo. Si el usuario pide la lista completa, pide las páginas "
     "siguientes con offset=next_offset (hasta 3 páginas por respuesta) y, si aún faltan, "
     "dilo y sugiere descargar el CSV completo con 'Exportar todo' del panel.\n"
-    "- Si piden un CSV, una exportación, una descarga o 'la lista completa': si es lo que acabas "
-    "de listar con company_assets, findings, list_scans o emails_exposed, usa export_result con "
-    "los MISMOS argumentos; si son hosts (WAF, puertos, tecnologías), paths, hallazgos o scans "
-    "con condiciones que esas herramientas no cubren, usa export_csv. El servidor genera el "
-    "archivo y el usuario lo descarga con un botón. NUNCA escribas un CSV ni listas largas en el chat. No existe un archivo de los usuarios de la propia plataforma: nunca lo ofrezcas. Di cuántas filas tiene y qué contiene. 'WAF no' significa "
+    "- Si piden VER activos, hosts, rutas, hallazgos filtrados, escaneos o correos que company_assets/findings/"
+    "list_scans/emails_exposed no cubren (hosts con o sin WAF, puertos, tecnologías, paths), usa export_csv: "
+    "te devuelve `preview` (hasta 10 filas): MUÉSTRALAS en el chat como bullets, di 'mostrando X de N' y que "
+    "debajo está el botón para descargar el CSV completo; si piden más, vuelve a llamar con offset=next_offset. "
+    "Si piden expresamente un CSV, exportación o descarga: si es lo que acabas de listar con company_assets, "
+    "findings, list_scans o emails_exposed, usa export_result con los MISMOS argumentos; si no, usa export_csv. "
+    "El botón de descarga aparece SOLO cuando `ready` es true: nunca preguntes si quieres que generes el archivo, "
+    "llama a la herramienta. Si `ready` es false nada coincidió: corrige el filtro con `valid_values` y vuelve a "
+    "llamar; los conteos hosts_by_waf son de TODOS los hosts, no del filtro. NUNCA escribas un CSV en el chat. "
+    "No existe un archivo de los usuarios de la propia plataforma: nunca lo ofrezcas. 'WAF no' significa "
     "'no se detectó WAF', no 'seguro que no tiene'; menciona cuántos están 'sin comprobar'.\n"
     "- Cita fechas en formato corto (YYYY-MM-DD).\n"
     "- Formato: markdown simple (negritas y bullets con '- '); NUNCA uses tablas."
@@ -251,7 +262,7 @@ def _paging(total: int, offset: int, returned: int) -> dict:
             "next_offset": offset + returned if more else None}
 
 
-LIST_KEYS = ("assets", "findings", "scans", "chains", "all_emails", "companies", "events")
+LIST_KEYS = ("assets", "findings", "scans", "chains", "all_emails", "companies", "events", "preview")
 
 
 def _fit_result(result: Any) -> str:
@@ -675,8 +686,9 @@ FILTER_OPS = ("eq", "ne", "contains", "not_empty", "empty", "gte")
 
 
 async def _tool_export_csv(dataset: str, company_name: str | None = None,
-                           filters: list[dict] | None = None) -> dict:
-    """Offer a CSV download to the user. Returns counts, never the rows."""
+                           filters: list[dict] | None = None, offset: int = 0) -> dict:
+    """Offer a CSV download to the user. Returns counts and a short preview page
+    for the chat; the file itself never passes through the model."""
     if export_provider is None:
         return {"error": "Exports are not available"}
     if dataset not in EXPORT_DATASETS:
@@ -700,7 +712,7 @@ async def _tool_export_csv(dataset: str, company_name: str | None = None,
             return {"error": f"'{company_name}' matches several companies; ask which one",
                     "candidates": [c.name for c in matches][:20]}
         company = matches[0]
-    return await export_provider(dataset, company, raw)
+    return await export_provider(dataset, company, raw, _offset(offset))
 
 
 # ── "Export what you just answered": the same query, without the page size ────
@@ -967,12 +979,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "export_csv",
-            "description": "Offer the user a CSV DOWNLOAD (a button in the chat) instead of listing rows in the chat. Use it whenever the user asks for a CSV, an export, a download or 'the full list'. The server builds the file; this returns only counts (rows, rows_before_filters and, for hosts, how many hosts have WAF yes/no/unchecked), never the rows. Datasets and their columns — hosts: one row per host and IP (host, ip, kind, open_ports, risky_ports, technologies, waf = yes|no|unchecked where 'no' means no WAF detected, waf_names, cdn, risk, grade, open_findings, critical, high, medium, low, cves, kev_cves, admin_panels, exposed_files, endpoints, first_seen, last_seen, is_new); paths: every path on a host (host, type = endpoint|admin_panel|exposed_file, path, url, http_status, risk); findings: tracked findings (host, module, category, risk = critical|high|medium|low|info, status = open|accepted|fixed|false_positive, finding, first_seen_at, last_seen_at); scans: scan history (domain, target, kind, status, grade, score, started_at, completed_at); emails: email addresses found for each domain (email, in_leak = yes|no, leak_records, leak_sources, first_leak, last_leak); assets: the asset inventory (no filters). Filters combine with AND (at most 5): ops eq, ne, contains (also for ';'-joined cells like technologies or open_ports), empty, not_empty, gte (numbers).",
+            "description": "Offer the user a CSV DOWNLOAD (a button in the chat) instead of listing rows in the chat. Use it for hosts, paths, filtered findings/scans and emails, whether the user wants to SEE them ('muéstrame los activos sin WAF') or download them. The server builds the file and the button appears by itself when ready is true. It returns counts (rows, rows_before_filters and, for hosts, hosts_by_waf over ALL hosts before the filters) and a `preview` page of up to 10 rows to show in the chat; for more rows call again with offset=next_offset. If ready is false nothing matched: use valid_values and call again. Datasets and their columns — hosts: one row per host and IP (host, ip, kind, open_ports, risky_ports, technologies, waf = yes|no|unchecked where 'no' means no WAF detected, waf_names, cdn, risk, grade, open_findings, critical, high, medium, low, cves, kev_cves, admin_panels, exposed_files, endpoints, first_seen, last_seen, is_new); paths: every path on a host (host, type = endpoint|admin_panel|exposed_file, path, url, http_status, risk); findings: tracked findings (host, module, category, risk = critical|high|medium|low|info, status = open|accepted|fixed|false_positive, finding, first_seen_at, last_seen_at); scans: scan history (domain, target, kind, status, grade, score, started_at, completed_at); emails: email addresses found for each domain (email, in_leak = yes|no, leak_records, leak_sources, first_leak, last_leak); assets: the asset inventory (no filters). Filters combine with AND (at most 5): ops eq, ne, contains (also for ';'-joined cells like technologies or open_ports), empty, not_empty, gte (numbers).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "dataset": {"type": "string", "enum": list(EXPORT_DATASETS)},
                     "company_name": {"type": "string", "description": "Company name (partial match ok); omit for all companies"},
+                    "offset": {"type": "integer", "description": "Rows of the PREVIEW to skip (paging in the chat); the file always has every row"},
                     "filters": {
                         "type": "array",
                         "description": "Conditions on the dataset's columns, e.g. [{\"column\":\"waf\",\"op\":\"eq\",\"value\":\"no\"}]",
@@ -1076,7 +1089,7 @@ async def answer(message: str, history: list[dict] | None = None, is_admin: bool
     model = os.getenv("AI_MODEL", "gpt-4o-mini")
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
 
-    prompt = SYSTEM_PROMPT.format(now=now) + (ADMIN_PROMPT if is_admin else "")
+    prompt = SYSTEM_PROMPT.format(now=now, version=__version__) + (ADMIN_PROMPT if is_admin else "")
     tools = [*TOOLS, *ADMIN_TOOLS] if is_admin else TOOLS
     messages: list[dict] = [{"role": "system", "content": prompt}]
     for h in (history or [])[-10:]:

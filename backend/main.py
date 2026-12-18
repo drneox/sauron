@@ -6862,7 +6862,18 @@ EXPORT_SETS = {
 }
 
 
-async def _chat_export(dataset: str, company: Company | None, raw_filters: list[str]) -> dict:
+# Columns the chat shows as a preview (the file always has them all)
+PREVIEW_COLUMNS = {
+    "hosts": ["host", "ip", "waf", "open_ports", "technologies", "open_findings", "risk"],
+    "paths": ["host", "type", "path", "http_status", "risk"],
+    "findings": ["host", "module", "risk", "status", "finding"],
+    "scans": ["domain", "target", "kind", "status", "grade", "started_at"],
+    "emails": ["email", "in_leak", "leak_records"],
+}
+PREVIEW_ROWS = 10
+
+
+async def _chat_export(dataset: str, company: Company | None, raw_filters: list[str], offset: int = 0) -> dict:
     """What the chat's export_csv tool reports and the download it offers. The
     URL is built here from an id and validated filters — never from model text —
     and points at the same authenticated export endpoints the dashboard uses;
@@ -6887,13 +6898,31 @@ async def _chat_export(dataset: str, company: Company | None, raw_filters: list[
         if dataset == "hosts":
             result["hosts_by_waf"] = {k: sum(1 for r in everything if r.get("waf") == k)
                                       for k in ("yes", "no", "unchecked")}
+            result["hosts_by_waf_scope"] = "all hosts of the scope, before the filters"
             result["waf_note"] = "waf 'no' = no WAF detected by fingerprinting; 'unchecked' = no scan gave a verdict"
+        # A page of the rows for the chat, so the user sees them before (or instead of) the file
+        offset = max(0, int(offset)) if isinstance(offset, (int, str)) and str(offset).lstrip("-").isdigit() else 0
+        cols = PREVIEW_COLUMNS.get(dataset, [])
+        page = selected[offset:offset + PREVIEW_ROWS]
+        if cols and page:
+            result["preview"] = [{c: str(r.get(c, ""))[:120] for c in cols} for r in page]
+            more = offset + len(page) < len(selected)
+            result["offset"] = offset
+            result["returned"] = len(page)
+            result["truncated"] = more
+            result["next_offset"] = offset + len(page) if more else None
     else:
         selected = [True]
         base = f"/api/companies/{company.id}/assets/export" if company else "/api/companies/assets/export/all"
         name = f"{safe}_assets.csv"
     if not selected:
-        return result | {"ready": False, "note": "Nothing matches: there is no file to offer."}
+        out = result | {"ready": False, "note": "Nothing matches these filters, so there is no file. "
+                                                "Check valid_values and call again with a value that exists; "
+                                                "the counts above are NOT the filtered result."}
+        if wanted and spec:
+            out["valid_values"] = {c: sorted({str(r.get(c, "")) for r in everything} - {""})[:10]
+                                   for c, _op, _v in wanted}
+        return out
     query = "&".join(["format=csv"] + [f"filter={quote(f'{c}:{o}:{v}', safe='')}" for c, o, v in wanted])
     label = f"{dataset} · {scope}" + (f" · {', '.join(result['filters'])}" if wanted else "")
     result |= {"ready": True, "note": "A download button is shown to the user. Do not write the file's "
