@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
-import { Check, Download, Minus, Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
+import { AlertTriangle, Check, Download, Minus, Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { VulnAlert, VulnAlertFeed, VulnHost } from '../types/report'
 import { fmtShort, td, th } from './assetTable'
 import { downloadCsv } from './ui'
+import VulnByCompany, { CompanyExposure, exposureByCompany } from './VulnByCompany'
+import MultiSelect from './MultiSelect'
 
 const COLLAPSED = 5
 
@@ -58,6 +60,68 @@ export function useVulnAlerts() {
   }
 }
 
+const SEEN_KEY = 'sauron.vulns.seen'
+
+const saveSeen = (ids: string[]) => {
+  try { localStorage.setItem(SEEN_KEY, JSON.stringify(ids)) } catch { /* storage unavailable */ }
+}
+
+/** Which alerts the user has not seen yet, remembered per browser. The first visit
+ *  only records what exists (everything would otherwise be "new"); from then on an
+ *  alert is new until the user dismisses the notice. The set is decided once per
+ *  page load, so the "new" marks stay while the page is open. */
+export function useNewVulns(alerts: VulnAlert[] | undefined) {
+  const [newIds, setNewIds] = useState<Set<string>>(new Set())
+  const [dismissed, setDismissed] = useState(false)
+  const decided = useRef(false)
+
+  useEffect(() => {
+    if (decided.current || !alerts || alerts.length === 0) return
+    decided.current = true
+    let seen: unknown = null
+    try { seen = JSON.parse(localStorage.getItem(SEEN_KEY) || 'null') } catch { seen = null }
+    if (!Array.isArray(seen)) { saveSeen(alerts.map((a) => a.cve_id)); return }
+    const known = new Set(seen as string[])
+    setNewIds(new Set(alerts.filter((a) => !known.has(a.cve_id)).map((a) => a.cve_id)))
+  }, [alerts])
+
+  return {
+    newIds,
+    dismissed,
+    dismiss: () => { saveSeen((alerts ?? []).map((a) => a.cve_id)); setDismissed(true) },
+  }
+}
+
+/** Banner for vulnerabilities that appeared since the last visit and touch something in scope. */
+export function NewVulnStrip({ alerts, newIds, company, onView, onDismiss }: {
+  alerts: VulnAlert[]
+  newIds: Set<string>
+  company: string | null
+  onView: () => void
+  onDismiss: () => void
+}) {
+  const { t } = useTranslation()
+  const fresh = alerts.filter((a) => newIds.has(a.cve_id) && hostsOf(a, company).length > 0)
+  if (fresh.length === 0) return null
+  const hosts = fresh.flatMap((a) => hostsOf(a, company))
+  return (
+    <div role="alert" className="card border-red-200 bg-red-50 text-red-800 flex flex-wrap items-center gap-3 py-3">
+      <AlertTriangle className="w-4 h-4 shrink-0" />
+      <div className="flex-1 min-w-[240px] text-sm">
+        <span className="font-semibold">{t('vulnAlerts.new.strip', { count: fresh.length })}</span>
+        {' · '}
+        {t('vulnAlerts.new.detail', {
+          kev: fresh.filter((a) => a.kev).length,
+          companies: new Set(hosts.map((h) => h.company)).size,
+          hosts: new Set(hosts.map((h) => `${h.company}|${h.host}`)).size,
+        })}
+      </div>
+      <button onClick={onView} className="btn-secondary">{t('vulnAlerts.new.view')}</button>
+      <button onClick={onDismiss} className="btn-secondary">{t('vulnAlerts.new.dismiss')}</button>
+    </div>
+  )
+}
+
 /** A cell that starts with = + - @ would run as a formula when the CSV is opened
  *  in a spreadsheet; titles come from public feeds and hosts from scans. */
 const safeCell = (v: string | number | null | undefined) => {
@@ -84,7 +148,7 @@ function reportDownload(body: { kind: 'nuclei_template' | 'alerts_csv'; cve_id?:
 
 /** One row per alert and exposed host (an alert with no host still gets a row). */
 function exportAlerts(
-  t: (key: string) => string, alerts: VulnAlert[], company: string | null, filename: string,
+  t: (key: string) => string, alerts: VulnAlert[], companies: string[], filename: string,
 ) {
   const headers = [
     t('vulnAlerts.csv.cve'), t('vulnAlerts.csv.title'), t('vulnAlerts.csv.cvss'), t('vulnAlerts.csv.exploited'),
@@ -99,7 +163,7 @@ function exportAlerts(
       a.cve_id, a.title, a.cvss, a.kev ? t('vulnAlerts.csv.yes') : t('vulnAlerts.csv.no'),
       a.epss, a.published?.slice(0, 10), a.summary,
     ]
-    const hosts = hostsOf(a, company)
+    const hosts = hostsFor(a, companies)
     const tail = (h?: VulnHost) => [
       h?.check ? t(`vulnAlerts.check.result.${h.check.status}`) : '', h?.check?.detail ?? '', h?.check?.at?.slice(0, 10) ?? '',
     ]
@@ -115,6 +179,26 @@ function exportAlerts(
   }
   reportDownload({ kind: 'alerts_csv', rows: rows.length })
   downloadCsv(filename, headers, rows)
+}
+
+/** One row per company and vulnerability that could touch it. */
+function exportByCompany(t: (key: string) => string, rows: CompanyExposure[], filename: string) {
+  const headers = [
+    t('assets.col.company'), t('vulnAlerts.co.assets'), t('vulnAlerts.co.exposed'), t('vulnAlerts.csv.cve'),
+    t('vulnAlerts.csv.title'), t('vulnAlerts.csv.cvss'), t('vulnAlerts.csv.exploited'), t('vulnAlerts.csv.epss'),
+    t('vulnAlerts.co.affectedHosts'), t('vulnAlerts.co.toVerify'),
+  ]
+  const out: (string | number | null | undefined)[][] = []
+  for (const r of rows) {
+    for (const { alert, affected, verify } of r.cves) {
+      out.push([
+        r.name, r.assets, r.exposedHosts, alert.cve_id, alert.title, alert.cvss,
+        alert.kev ? t('vulnAlerts.csv.yes') : t('vulnAlerts.csv.no'), alert.epss, affected, verify,
+      ].map(safeCell))
+    }
+  }
+  reportDownload({ kind: 'alerts_csv', rows: out.length })
+  downloadCsv(filename, headers, out)
 }
 
 /** Keep the warning and provenance outside the hashed template body. */
@@ -151,8 +235,12 @@ function downloadTemplate(alert: VulnAlert) {
   URL.revokeObjectURL(url)
 }
 
+/** The alert's hosts inside the chosen companies (none chosen = every company). */
+export const hostsFor = (alert: VulnAlert, companies: string[]): VulnHost[] =>
+  companies.length ? alert.hosts.filter((h) => companies.includes(h.company)) : alert.hosts
+
 export const hostsOf = (alert: VulnAlert, company: string | null): VulnHost[] =>
-  company ? alert.hosts.filter((h) => h.company === company) : alert.hosts
+  hostsFor(alert, company ? [company] : [])
 
 function Badges({ alert }: { alert: VulnAlert }) {
   const { t } = useTranslation()
@@ -184,21 +272,49 @@ function CveLink({ id }: { id: string }) {
   )
 }
 
-export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }: {
+export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, assetCounts, onPickCompany, newIds }: {
   vulns: ReturnType<typeof useVulnAlerts>
   company: string | null
   selected: string | null
   onSelect: (cveId: string | null) => void
   readOnly: boolean
+  /** Hosts per company name; with it the panel can filter and group by company */
+  assetCounts?: Record<string, number>
+  onPickCompany?: (companyId: number) => void
+  /** Alerts not seen on the previous visit: marked and listed first */
+  newIds?: Set<string>
 }) {
   const { t } = useTranslation()
   const [showAll, setShowAll] = useState(false)
+  const [groupBy, setGroupBy] = useState<'vuln' | 'company'>('vuln')
+  const [companyPick, setCompanyPick] = useState<string[]>(company ? [company] : [])
+  const [cvePick, setCvePick] = useState<string[]>([])
   const [cve, setCve] = useState('')
   const [adding, setAdding] = useState(false)
   const { feed, error } = vulns
+  // The dashboard's own company choice becomes the panel's starting selection
+  useEffect(() => { setCompanyPick(company ? [company] : []) }, [company])
+
+  const companyNames = Object.keys(assetCounts ?? {}).sort((a, b) => a.localeCompare(b))
+  const canFilter = !company && companyNames.length > 1
+  const scope = canFilter ? companyPick : company ? [company] : []
+  const everything = feed?.alerts ?? []
   // Alerts that touch nothing in scope stay out, unless someone asked for them by id
-  const alerts = (feed?.alerts ?? []).filter((a) => a.manual || hostsOf(a, company).length > 0)
+  const inScope = everything.filter((a) =>
+    cvePick.length ? cvePick.includes(a.cve_id) : a.manual || hostsFor(a, scope).length > 0)
+  // Most urgent first: new, then actively exploited, then by CVSS. The sort is
+  // stable, so ties keep the feed's order
+  const alerts = [...inScope].sort((a, b) =>
+    Number(newIds?.has(b.cve_id) ?? false) - Number(newIds?.has(a.cve_id) ?? false)
+    || Number(b.kev) - Number(a.kev)
+    || (b.cvss ?? 0) - (a.cvss ?? 0))
   const shown = showAll ? alerts : alerts.slice(0, COLLAPSED)
+  const byCompany = canFilter && groupBy === 'company'
+  const exposure = byCompany
+    ? exposureByCompany(alerts.map((a) => ({ ...a, hosts: hostsFor(a, scope) })), assetCounts!)
+    : []
+  const exposedHosts = new Set(alerts.flatMap((a) => hostsFor(a, scope).map((h) => `${h.company}|${h.host}`))).size
+  const filtering = (canFilter && companyPick.length > 0) || cvePick.length > 0
 
   const add = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -227,9 +343,11 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }:
           </div>
         </div>
         <button
-          onClick={() => exportAlerts(t, alerts, company, `sauron-vuln-alerts-${today()}.csv`)}
+          onClick={() => byCompany
+            ? exportByCompany(t, exposure, `sauron-vuln-by-company-${today()}.csv`)
+            : exportAlerts(t, alerts, scope, `sauron-vuln-alerts-${today()}.csv`)}
           disabled={alerts.length === 0}
-          title={t('vulnAlerts.exportAllTitle')}
+          title={byCompany ? t('vulnAlerts.co.exportTitle') : t('vulnAlerts.exportAllTitle')}
           className="btn-secondary disabled:opacity-50"
         >
           <Download className="w-3.5 h-3.5" />
@@ -258,6 +376,51 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }:
         )}
       </div>
 
+      {everything.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 mt-3">
+          {canFilter && (
+            <MultiSelect
+              label={t('vulnAlerts.co.filterCompanies')}
+              allLabel={t('vulnAlerts.co.all')}
+              options={companyNames.map((n) => ({ value: n, label: n }))}
+              value={companyPick}
+              onChange={setCompanyPick}
+            />
+          )}
+          <MultiSelect
+            label={t('vulnAlerts.co.filterVulns')}
+            allLabel={t('vulnAlerts.co.all')}
+            options={everything.map((a) => ({ value: a.cve_id, label: `${a.cve_id} — ${a.title}` }))}
+            value={cvePick}
+            onChange={setCvePick}
+          />
+          {canFilter && (
+            <div className="flex items-center gap-1.5 text-xs text-dark-500">
+              {t('vulnAlerts.co.groupBy')}
+              <div className="flex rounded-lg border border-dark-700 overflow-hidden" role="tablist">
+                {(['vuln', 'company'] as const).map((v) => (
+                  <button key={v} role="tab" aria-selected={groupBy === v} onClick={() => setGroupBy(v)}
+                          className={clsx('px-3 py-1.5', groupBy === v ? 'bg-dark-800 text-dark-100 font-semibold' : 'text-dark-400 hover:text-dark-200')}>
+                    {t(v === 'vuln' ? 'vulnAlerts.co.byVuln' : 'vulnAlerts.co.byCompany')}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {filtering && (
+            <>
+              <span className="text-xs text-dark-500">
+                {t('vulnAlerts.co.scope', { count: alerts.length, vulns: alerts.length, hosts: exposedHosts })}
+              </span>
+              <button onClick={() => { setCompanyPick(company ? [company] : []); setCvePick([]) }}
+                      className="text-xs text-cyber-700 hover:underline">
+                {t('vulnAlerts.co.clearAll')}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {error && <p className="text-xs text-red-600 mt-2">{error}</p>}
       {!!feed?.errors.length && (
         <p className="text-xs text-amber-700 mt-2">{t('vulnAlerts.sourceErrors', { errors: feed.errors.join(' · ') })}</p>
@@ -266,16 +429,30 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }:
         <p className="text-sm text-dark-500 mt-3">{t('vulnAlerts.empty')}</p>
       )}
 
-      {shown.length > 0 && (
+      {byCompany && (
+        <VulnByCompany
+          rows={exposure}
+          companiesWithoutAlerts={Math.max(0, (companyPick.length || companyNames.length) - exposure.length)}
+          selected={selected}
+          onSelect={onSelect}
+          onPickCompany={onPickCompany}
+        />
+      )}
+      {!byCompany && shown.length > 0 && (
         <ul className="mt-3 divide-y divide-dark-800">
           {shown.map((a) => {
-            const hosts = hostsOf(a, company)
+            const hosts = hostsFor(a, scope)
             const affected = hosts.filter((h) => h.status === 'affected').length
             return (
               <li key={a.cve_id} className={clsx('py-2.5 flex flex-wrap items-start gap-3', selected === a.cve_id && 'bg-red-50/50')}>
                 <div className="flex-1 min-w-[260px]">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-dark-100">{a.title}</span>
+                    {newIds?.has(a.cve_id) && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full font-semibold border bg-cyber-600 text-white border-cyber-600 whitespace-nowrap">
+                        {t('vulnAlerts.new.badge')}
+                      </span>
+                    )}
                     <Badges alert={a} />
                     <CveLink id={a.cve_id} />
                     {a.published && <span className="text-xs text-dark-500">{a.published.slice(0, 10)}</span>}
@@ -309,7 +486,7 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly }:
           })}
         </ul>
       )}
-      {alerts.length > COLLAPSED && (
+      {!byCompany && alerts.length > COLLAPSED && (
         <button onClick={() => setShowAll((v) => !v)} className="text-xs text-cyber-700 hover:underline mt-1">
           {showAll ? t('vulnAlerts.less') : t('vulnAlerts.more', { count: alerts.length })}
         </button>
@@ -436,7 +613,7 @@ export function VulnAlertFocus({ alert, company, onClear, vulns, readOnly }: {
           {t('vulnAlerts.filtering', { cve: alert.cve_id })} — {alert.title}
         </span>
         <button
-          onClick={() => exportAlerts(t, [alert], company, `sauron-${alert.cve_id.toLowerCase()}-hosts-${today()}.csv`)}
+          onClick={() => exportAlerts(t, [alert], company ? [company] : [], `sauron-${alert.cve_id.toLowerCase()}-hosts-${today()}.csv`)}
           title={t('vulnAlerts.exportFocusTitle')}
           className="btn-secondary"
         >
