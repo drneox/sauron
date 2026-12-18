@@ -11,8 +11,12 @@ Sources used (all free / no API key required unless noted):
   - grep.app — public code mentions
   - IntelX (requires INTELX_API_KEY; switched on/off and capped in Settings) —
     the domain's emails and which of them appear in leak / paste sources
-  - HudsonRock Cavalier OSINT API — free info-stealer / botnet combolist lookup per email
-  - BreachDirectory public API — combolist names per email
+
+Each source except IntelX can be switched off from Settings ("Breaches & leaks
+sources", only editable while this module is on): set_config() reads
+`breach_sources`, and a disabled source is not contacted at all. IntelX keeps its
+own switch (`intelx_enabled`) because it also feeds host discovery and the
+on-demand credential view, which do not depend on this module.
 """
 import httpx
 import asyncio
@@ -25,6 +29,21 @@ from typing import Any
 from modules import intelx as intelx_module
 
 logger = logging.getLogger(__name__)
+
+# What a scan contacts, by the id Settings uses. IntelX is separate (see above).
+SOURCES = ("hibp", "hunter", "leakcheck", "proxynova", "crtsh", "grepapp")
+_config: dict[str, set[str]] = {"disabled": set()}
+
+
+def set_config(settings: dict | None) -> None:
+    """Called by the scan runner with the app settings."""
+    chosen = (settings or {}).get("breach_sources")
+    chosen = chosen if isinstance(chosen, dict) else {}
+    _config["disabled"] = {name for name in SOURCES if chosen.get(name) is False}
+
+
+def source_enabled(name: str) -> bool:
+    return name not in _config["disabled"]
 
 
 def _hibp_domain_check(domain: str) -> dict:
@@ -295,12 +314,19 @@ def _source_name(item: Any) -> str:
 
 
 def run(domain: str) -> dict[str, Any]:
-    hibp = _hibp_domain_check(domain)
-    combo = _dehashed_public(domain)
-    crt_emails = _extract_emails_from_certs(domain)
-    leakcheck = _leakcheck_domain(domain)
-    hunter = _hunter_email_finder(domain)
-    paste = _check_pastebin_mentions(domain)
+    # A source switched off in Settings is not contacted and leaves the same
+    # empty shape a source that found nothing would, so nothing downstream
+    # (findings, PDF, UI) needs to know about it.
+    hibp = _hibp_domain_check(domain) if source_enabled("hibp") else \
+        {"breaches": [], "paste_count": 0, "checked": False}
+    combo = _dehashed_public(domain) if source_enabled("proxynova") else {"sources": [], "checked": False}
+    crt_emails = _extract_emails_from_certs(domain) if source_enabled("crtsh") else []
+    leakcheck = _leakcheck_domain(domain) if source_enabled("leakcheck") else \
+        {"checked": False, "found": 0, "sources": [], "fields": []}
+    hunter = _hunter_email_finder(domain) if source_enabled("hunter") else \
+        {"checked": False, "emails": [], "total": 0, "organization": None}
+    paste = _check_pastebin_mentions(domain) if source_enabled("grepapp") else \
+        {"checked": False, "paste_sites": []}
     intelx = intelx_module.run(domain)
 
     breach_count = len(hibp.get("breaches", []))
@@ -408,6 +434,7 @@ def run(domain: str) -> dict[str, Any]:
         "hibp_checked": hibp.get("checked", False),
         "hibp_note": hibp.get("note"),
         "combo_samples": combo.get("samples", []),
+        "disabled_sources": sorted(_config["disabled"]),
         "risk": risk,
         "findings": findings,
     }

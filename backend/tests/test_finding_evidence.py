@@ -75,6 +75,37 @@ class JsSecretsEvidenceTests(unittest.TestCase):
 
     def test_unrelated_line_yields_nothing(self):
         self.assertIsNone(_js_secrets_evidence("2 critical secret(s) found in JS files (API keys, credentials)", {}))
+        self.assertIsNone(_js_secrets_evidence("Source map with full source code exposed: x.js.map", {"secrets_found": [{"severity": "high"}]}))
+
+    SECRETS = {"secrets_found": [
+        {"type": "Slack Token", "severity": "high", "file": "https://a.acme.com/app.js", "line": 12,
+         "snippet": "xoxb-1***abc", "value": "xoxb-1234567890-THE-REAL-SECRET-abc"},
+        {"type": "AWS Access Key", "severity": "critical", "file": "https://a.acme.com/v.js", "line": 3,
+         "snippet": "AKIAIO***XYZ", "value": "AKIAIOSFODNN7EXAMPLE"},
+        {"type": "APIM Subscription Key candidate", "severity": "high", "file": "https://a.acme.com/app.js",
+         "line": 40, "snippet": "0123ab***9ef", "value": "0123ab-REAL-9ef"},
+    ]}
+
+    def test_a_secret_count_line_names_each_secret_where_it_is_and_never_its_value(self):
+        out = _js_secrets_evidence("2 high-severity secret(s) found in JS files", self.SECRETS)
+        self.assertEqual(out["secrets"], [
+            "Slack Token · xoxb-1***abc · https://a.acme.com/app.js:12",
+            "APIM Subscription Key candidate · 0123ab***9ef · https://a.acme.com/app.js:40"])
+        crit = _js_secrets_evidence("1 critical secret(s) found in JS files (API keys, credentials)", self.SECRETS)
+        self.assertEqual(crit["secrets"], ["AWS Access Key · AKIAIO***XYZ · https://a.acme.com/v.js:3"])
+        self.assertNotIn("REAL", str(out) + str(crit))
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", str(crit))
+
+    def test_candidate_key_line_lists_only_candidates(self):
+        out = _js_secrets_evidence("1 candidate API keys found near APIM-related keywords", self.SECRETS)
+        self.assertEqual(len(out["secrets"]), 1)
+        self.assertIn("APIM", out["secrets"][0])
+
+    def test_secret_lists_are_capped(self):
+        many = {"secrets_found": [{"type": "JWT Token", "severity": "medium", "file": f"/{i}.js", "snippet": "eyJ***"}
+                                  for i in range(40)]}
+        out = _js_secrets_evidence("40 potential secret(s) (medium) found in JS files", many)
+        self.assertEqual(len(out["secrets"]), 25)
 
 
 class AgentFindingEvidenceTests(unittest.TestCase):

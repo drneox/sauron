@@ -8,7 +8,7 @@ official nuclei-templates repository when one exists, otherwise from the LLM,
 and either way it only runs after validate() accepted it and a person approved
 that exact text:
 
-  - only HTTP, only GET/HEAD/OPTIONS, only paths under {{BaseURL}}/{{RootURL}};
+  - only HTTP, only GET/HEAD, only paths under {{BaseURL}}/{{RootURL}};
   - no raw requests, bodies, payload lists, fuzzing, helper functions or
     out-of-band callbacks, no code/javascript/headless/network protocols;
   - matchers on status, words or regexes of the response.
@@ -46,7 +46,7 @@ MAX_HEADERS = 4
 HOST_TIMEOUT = 60          # seconds of nuclei per host
 MAX_HOSTS = 25
 
-SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+SAFE_METHODS = {"GET", "HEAD"}
 ALLOWED_VARIABLES = {"BaseURL", "RootURL", "Hostname", "Host", "Port", "Scheme"}
 BLOCKED_TAGS = {"intrusive", "dos", "fuzz", "bruteforce", "brute-force", "oast", "default-login"}
 
@@ -134,7 +134,7 @@ def validate(text: str, cve_id: str) -> tuple[dict | None, list[str]]:
 
     method = str(req.get("method") or "GET").upper()
     if method not in SAFE_METHODS:
-        errors.append(f"method {method} is not allowed (GET, HEAD, OPTIONS only)")
+        errors.append(f"method {method} is not allowed (GET, HEAD only)")
     paths = req.get("path")
     if not _is_list_of_str(paths) or len(paths) > MAX_PATHS:
         errors.append(f"path must be a list of 1..{MAX_PATHS} strings")

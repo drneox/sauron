@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from db import AppSetting, Asset, VulnAlert, VulnCheckResult
-from modules import vuln_feeds, vuln_verify
+from modules import audit_log, vuln_feeds, vuln_verify
 from modules.ai_summary import _endpoint_and_headers
 
 logger = logging.getLogger(__name__)
@@ -296,40 +296,48 @@ class CheckError(Exception):
 
 
 async def prepare_check(cve_id: str) -> VulnAlert:
-    """Find or write the check for one alert and leave it pending approval."""
+    """Only ask AI when no official template exists. A rejected official
+    template stays manual and cannot enter the approval workflow."""
     alert = await VulnAlert.get_or_none(cve_id=cve_id.upper())
     if alert is None:
         raise CheckError("Alert not found")
     if alert.check_status == "approved":
         raise CheckError("A check is already approved; reject it first to replace it")
-    template, source, note = None, None, ""
+    official_raw, note = None, ""
     official = vuln_verify.find_official(alert.cve_id)
     if official is not None:
-        template, errors = vuln_verify.validate(official.read_text(errors="replace"), alert.cve_id)
+        try:
+            official_raw = official.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CheckError("La plantilla oficial no tiene una codificación UTF-8 válida.") from exc
+        template, official_errors = vuln_verify.validate(official_raw, alert.cve_id)
         source = "official"
-        if template is None:
-            note = ("Existe una plantilla oficial de nuclei, pero lanza un ataque o no es de solo lectura "
-                    f"({vuln_verify.clip('; '.join(errors), 300)}), así que no se usa. ")
-    if template is None:
+        note = "; ".join(official_errors)
+    else:
+        source = "ai"
         async with vuln_feeds.client() as http:
             try:
-                template, why = await vuln_verify.generate(
+                template, note = await vuln_verify.generate(
                     http, alert.cve_id, alert.title, alert.description, alert.affected or [], alert.conditions)
             except httpx.HTTPError as e:
                 raise CheckError(f"El proveedor de IA falló: {type(e).__name__}")
-        source = "ai"
-        note += why
-    if template is None:
-        await VulnAlert.filter(id=alert.id).update(
-            check_status="unavailable", check_source=None, check_template="", check_hash=None,
-            check_note=note.strip() or "No se puede verificar desde fuera sin lanzar un ataque.")
-        # Results of an earlier template say nothing about a check that no longer exists
-        await VulnCheckResult.filter(alert_id=alert.id).delete()
+    if template is not None:
+        status, text, note = "pending", vuln_verify.dump(template), ""
+    elif official_raw is not None:
+        status, text = "manual", official_raw
     else:
-        text = vuln_verify.dump(template)
-        await VulnAlert.filter(id=alert.id).update(
-            check_status="pending", check_source=source, check_template=text,
-            check_hash=vuln_verify.digest(text), check_note="", check_by=None, check_at=None)
+        status, text, source = "unavailable", "", None
+        note = note.strip() or "No se puede verificar desde fuera sin lanzar un ataque."
+
+    updated = await VulnAlert.filter(
+        id=alert.id, check_status=alert.check_status, check_hash=alert.check_hash
+    ).update(check_status=status, check_source=source, check_template=text,
+             check_hash=vuln_verify.digest(text) if status != "unavailable" else None,
+             check_note=note, check_by=None, check_at=None)
+    if not updated:
+        raise CheckError("The check changed during preparation; review it again")
+    if status != "pending":
+        await VulnCheckResult.filter(alert_id=alert.id).delete()
     return await VulnAlert.get(id=alert.id)
 
 
@@ -339,8 +347,10 @@ async def approve_check(cve_id: str, digest: str, who: str) -> VulnAlert:
         raise CheckError("There is no check waiting for approval")
     if digest != alert.check_hash:
         raise CheckError("The check changed after you reviewed it; review it again")
-    await VulnAlert.filter(id=alert.id).update(
+    updated = await VulnAlert.filter(id=alert.id, check_status="pending", check_hash=digest).update(
         check_status="approved", check_by=who, check_at=datetime.now(timezone.utc))
+    if not updated:
+        raise CheckError("The check changed after you reviewed it; review it again")
     return await VulnAlert.get(id=alert.id)
 
 
@@ -360,7 +370,7 @@ async def auto_verify(queue, inventory: list[dict], *, auto: bool) -> dict:
       the new findings. Nothing is ever re-run.
     - With `auto`, an alert that has exposed hosts and was never prepared gets
       its check written and approved here (at most AUTO_PREPARE_PER_RUN per
-      pass). The validator is then the only gate: GET/HEAD/OPTIONS under the
+      pass). The validator is then the only gate: GET/HEAD under the
       host's own base URL, matchers only. A check a person rejected, or that was
       found not verifiable, is not tried again.
     Returns counters for the log."""
@@ -375,7 +385,10 @@ async def auto_verify(queue, inventory: list[dict], *, auto: bool) -> dict:
             stats["prepared"] += 1
             try:
                 prepared = await prepare_check(alert.cve_id)
-                if prepared.check_status == "pending":
+                if prepared.check_status == "manual":
+                    await audit_log.record("vuln_alerts.check.prepare", target=prepared.cve_id,
+                                           detail={"source": prepared.check_source, "status": "manual"})
+                elif prepared.check_status == "pending":
                     await approve_check(alert.cve_id, prepared.check_hash, AUTO_APPROVER)
                     stats["approved"] += 1
             except CheckError as e:
@@ -418,6 +431,8 @@ async def request_check_run(queue, cve_id: str, inventory: list[dict], only_new:
     async def job() -> None:
         _checking[alert.cve_id] = "running"
         try:
+            if not await VulnAlert.filter(id=alert.id, check_status="approved", check_hash=alert.check_hash).exists():
+                return
             results = await vuln_verify.run_check(alert.check_template, alert.cve_id, names)
             now = datetime.now(timezone.utc)
             for host, res in results.items():
@@ -467,7 +482,7 @@ def serialize(alert: VulnAlert, inventory: list[dict], results: dict[str, VulnCh
             "status": alert.check_status,
             "source": alert.check_source,
             "note": alert.check_note,
-            "template": alert.check_template if alert.check_status in ("pending", "approved") else "",
+            "template": alert.check_template if alert.check_status in ("pending", "approved", "manual") else "",
             "hash": alert.check_hash,
             "approved_by": alert.check_by,
             "approved_at": alert.check_at.isoformat() if alert.check_at else None,

@@ -88,9 +88,35 @@ _OPENAPI_MARKERS = [
     "Swagger UI", "ReDoc", "RapiDoc",
 ]
 
+# Spring Boot Actuator: health, HAL links, beans, mappings, environment...
 _ACTUATOR_MARKERS = [
     '"status":', '"components":', '"details":', '"beans":', '"mappings":',
+    '"_links"', '"propertySources"', '"contexts"', '"activeProfiles"', '"groups"',
 ]
+
+_POSTMAN_MARKERS = ['"_postman_id"', '"schema"', '"item"', '"info"']
+BODY_SCAN_CHARS = 16384
+_API_ROOT_PATHS = ("/api/v1/", "/api/v2/")
+
+
+def _looks_like_exposure(path: str, body: str) -> bool:
+    """Does a 200 body really hold what `path` promises? Hosts that answer 200
+    with an empty body (or one page for every URL) used to be reported as an
+    exposed spec: every kind needs content proof."""
+    text = (body or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if path.startswith("/actuator"):
+        markers = _ACTUATOR_MARKERS
+    elif "postman" in path:
+        markers = _POSTMAN_MARKERS
+    elif path in _API_ROOT_PATHS:      # no marker exists for an API root: it must at least be JSON
+        return text[0] in "{[" and not low.startswith("<")
+    else:
+        markers = _OPENAPI_MARKERS
+    return any(m.lower() in low for m in markers)
+
 
 # Second-level TLDs where the brand sits one label deeper (e.g. example.co.uk)
 _SLD_TLDS = {"co", "com", "net", "org", "ac", "gov", "edu"}
@@ -123,13 +149,12 @@ async def _probe_swagger(
             r = await afetch(url, client=client)
             if r.status_code not in (200, 201):
                 return None
-            body = r.text[:4096]
+            body = r.text[:BODY_SCAN_CHARS]
             ct   = r.headers.get("content-type", "")
-            # Must look like an actual API spec, not a login redirect
-            if "text/html" in ct and not any(m in body for m in _OPENAPI_MARKERS):
-                # Allow actuator HTML if it looks like actuator JSON
-                if not any(m in body for m in _ACTUATOR_MARKERS):
-                    return None
+            # A 200 only counts when the body is what the path claims to be: an
+            # empty answer, a catch-all page or a login redirect is not a spec.
+            if not _looks_like_exposure(path, body):
+                return None
             return {
                 "path":     path,
                 "url":      url,
