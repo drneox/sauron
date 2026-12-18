@@ -42,6 +42,9 @@ PRODUCTS: list[tuple[str, str, tuple[str, ...], bool]] = [
     (r"litespeed", r"litespeed", ("LiteSpeed",), False),
     (r"microsoft", r"internet information services|^iis\b", ("IIS",), False),
     (r"microsoft", r"asp\.net|\.net framework|\.net( core)? \d|^(microsoft )?\.net$", ("ASP.NET", "IIS"), False),
+    # "Microsoft-HTTPAPI/2.0" is HTTP.sys answering, which says nothing about IIS (it
+    # is also WinRM, WCF, SSRS...), so it matches only advisories that name HTTP.sys
+    (r"microsoft", r"http\.sys|http protocol stack|httpapi", ("Microsoft HTTPAPI",), False),
     (r"wordpress", r"^(wordpress( core)?|core)$", ("WordPress",), True),
     (r"drupal", r"^(drupal( core)?|core)$", ("Drupal",), True),
     (r"joomla", r"joomla", ("Joomla",), True),
