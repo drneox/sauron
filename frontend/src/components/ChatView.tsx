@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
-import { Maximize2, Minimize2, Send, ShieldCheck, Wrench, X } from 'lucide-react'
+import { Download, Maximize2, Minimize2, Send, ShieldCheck, Wrench, X } from 'lucide-react'
 import SauronBotIcon from './SauronBotIcon'
-import { ChatMessage, ChatResponse, ChatToolUse } from '../types/report'
+import { ChatDownload, ChatMessage, ChatResponse, ChatToolUse } from '../types/report'
+import { downloadFromApi } from './ui'
 
 // ── Minimal markdown rendering (bold, bullets, numbered lists, headers, code) ──
 function renderInline(text: string, keyPrefix: string) {
@@ -75,6 +76,7 @@ function MarkdownBlock({ text }: { text: string }) {
 
 interface ConversationEntry extends ChatMessage {
   tools_used?: ChatToolUse[]
+  downloads?: ChatDownload[]
   redacted_secrets?: number
 }
 
@@ -121,6 +123,8 @@ export default function ChatView() {
         role: 'assistant',
         content: data.reply,
         tools_used: data.tools_used,
+        // Only the server's own endpoints: a link that is not /api/... is never offered.
+        downloads: (data.downloads ?? []).filter((d) => d.url.startsWith('/api/')),
         redacted_secrets: data.redacted_secrets,
       }])
     } catch (err: unknown) {
@@ -223,6 +227,22 @@ export default function ChatView() {
                         {t.tool}
                         <span className="text-dark-600">({t.result_count})</span>
                       </span>
+                    ))}
+                  </div>
+                )}
+                {m.downloads && m.downloads.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pl-1">
+                    {m.downloads.map((d) => (
+                      <button
+                        key={d.url}
+                        onClick={() => downloadFromApi(d.url, d.filename).catch(() => window.alert(t('chat.downloadError')))}
+                        title={d.label}
+                        className="btn-secondary"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        {t('chat.downloadCsv')}
+                        {d.rows != null && <span className="text-dark-500 font-mono text-[11px]">{t('chat.downloadRows', { count: d.rows })}</span>}
+                      </button>
                     ))}
                   </div>
                 )}
