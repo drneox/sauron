@@ -36,6 +36,16 @@ def variant(**http):
 
 
 class ValidatorTests(unittest.TestCase):
+    def test_matchers_are_joined_with_and_unless_the_template_says_otherwise(self):
+        two = variant(matchers=[{"type": "status", "status": [200]},
+                                {"type": "word", "part": "body", "words": ["Drupal 10"]}])
+        template, errors = vuln_verify.validate(two, CVE)
+        self.assertEqual(errors, [])
+        self.assertEqual(template["http"][0]["matchers-condition"], "and")  # nuclei alone would use "or"
+        explicit = variant(**{"matchers-condition": "or"}, matchers=[{"type": "word", "words": ["a"]}])
+        self.assertEqual(vuln_verify.validate(explicit, CVE)[0]["http"][0]["matchers-condition"], "or")
+        self.assertIsNone(vuln_verify.validate(variant(**{"matchers-condition": "xor"}), CVE)[0])
+
     def test_a_banner_check_is_accepted_and_rebuilt(self):
         template, errors = vuln_verify.validate(GOOD, CVE)
         self.assertEqual(errors, [])
@@ -157,6 +167,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                           {"host": "b.example.com", "company": "c", "company_id": 1, "tech": "PHP", "version": "8.4.29"}]
 
     async def asyncTearDown(self):
+        vuln_alerts._checking.clear()  # a mocked queue never runs the job that clears it
         await Tortoise.close_connections()
 
     async def prepare(self, generated=None, why="not verifiable"):
@@ -170,6 +181,14 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((alert.check_status, alert.check_source), ("pending", "ai"))
         with self.assertRaises(vuln_alerts.CheckError):
             await vuln_alerts.request_check_run(AsyncMock(), CVE, self.inventory)
+
+    async def test_an_unavailable_check_drops_the_results_of_the_old_template(self):
+        from datetime import datetime, timezone
+        await VulnCheckResult.create(alert=self.alert, host="a.example.com", status="not_confirmed",
+                                     detail="x", template_hash="old", checked_at=datetime.now(timezone.utc))
+        alert = await self.prepare(None, why="No se puede verificar desde fuera.")
+        self.assertEqual(alert.check_status, "unavailable")
+        self.assertEqual(await VulnCheckResult.filter(alert_id=alert.id).count(), 0)
 
     async def test_approval_is_bound_to_the_text_that_was_reviewed(self):
         template, _ = vuln_verify.validate(GOOD, CVE)
@@ -211,3 +230,124 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReachableBaseTests(unittest.TestCase):
+    def fetch(self, final_url):
+        import httpx
+        resp = httpx.Response(200, request=httpx.Request("GET", final_url))
+        return patch.object(vuln_verify.common, "fetch", return_value=resp)
+
+    def test_redirect_within_the_same_site_moves_the_base(self):
+        with self.fetch("https://www.acme.com/"):
+            self.assertEqual(vuln_verify._reachable_base_url("acme.com"), ("https://www.acme.com", ""))
+
+    def test_redirect_to_another_registered_domain_is_not_followed(self):
+        with self.fetch("https://login.other.net/"):
+            self.assertEqual(vuln_verify._reachable_base_url("acme.com"), ("https://acme.com", ""))
+
+    def test_no_redirect_keeps_the_host(self):
+        with self.fetch("https://acme.com/"):
+            self.assertEqual(vuln_verify._reachable_base_url("acme.com"), ("https://acme.com", ""))
+
+
+class ClipTests(unittest.TestCase):
+    def test_short_text_is_untouched_and_long_text_ends_on_a_boundary(self):
+        self.assertEqual(vuln_verify.clip("corto"), "corto")
+        long = "Primera frase completa. " * 40
+        out = vuln_verify.clip(long, 100)
+        self.assertTrue(out.endswith("completa."), out)
+        self.assertLessEqual(len(out), 100)
+        words = vuln_verify.clip("palabra " * 100, 50)
+        self.assertTrue(words.endswith("palabra…"), words)
+
+
+class AutoVerifyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await Tortoise.init(db_url="sqlite://:memory:", modules={"models": ["db"]})
+        await Tortoise.generate_schemas()
+        self.alert = await VulnAlert.create(
+            cve_id=CVE, title="t", description="d",
+            affected=[{"tech": "PHP", "comparable": True, "product": "PHP", "default": "unaffected",
+                       "versions": [{"version": "0", "lessThan": "8.2.37"}]}])
+        self.inventory = [{"host": h, "company": "c", "company_id": 1, "tech": "PHP", "version": "8.2.1"}
+                          for h in ("a.example.com", "b.example.com")]
+        self.template, _ = vuln_verify.validate(GOOD, CVE)
+        self.queue = AsyncMock()
+
+    async def asyncTearDown(self):
+        vuln_alerts._checking.clear()  # a mocked queue never runs the job that clears it
+        await Tortoise.close_connections()
+
+    def generating(self, template):
+        return patch.multiple(vuln_verify, find_official=lambda cve: None,
+                              generate=AsyncMock(return_value=(template, "razón")))
+
+    async def approve(self):
+        text = vuln_verify.dump(self.template)
+        await VulnAlert.filter(id=self.alert.id).update(
+            check_status="approved", check_source="ai", check_template=text, check_hash=vuln_verify.digest(text))
+        return vuln_verify.digest(text)
+
+    async def test_off_by_default_nothing_is_written_or_approved(self):
+        with self.generating(self.template):
+            stats = await vuln_alerts.auto_verify(self.queue, self.inventory, auto=False)
+        self.assertEqual(stats, {"prepared": 0, "approved": 0, "queued_hosts": 0})
+        self.assertEqual((await VulnAlert.get(id=self.alert.id)).check_status, "none")
+
+    async def test_auto_writes_approves_and_queues_the_exposed_hosts(self):
+        with self.generating(self.template):
+            stats = await vuln_alerts.auto_verify(self.queue, self.inventory, auto=True)
+        alert = await VulnAlert.get(id=self.alert.id)
+        self.assertEqual((alert.check_status, alert.check_by), ("approved", vuln_alerts.AUTO_APPROVER))
+        self.assertEqual(stats, {"prepared": 1, "approved": 1, "queued_hosts": 2})
+        self.queue.enqueue_job.assert_awaited_once()
+
+    async def test_a_check_that_is_not_verifiable_stays_unavailable_and_is_not_retried(self):
+        with self.generating(None):
+            await vuln_alerts.auto_verify(self.queue, self.inventory, auto=True)
+        self.assertEqual((await VulnAlert.get(id=self.alert.id)).check_status, "unavailable")
+        gen = AsyncMock(return_value=(self.template, ""))
+        with patch.object(vuln_verify, "find_official", return_value=None), patch.object(vuln_verify, "generate", gen):
+            await vuln_alerts.auto_verify(self.queue, self.inventory, auto=True)
+        gen.assert_not_awaited()
+
+    async def test_a_check_a_person_rejected_is_never_reapproved(self):
+        await VulnAlert.filter(id=self.alert.id).update(check_status="rejected")
+        with self.generating(self.template):
+            await vuln_alerts.auto_verify(self.queue, self.inventory, auto=True)
+        self.assertEqual((await VulnAlert.get(id=self.alert.id)).check_status, "rejected")
+
+    async def test_alerts_without_exposed_hosts_are_left_alone(self):
+        with self.generating(self.template):
+            stats = await vuln_alerts.auto_verify(self.queue, [], auto=True)
+        self.assertEqual(stats["prepared"], 0)
+
+    async def test_only_hosts_without_a_result_for_this_template_are_queued(self):
+        from datetime import datetime, timezone
+        digest = await self.approve()
+        await VulnCheckResult.create(alert=self.alert, host="a.example.com", status="not_confirmed", detail="",
+                                     template_hash=digest, checked_at=datetime.now(timezone.utc))
+        self.assertEqual(await vuln_alerts.request_check_run(self.queue, CVE, self.inventory, only_new=True), 1)
+        job = self.queue.enqueue_job.await_args.args[1]
+        with patch.object(vuln_verify, "run_check", AsyncMock(
+                return_value={"b.example.com": {"status": "not_confirmed", "detail": ""}})) as run:
+            await job()
+        self.assertEqual(run.await_args.args[2], ["b.example.com"])  # a is never re-run
+
+    async def test_nothing_new_means_nothing_queued(self):
+        from datetime import datetime, timezone
+        digest = await self.approve()
+        for h in ("a.example.com", "b.example.com"):
+            await VulnCheckResult.create(alert=self.alert, host=h, status="confirmed", detail="",
+                                         template_hash=digest, checked_at=datetime.now(timezone.utc))
+        stats = await vuln_alerts.auto_verify(self.queue, self.inventory, auto=False)
+        self.assertEqual(stats["queued_hosts"], 0)
+        self.queue.enqueue_job.assert_not_awaited()
+
+    async def test_a_changed_template_checks_every_host_again(self):
+        from datetime import datetime, timezone
+        await self.approve()
+        await VulnCheckResult.create(alert=self.alert, host="a.example.com", status="confirmed", detail="",
+                                     template_hash="an-older-template", checked_at=datetime.now(timezone.utc))
+        self.assertEqual(await vuln_alerts.request_check_run(self.queue, CVE, self.inventory, only_new=True), 2)

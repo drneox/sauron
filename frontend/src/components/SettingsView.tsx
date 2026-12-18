@@ -280,6 +280,20 @@ export default function SettingsView() {
     }
   }
 
+  const saveVulnVerifyAuto = async (enabled: boolean) => {
+    if (!settings) return
+    const prev = settings
+    setSettings({ ...settings, vuln_verify_auto: enabled })
+    try {
+      const { data } = await axios.put<AppSettings>('/api/settings', { vuln_verify_auto: enabled })
+      setSettings(data)
+      setError('')
+    } catch (err) {
+      setSettings(prev)
+      setError(errorMessage(err, t('settings.vulnFeedError')))
+    }
+  }
+
   const saveVulnVerify = async (enabled: boolean) => {
     if (!settings) return
     const prev = settings
@@ -795,6 +809,12 @@ export default function SettingsView() {
                 {t('settings.vulnVerifyDesc')}
                 {!settings.ai?.configured && ` ${t('settings.vulnVerifyNoAi')}`}
               </p>
+              <div className={clsx('flex flex-wrap items-center gap-3 mt-3', !settings.vuln_verify_enabled && 'opacity-50')}>
+                <Switch checked={(settings.vuln_verify_auto ?? false) && (settings.vuln_verify_enabled ?? false)}
+                  onChange={settings.vuln_verify_enabled ? saveVulnVerifyAuto : () => {}} />
+                <span className="text-sm text-dark-200">{t('settings.vulnVerifyAutoToggle')}</span>
+              </div>
+              <p className="text-xs text-dark-500 mt-1 leading-relaxed">{t('settings.vulnVerifyAutoDesc')}</p>
             </div>
           </SectionCard>
 

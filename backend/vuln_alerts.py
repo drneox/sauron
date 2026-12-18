@@ -32,6 +32,12 @@ STATE_KEY = "vuln_feed_state"
 CHECKED_KEY = "vuln_feed_checked"
 STATUS_RANK = {"affected": 2, "verify": 1, "not_affected": 0}
 
+AUTO_PREPARE_PER_RUN = 5     # new checks written per refresh when "automatic" is on
+AUTO_APPROVER = "automático"
+
+# Set by the app: runs after every feed refresh (see auto_verify).
+after_refresh = None
+
 _lock = asyncio.Lock()
 _queued = False
 _checking: dict[str, str] = {}   # cve -> queued|running
@@ -158,6 +164,12 @@ async def refresh() -> dict:
         except Exception as e:
             logger.exception("Vulnerability feed refresh failed")
             stats["errors"].append(f"refresh: {type(e).__name__}")
+        if after_refresh is not None:
+            try:
+                await after_refresh()
+            except Exception:
+                logger.exception("Automatic verification after the feed refresh failed")
+                stats["errors"].append("auto verification failed")
         value = {"last_run_at": datetime.now(timezone.utc).isoformat(), **stats}
         await AppSetting.update_or_create(key=STATE_KEY, defaults={"value": value})
         logger.info(f"Vulnerability feeds refreshed: {value}")
@@ -296,21 +308,23 @@ async def prepare_check(cve_id: str) -> VulnAlert:
         template, errors = vuln_verify.validate(official.read_text(errors="replace"), alert.cve_id)
         source = "official"
         if template is None:
-            note = ("An official nuclei template exists but sends an attack or is not read-only "
-                    f"({'; '.join(errors)[:300]}), so it is not used. ")
+            note = ("Existe una plantilla oficial de nuclei, pero lanza un ataque o no es de solo lectura "
+                    f"({vuln_verify.clip('; '.join(errors), 300)}), así que no se usa. ")
     if template is None:
         async with vuln_feeds.client() as http:
             try:
                 template, why = await vuln_verify.generate(
                     http, alert.cve_id, alert.title, alert.description, alert.affected or [], alert.conditions)
             except httpx.HTTPError as e:
-                raise CheckError(f"The AI provider failed: {type(e).__name__}")
+                raise CheckError(f"El proveedor de IA falló: {type(e).__name__}")
         source = "ai"
         note += why
     if template is None:
         await VulnAlert.filter(id=alert.id).update(
             check_status="unavailable", check_source=None, check_template="", check_hash=None,
-            check_note=note.strip() or "not verifiable without sending an attack")
+            check_note=note.strip() or "No se puede verificar desde fuera sin lanzar un ataque.")
+        # Results of an earlier template say nothing about a check that no longer exists
+        await VulnCheckResult.filter(alert_id=alert.id).delete()
     else:
         text = vuln_verify.dump(template)
         await VulnAlert.filter(id=alert.id).update(
@@ -339,13 +353,51 @@ async def reject_check(cve_id: str) -> None:
     await VulnCheckResult.filter(alert_id=alert.id).delete()
 
 
+async def auto_verify(queue, inventory: list[dict], *, auto: bool) -> dict:
+    """The unattended pass after a feed refresh.
+
+    - An approved check runs on the hosts that have no result for it yet, i.e.
+      the new findings. Nothing is ever re-run.
+    - With `auto`, an alert that has exposed hosts and was never prepared gets
+      its check written and approved here (at most AUTO_PREPARE_PER_RUN per
+      pass). The validator is then the only gate: GET/HEAD/OPTIONS under the
+      host's own base URL, matchers only. A check a person rejected, or that was
+      found not verifiable, is not tried again.
+    Returns counters for the log."""
+    stats = {"prepared": 0, "approved": 0, "queued_hosts": 0}
+    alerts = await VulnAlert.filter(dismissed=False)
+    if auto:
+        for alert in alerts:
+            if alert.check_status != "none" or stats["prepared"] >= AUTO_PREPARE_PER_RUN:
+                continue
+            if not exposure(alert, inventory)[0]:
+                continue
+            stats["prepared"] += 1
+            try:
+                prepared = await prepare_check(alert.cve_id)
+                if prepared.check_status == "pending":
+                    await approve_check(alert.cve_id, prepared.check_hash, AUTO_APPROVER)
+                    stats["approved"] += 1
+            except CheckError as e:
+                logger.info(f"Automatic check for {alert.cve_id} skipped: {e}")
+    for alert in await VulnAlert.filter(dismissed=False, check_status="approved"):
+        try:
+            stats["queued_hosts"] += await request_check_run(queue, alert.cve_id, inventory, only_new=True)
+        except CheckError:
+            pass  # nothing new, or one is already queued
+    if any(stats.values()):
+        logger.info(f"Automatic verification: {stats}")
+    return stats
+
+
 def checking(cve_id: str) -> str | None:
     return _checking.get(cve_id)
 
 
-async def request_check_run(queue, cve_id: str, inventory: list[dict]) -> int:
+async def request_check_run(queue, cve_id: str, inventory: list[dict], only_new: bool = False) -> int:
     """Queue the approved check on the hosts that may have the flaw. Returns
-    how many hosts will be checked."""
+    how many hosts will be checked. `only_new` skips hosts that already have a
+    result for this exact template (what the automatic pass uses)."""
     alert = await VulnAlert.get_or_none(cve_id=cve_id.upper())
     if alert is None or alert.check_status != "approved":
         raise CheckError("The check must be approved first")
@@ -354,7 +406,11 @@ async def request_check_run(queue, cve_id: str, inventory: list[dict]) -> int:
     if vuln_verify.digest(alert.check_template) != alert.check_hash:
         raise CheckError("The stored check does not match what was approved")
     hosts, _ = exposure(alert, inventory)
-    names = sorted({h["host"] for h in hosts})[:vuln_verify.MAX_HOSTS]
+    names = sorted({h["host"] for h in hosts})
+    if only_new:
+        done = {r.host for r in await VulnCheckResult.filter(alert_id=alert.id, template_hash=alert.check_hash)}
+        names = [n for n in names if n not in done]
+    names = names[:vuln_verify.MAX_HOSTS]
     if not names:
         raise CheckError("No host is affected or pending verification")
     _checking[alert.cve_id] = "queued"

@@ -506,7 +506,7 @@ SETTINGS_KEYS = ("enabled_modules", "agent_default_steps", "default_interval_hou
                  "default_discover_interval_hours", "skip_discovery_default",
                  "ai_domain_suggestions", "constellation_enabled", "user_agent",
                  "audit_retention_days", "triage_enabled", "learned_auto_approve",
-                 "vuln_feed_interval_hours", "vuln_verify_enabled",
+                 "vuln_feed_interval_hours", "vuln_verify_enabled", "vuln_verify_auto",
                  "intelx_enabled", "intelx_max_emails")
 DEFAULT_AGENT_STEPS = 15
 DEFAULT_INTERVAL_HOURS = 24
@@ -600,6 +600,9 @@ def _merge_settings(stored: dict[str, Any]) -> dict[str, Any]:
         # AI-written, person-approved read-only checks against exposed hosts. Off:
         # it sends requests to the clients' hosts.
         "vuln_verify_enabled": stored.get("vuln_verify_enabled") is True,
+        # Also write and approve the checks by itself (the validator is the only
+        # gate). Off: a person approves each template. Needs vuln_verify_enabled.
+        "vuln_verify_auto": stored.get("vuln_verify_auto") is True,
         # How often the vulnerability feeds are queried; 0 = only by hand
         "vuln_feed_interval_hours": stored.get("vuln_feed_interval_hours")
             if isinstance(stored.get("vuln_feed_interval_hours"), int) and 0 <= stored.get("vuln_feed_interval_hours") <= 168
@@ -4849,6 +4852,48 @@ async def _technology_inventory() -> list[dict]:
     return out
 
 
+async def _waf_state(host: str) -> dict:
+    """WAF verdict for one host from its latest scan that ran the waf module:
+    {"status": "yes"|"no"|"unchecked", "names": [...], "cdn": [...], "at": date}.
+    "no" only means no WAF was detected by fingerprinting; "unchecked" means no
+    scan of that host (or of the domain, for the apex) got a verdict."""
+    wanted = host.strip().lower()
+    scans = await Scan.filter(status="completed").filter(
+        Q(scan_target__iexact=wanted)
+        | ((Q(scan_target__isnull=True) | Q(scan_target="")) & Q(domain__domain__iexact=wanted))
+    ).order_by("-started_at").limit(3).values_list("result", "started_at")
+    for result, started in scans:
+        waf = ((result or {}).get("modules") or {}).get("waf") or {}
+        if waf.get("status") == "ok":
+            return {"status": "yes" if waf.get("waf_found") else "no",
+                    "names": list(waf.get("waf_names") or [])[:4],
+                    "cdn": list(waf.get("cdn_names") or [])[:4],
+                    "at": started.isoformat() if started else None}
+    return {"status": "unchecked", "names": [], "cdn": [], "at": None}
+
+
+async def _attach_waf(alerts: list[dict]) -> None:
+    """Add `waf` to every host row of the serialized alerts (one lookup per host)."""
+    hosts = {h["host"] for a in alerts for h in a["hosts"]}
+    states = {host: await _waf_state(host) for host in hosts}
+    for a in alerts:
+        for h in a["hosts"]:
+            h["waf"] = states[h["host"]]
+
+
+async def _auto_verify_after_refresh() -> None:
+    """Feed refresh finished: verify the new findings with approved checks and,
+    if the setting is on, write and approve checks for alerts that have none."""
+    settings = await _load_settings()
+    if not settings["vuln_verify_enabled"]:
+        return
+    await vuln_alerts.auto_verify(scan_queue, await _technology_inventory(),
+                                  auto=settings["vuln_verify_auto"])
+
+
+vuln_alerts.after_refresh = _auto_verify_after_refresh
+
+
 @app.get("/api/vuln-alerts")
 async def list_vuln_alerts():
     inventory = await _technology_inventory()
@@ -4857,6 +4902,7 @@ async def list_vuln_alerts():
         results.setdefault(r.alert_id, {})[r.host] = r
     alerts = [vuln_alerts.serialize(a, inventory, results.get(a.id))
               for a in await VulnAlert.filter(dismissed=False)]
+    await _attach_waf(alerts)
     alerts.sort(key=lambda a: (not a["kev"], -(a["cvss"] or 0), a["cve_id"]))
     state = await vuln_alerts.state()
     settings = await _load_settings()
@@ -4892,7 +4938,9 @@ async def add_vuln_alert(request: VulnAlertAddRequest, user=Depends(require_role
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="CVE.org could not be reached, try again")
     await audit_log.record("vuln_alerts.add", user, target=alert.cve_id)
-    return vuln_alerts.serialize(alert, await _technology_inventory())
+    out = vuln_alerts.serialize(alert, await _technology_inventory())
+    await _attach_waf([out])
+    return out
 
 
 @app.post("/api/vuln-alerts/{cve_id}/dismiss")
@@ -5485,6 +5533,7 @@ class SettingsUpdateRequest(BaseModel):
     learned_auto_approve: bool | None = None
     vuln_feed_interval_hours: int | None = None
     vuln_verify_enabled: bool | None = None
+    vuln_verify_auto: bool | None = None
     intelx_enabled: bool | None = None
     intelx_max_emails: int | None = None
     tools_subfinder: bool | None = None
@@ -5612,6 +5661,7 @@ async def update_settings(request: SettingsUpdateRequest, user=Depends(require_r
         "learned_auto_approve": request.learned_auto_approve,
         "vuln_feed_interval_hours": request.vuln_feed_interval_hours,
         "vuln_verify_enabled": request.vuln_verify_enabled,
+        "vuln_verify_auto": request.vuln_verify_auto,
         "intelx_enabled": request.intelx_enabled,
         "intelx_max_emails": request.intelx_max_emails,
         "tools_subfinder": request.tools_subfinder,
