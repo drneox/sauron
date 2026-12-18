@@ -713,6 +713,8 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   const allHosts: TaggedHost[] = loadedHosts.flatMap(({ company, data }) =>
     (data.hosts ?? []).map((h) => ({ ...h, company: company.name, companyId: company.id })),
   )
+  const assetCounts: Record<string, number> = {}
+  for (const { company, data } of loadedHosts) assetCounts[company.name] = data.hosts?.length ?? 0
   const selectedCompany = companies.find((c) => String(c.id) === companyFilter) ?? null
   // Single-company context: locked (from Companies view) or selected via dropdown
   const activeCompany = locked ?? selectedCompany
@@ -1230,6 +1232,8 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
         selected={vulnCve}
         onSelect={selectVuln}
         readOnly={readOnly}
+        assetCounts={assetCounts}
+        onPickCompany={locked ? undefined : (id) => setCompanyFilter(String(id))}
       />
 
       {error && (
