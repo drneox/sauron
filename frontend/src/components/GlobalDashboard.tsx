@@ -1043,8 +1043,8 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
     ...(vulnsInScope.length > 0 ? [{ text: t('dashboard.section.vulns', { count: vulnsInScope.length }) }] : []),
   ]
   const navItems: NavItem[] = [
-    { id: 'summary', tone: 'cyber', label: t('dashboard.nav.summary') },
     { id: 'attention', tone: 'red', label: t('dashboard.nav.attention'), badge: newInScope > 0 ? String(newInScope) : undefined },
+    { id: 'summary', tone: 'cyber', label: t('dashboard.nav.summary') },
     { id: 'rating', tone: 'amber', label: t('dashboard.nav.rating') },
     { id: 'overview', tone: 'blue', label: t('dashboard.nav.overview') },
     { id: 'detail', tone: 'neutral', label: t('dashboard.nav.detail') },
@@ -1298,6 +1298,21 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
         </div>
       ) : (
         <>
+          <DashSection id="attention" title={t('dashboard.section.attention')} badges={attentionBadges}>
+            <VulnAlertPanel
+              vulns={vulns}
+              company={selectedCompany?.name ?? null}
+              selected={vulnCve}
+              onSelect={selectVuln}
+              readOnly={readOnly}
+              assetCounts={assetCounts}
+              onPickCompany={locked ? undefined : (id) => setCompanyFilter(String(id))}
+              newIds={newVulns.newIds}
+            />
+            {/* MITRE ATT&CK techniques and attack chains — single-company context */}
+            {activeCompany && <AttackSection companyId={activeCompany.id} canReview={!readOnly} />}
+          </DashSection>
+
           <section id="dash-summary" className="scroll-mt-32 space-y-4">
 
           {/* Summary cards */}
@@ -1335,21 +1350,6 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
           </div>
 
           </section>
-
-          <DashSection id="attention" title={t('dashboard.section.attention')} badges={attentionBadges}>
-            <VulnAlertPanel
-              vulns={vulns}
-              company={selectedCompany?.name ?? null}
-              selected={vulnCve}
-              onSelect={selectVuln}
-              readOnly={readOnly}
-              assetCounts={assetCounts}
-              onPickCompany={locked ? undefined : (id) => setCompanyFilter(String(id))}
-              newIds={newVulns.newIds}
-            />
-            {/* MITRE ATT&CK techniques and attack chains — single-company context */}
-            {activeCompany && <AttackSection companyId={activeCompany.id} canReview={!readOnly} />}
-          </DashSection>
 
           <DashSection id="rating" title={t('dashboard.section.rating')}>
           {/* Rating trend for the active company (locked, or picked from the
