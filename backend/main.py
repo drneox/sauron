@@ -19,15 +19,15 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
-from urllib.parse import urlparse
+from typing import Any, Callable, Literal
+from urllib.parse import quote, urlparse
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from tortoise.expressions import Q
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 load_dotenv()
 
@@ -3943,7 +3943,7 @@ async def _adopt_leaked_hosts(email: str, result: dict) -> list[dict]:
 
 
 @app.get("/api/intelx/query")
-async def intelx_query(term: str, user=Depends(require_role("operator", "admin"))):
+async def intelx_query(term: str, user=Depends(require_role("operator", "admin")), req: Request = None):
     """On-demand lookup of one leaked email in IntelX: the records behind it,
     including the credential lines. Manual only (a scan never reads leaked
     content) and never persisted — the result goes straight to the caller."""
@@ -3958,16 +3958,23 @@ async def intelx_query(term: str, user=Depends(require_role("operator", "admin")
         except Exception as e:  # inventory is a bonus: never lose the lookup itself
             logger.warning(f"IntelX host adoption failed: {type(e).__name__}")
             result["inventory"] = []
+    records = result.get("records") or []
+    lines = [ln for r in records for ln in (r.get("lines") or [])]
+    # What was put on screen, in counts — never the credentials themselves.
     await audit_log.record("intelx.query", user,
                            detail={"term_hash": audit_log.redact_term(term), "result": result.get("status"),
-                                   "inventory_added": len(result.get("inventory") or [])})
+                                   "records": len(records), "lines_shown": len(lines),
+                                   "secrets_revealed": sum(1 for ln in lines if ln.get("secret") is not None),
+                                   "inventory_added": len(result.get("inventory") or []),
+                                   "via": "report"},
+                           ip=_client_ip(req))
     if result.get("status") == "error" and result.get("error") == "invalid_term":
         raise HTTPException(status_code=400, detail="term must be an email address")
     return result
 
 
 @app.get("/api/leakcheck/query")
-async def leakcheck_query(term: str, user=Depends(require_role("operator", "admin"))):
+async def leakcheck_query(term: str, user=Depends(require_role("operator", "admin")), req: Request = None):
     """On-demand lookup of one email/username against LeakCheck's paid API —
     the actual leaked records behind a breach finding's aggregate count.
     Manual only (never runs during a scan) and never persisted: the result is
@@ -3979,10 +3986,48 @@ async def leakcheck_query(term: str, user=Depends(require_role("operator", "admi
     # looked up.
     await audit_log.record("leakcheck.query", user,
                            detail={"term_hash": audit_log.redact_term(term),
-                                   "result": result.get("status")})
+                                   "result": result.get("status"),
+                                   "records": len(result.get("records") or []),
+                                   "found": result.get("found"), "via": "report"},
+                           ip=_client_ip(req))
     if result.get("status") == "error" and result.get("error") == "invalid_term":
         raise HTTPException(status_code=400, detail="term must be an email address or a username")
     return result
+
+
+# ── Downloads the browser builds itself ──────────────────────────────────────
+class ClientDownload(BaseModel):
+    kind: Literal["nuclei_template", "alerts_csv"]
+    cve_id: str | None = Field(default=None, max_length=24)
+    rows: int | None = Field(default=None, ge=0, le=1_000_000)
+    company_id: int | None = None
+
+
+@app.post("/api/audit/download")
+async def audit_client_download(body: ClientDownload, req: Request,
+                                user=Depends(require_role("viewer", "operator", "admin"))):
+    """The nuclei template and the alerts CSV are assembled in the browser from
+    data it already has, so the server never sees the download. The page tells
+    us it happened; what we record about a template (its status, source and
+    hash) comes from our own copy of the alert, never from the client."""
+    detail: dict[str, Any] = {"kind": body.kind, "via": "dashboard"}
+    target = None
+    if body.kind == "nuclei_template":
+        alert = await VulnAlert.get_or_none(cve_id=(body.cve_id or "").strip().upper())
+        # Only a template that exists and is downloadable counts as a download.
+        if alert is None or alert.check_status not in ("approved", "manual") or not alert.check_template:
+            raise HTTPException(status_code=404, detail="No downloadable template for that CVE")
+        target = alert.cve_id
+        detail |= {"check_status": alert.check_status, "source": alert.check_source,
+                   "hash": alert.check_hash, "approved_by": alert.check_by,
+                   "executed_by_sauron": alert.check_status == "approved"}
+        action = "vuln_alerts.template.download"
+    else:
+        action = "vuln_alerts.export"
+        detail |= {"rows": body.rows, "company_id": body.company_id}
+        target = f"company:{body.company_id}" if body.company_id else "all_companies"
+    await audit_log.record(action, user, target=target, detail=detail, ip=_client_ip(req))
+    return {"recorded": True}
 
 
 # ── Audit log ──────────────────────────────────────────────────────────────────
@@ -4007,10 +4052,11 @@ async def list_audit_events(
     until: datetime | None = Query(default=None),
     limit: int = Query(default=50, le=200),
     offset: int = Query(default=0, ge=0),
-    user=Depends(require_role("operator", "admin")),
+    user=Depends(require_role("admin")),
 ):
-    """Newest-first audit trail with filters. Read-only for operators; the
-    trail itself is written only as a side effect of the audited actions."""
+    """Newest-first audit trail with filters, for admins only: it holds what
+    other people asked the bot and looked up. It is written only as a side
+    effect of audited actions."""
     q = AuditEvent.all()
     if action:
         q = q.filter(action=action.strip())
@@ -5398,6 +5444,26 @@ def _csv_response(text: str, filename: str) -> Response:
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+def _client_ip(req: Request | None) -> str:
+    return req.client.host if req is not None and req.client else "unknown"
+
+
+def audit_export(dataset: str):
+    """Route dependency for the dashboard's file exports: leaves a trail of who
+    downloaded which dataset, for which company and with which filters. It
+    records the request, not the contents (the file is built after it)."""
+    async def _dep(req: Request, user=Depends(require_role("viewer", "operator", "admin"))):
+        company_id = req.path_params.get("company_id")
+        await audit_log.record(
+            "export.download", user,
+            target=f"company:{company_id}" if company_id else "all_companies",
+            detail={"dataset": dataset, "format": req.query_params.get("format", "csv"),
+                    "filters": [f[:100] for f in req.query_params.getlist("filter")[:MAX_FILTERS]] or None,
+                    "via": "dashboard"},
+            ip=_client_ip(req))
+    return _dep
+
+
 # ── Host × IP export ──────────────────────────────────────────────────────────
 # One row per (host, IP) pair — a host with two IPs gets two rows and the host
 # repeats; an IP no known name resolves to gets a row with an empty host. Ports
@@ -5590,26 +5656,86 @@ def _hosts_export_response(rows: list[dict], fmt: str, filename: str) -> Respons
     return _csv_response(buf.getvalue(), f"{filename}.csv")
 
 
-@app.get("/api/companies/host-inventory/export")
-async def export_all_companies_hosts(format: str = Query(default="csv")):
+FILTER_OPS = ("eq", "ne", "contains", "not_empty", "empty", "gte")
+MAX_FILTERS = 5
+
+
+def _parse_filters(raw: list[str] | None, columns: list[str]) -> list[tuple[str, str, str]]:
+    """`column:op:value` strings (repeat the parameter to combine them with AND)
+    checked against a closed vocabulary: a known column and a known operation."""
+    out: list[tuple[str, str, str]] = []
+    for item in raw if isinstance(raw, list) else []:     # a direct call leaves the Query default here
+        col, _, rest = item.partition(":")
+        op, _, value = rest.partition(":")
+        if col not in columns:
+            raise HTTPException(status_code=400, detail=f"filter column must be one of: {', '.join(columns)}")
+        if op not in FILTER_OPS:
+            raise HTTPException(status_code=400, detail=f"filter operation must be one of: {', '.join(FILTER_OPS)}")
+        if op in ("eq", "ne", "contains", "gte") and not value.strip():
+            raise HTTPException(status_code=400, detail=f"filter '{col}:{op}' needs a value")
+        out.append((col, op, value))
+    if len(out) > MAX_FILTERS:
+        raise HTTPException(status_code=400, detail=f"at most {MAX_FILTERS} filters")
+    return out
+
+
+def _apply_filters(rows: list[dict], filters: list[tuple[str, str, str]]) -> list[dict]:
+    """Keep the rows that satisfy every filter. Comparisons ignore case and
+    surrounding spaces; `gte` compares numbers and drops cells that are not one.
+    Multi-value cells ("a;b") match with `contains`."""
+    def keep(row: dict) -> bool:
+        for col, op, value in filters:
+            cell = str(row.get(col) if row.get(col) is not None else "").strip().lower()
+            want = value.strip().lower()
+            if op == "eq" and cell != want:
+                return False
+            if op == "ne" and cell == want:
+                return False
+            if op == "contains" and want not in cell:
+                return False
+            if op == "empty" and cell:
+                return False
+            if op == "not_empty" and not cell:
+                return False
+            if op == "gte":
+                try:
+                    if float(cell) < float(want):
+                        return False
+                except ValueError:
+                    return False
+        return True
+    return [r for r in rows if keep(r)]
+
+
+def _filtered_name(name: str, filters: list) -> str:
+    return f"{name}_filtered" if filters else name
+
+
+@app.get("/api/companies/host-inventory/export", dependencies=[Depends(audit_export("hosts"))])
+async def export_all_companies_hosts(format: str = Query(default="csv"), filters: list[str] = Query(default=[], alias="filter")):
     """Every host of every company, one row each — ports, technologies, WAF,
     open findings and CVEs in the same row (the asset export is one row per
-    asset of each type, so no row carries all of them)."""
+    asset of each type, so no row carries all of them). `filter=column:op:value`
+    (repeatable) keeps only the matching rows, e.g. `filter=waf:eq:no`."""
     if format not in ("csv", "json"):
         raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
-    return _hosts_export_response(await _hosts_export_rows(await Company.all().order_by("name")),
-                                  format, "all_hosts")
+    wanted = _parse_filters(filters, HOSTS_CSV_COLUMNS)
+    rows = _apply_filters(await _hosts_export_rows(await Company.all().order_by("name")), wanted)
+    return _hosts_export_response(rows, format, _filtered_name("all_hosts", wanted))
 
 
-@app.get("/api/companies/{company_id}/host-inventory/export")
-async def export_company_hosts(company_id: int, format: str = Query(default="csv")):
+@app.get("/api/companies/{company_id}/host-inventory/export", dependencies=[Depends(audit_export("hosts"))])
+async def export_company_hosts(company_id: int, format: str = Query(default="csv"),
+                               filters: list[str] = Query(default=[], alias="filter")):
     company = await Company.get_or_none(id=company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
     if format not in ("csv", "json"):
         raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", company.name).strip("_") or "company"
-    return _hosts_export_response(await _hosts_export_rows([company]), format, f"{safe}_hosts")
+    wanted = _parse_filters(filters, HOSTS_CSV_COLUMNS)
+    rows = _apply_filters(await _hosts_export_rows([company]), wanted)
+    return _hosts_export_response(rows, format, _filtered_name(f"{safe}_hosts", wanted))
 
 
 # ── Host × path export: every path found on a host, one row each ─────────────
@@ -5655,25 +5781,199 @@ def _paths_export_response(rows: list[dict], fmt: str, filename: str) -> Respons
     return _csv_response(buf.getvalue(), f"{filename}.csv")
 
 
-@app.get("/api/companies/host-paths/export")
-async def export_all_companies_paths(format: str = Query(default="csv")):
+@app.get("/api/companies/host-paths/export", dependencies=[Depends(audit_export("paths"))])
+async def export_all_companies_paths(format: str = Query(default="csv"),
+                                     filters: list[str] = Query(default=[], alias="filter")):
     """Every path found on every host (endpoints, admin panels, exposed files),
     one row each, with company / domain / subdomain / host to filter by."""
     if format not in ("csv", "json"):
         raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
-    return _paths_export_response(await _host_paths_rows(await Company.all().order_by("name")),
-                                  format, "all_host_paths")
+    wanted = _parse_filters(filters, PATHS_CSV_COLUMNS)
+    rows = _apply_filters(await _host_paths_rows(await Company.all().order_by("name")), wanted)
+    return _paths_export_response(rows, format, _filtered_name("all_host_paths", wanted))
 
 
-@app.get("/api/companies/{company_id}/host-paths/export")
-async def export_company_paths(company_id: int, format: str = Query(default="csv")):
+@app.get("/api/companies/{company_id}/host-paths/export", dependencies=[Depends(audit_export("paths"))])
+async def export_company_paths(company_id: int, format: str = Query(default="csv"),
+                                filters: list[str] = Query(default=[], alias="filter")):
     company = await Company.get_or_none(id=company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
     if format not in ("csv", "json"):
         raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", company.name).strip("_") or "company"
-    return _paths_export_response(await _host_paths_rows([company]), format, f"{safe}_paths")
+    wanted = _parse_filters(filters, PATHS_CSV_COLUMNS)
+    rows = _apply_filters(await _host_paths_rows([company]), wanted)
+    return _paths_export_response(rows, format, _filtered_name(f"{safe}_paths", wanted))
+
+
+# ── Findings export: one row per tracked finding ─────────────────────────────
+FINDINGS_CSV_COLUMNS = [
+    "company_id", "company_name", "domain", "host", "module", "category", "risk", "status",
+    "finding", "first_seen_at", "last_seen_at",
+]
+
+
+async def _findings_export_rows(companies: list[Company]) -> list[dict]:
+    """Tracked findings of the companies' domains. The text is redacted like the
+    chat's: a finding line can quote a secret and a spreadsheet gets forwarded."""
+    owner = {d.id: (c, d.domain) for c in companies for d in await Domain.filter(company_id=c.id)}
+    rows: list[dict] = []
+    for f in await Finding.filter(domain_id__in=list(owner)).order_by("domain_id", "id"):
+        company, apex = owner[f.domain_id]
+        rows.append({
+            "company_id": company.id, "company_name": company.name, "domain": apex,
+            "host": f.host or apex, "module": f.module, "category": f.category, "risk": f.risk,
+            "status": f.status, "finding": chat_guardrails.redact_secrets(" ".join((f.text or "").split()))[0],
+            "first_seen_at": f.first_seen_at.date().isoformat() if f.first_seen_at else "",
+            "last_seen_at": f.last_seen_at.date().isoformat() if f.last_seen_at else "",
+        })
+    return rows
+
+
+def _findings_export_response(rows: list[dict], fmt: str, filename: str) -> Response:
+    if fmt == "json":
+        return Response(content=json.dumps(rows, ensure_ascii=False, default=str), media_type="application/json",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=FINDINGS_CSV_COLUMNS)
+    writer.writeheader()
+    writer.writerows(rows)
+    return _csv_response(buf.getvalue(), f"{filename}.csv")
+
+
+@app.get("/api/companies/findings/export", dependencies=[Depends(audit_export("findings"))])
+async def export_all_companies_findings(format: str = Query(default="csv"),
+                                        filters: list[str] = Query(default=[], alias="filter")):
+    """Every tracked finding of every company, one row each. `filter=column:op:value`
+    (repeatable) keeps the matching rows, e.g. `filter=risk:eq:critical&filter=status:eq:open`."""
+    if format not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+    wanted = _parse_filters(filters, FINDINGS_CSV_COLUMNS)
+    rows = _apply_filters(await _findings_export_rows(await Company.all().order_by("name")), wanted)
+    return _findings_export_response(rows, format, _filtered_name("all_findings", wanted))
+
+
+@app.get("/api/companies/{company_id}/findings/export", dependencies=[Depends(audit_export("findings"))])
+async def export_company_findings(company_id: int, format: str = Query(default="csv"),
+                                  filters: list[str] = Query(default=[], alias="filter")):
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    if format not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", company.name).strip("_") or "company"
+    wanted = _parse_filters(filters, FINDINGS_CSV_COLUMNS)
+    rows = _apply_filters(await _findings_export_rows([company]), wanted)
+    return _findings_export_response(rows, format, _filtered_name(f"{safe}_findings", wanted))
+
+
+# ── Declarative exports: scans and leaked emails ────────────────────────────────────
+# A dataset is a name, a route, its columns and a row builder. The two download
+# endpoints (all companies / one company), the filters and the chat's export_csv
+# tool come from that description, so adding a dataset is a builder plus a line.
+SCANS_CSV_COLUMNS = [
+    "company_id", "company_name", "domain", "target", "kind", "status", "grade", "score",
+    "started_at", "completed_at",
+]
+EMAILS_CSV_COLUMNS = [
+    "company_id", "company_name", "domain", "email", "in_leak", "leak_records", "leak_sources",
+    "first_leak", "last_leak", "scan_completed_at",
+]
+
+
+def _day(value) -> str:
+    return value.date().isoformat() if value else ""
+
+
+async def _scans_export_rows(companies: list[Company]) -> list[dict]:
+    owner = {d.id: (c, d.domain) for c in companies for d in await Domain.filter(company_id=c.id)}
+    rows: list[dict] = []
+    for sid, dom_id, target, kind, status, card, started, completed in await Scan.filter(
+            domain_id__in=list(owner)).order_by("-started_at").values_list(
+            "id", "domain_id", "scan_target", "kind", "status", "scorecard", "started_at", "completed_at"):
+        company, apex = owner[dom_id]
+        card = card or {}
+        rows.append({
+            "company_id": company.id, "company_name": company.name, "domain": apex,
+            "target": target or apex, "kind": kind, "status": status,
+            "grade": card.get("grade") or "", "score": card.get("score") if card.get("score") is not None else "",
+            "started_at": started.isoformat(timespec="seconds") if started else "",
+            "completed_at": completed.isoformat(timespec="seconds") if completed else "",
+        })
+    return rows
+
+
+async def _emails_export_rows(companies: list[Company]) -> list[dict]:
+    """Email addresses found for each domain (breach module of its latest completed
+    full scan) with what IntelX knows about them. They come only from scan results
+    — never from the platform's own users — and carry the address and counts, never
+    a credential or the leaked file's name. One scan's JSON is read at a time."""
+    rows: list[dict] = []
+    for company in companies:
+        for dom in await Domain.filter(company_id=company.id).order_by("domain"):
+            latest = await Scan.filter(domain_id=dom.id, status="completed", kind="full").order_by(
+                "-completed_at", "-started_at").values_list("id", "completed_at")
+            if not latest:
+                continue
+            sid, completed = latest[0]
+            result = (await Scan.filter(id=sid).values_list("result", flat=True))[0] or {}
+            breach = (result.get("modules") or {}).get("breach") or {}
+            leaks = {str(e.get("email", "")).lower(): e for e in (breach.get("intelx") or {}).get("leaked") or []
+                     if isinstance(e, dict)}
+            for email in sorted({str(e).lower() for e in breach.get("all_emails") or []} | set(leaks)):
+                leak = leaks.get(email)
+                rows.append({
+                    "company_id": company.id, "company_name": company.name, "domain": dom.domain, "email": email,
+                    "in_leak": "yes" if leak else "no", "leak_records": leak.get("records", "") if leak else "",
+                    "leak_sources": ";".join(leak.get("sources") or []) if leak else "",
+                    "first_leak": (leak.get("first") or "") if leak else "",
+                    "last_leak": (leak.get("last") or "") if leak else "",
+                    "scan_completed_at": _day(completed),
+                })
+    return rows
+
+
+def _rows_export_response(rows: list[dict], fmt: str, filename: str, columns: list[str]) -> Response:
+    if fmt == "json":
+        return Response(content=json.dumps(rows, ensure_ascii=False, default=str), media_type="application/json",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns)
+    writer.writeheader()
+    writer.writerows(rows)
+    return _csv_response(buf.getvalue(), f"{filename}.csv")
+
+
+def _register_csv_export(name: str, route: str, columns: list[str], build) -> None:
+    async def export_all(format: str = Query(default="csv"), filters: list[str] = Query(default=[], alias="filter")):
+        if format not in ("csv", "json"):
+            raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+        wanted = _parse_filters(filters, columns)
+        rows = _apply_filters(await build(list(await Company.all().order_by("name"))), wanted)
+        return _rows_export_response(rows, format, _filtered_name(f"all_{name}", wanted), columns)
+
+    async def export_one(company_id: int, format: str = Query(default="csv"),
+                         filters: list[str] = Query(default=[], alias="filter")):
+        company = await Company.get_or_none(id=company_id)
+        if company is None:
+            raise HTTPException(status_code=404, detail="Company not found")
+        if format not in ("csv", "json"):
+            raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", company.name).strip("_") or "company"
+        wanted = _parse_filters(filters, columns)
+        rows = _apply_filters(await build([company]), wanted)
+        return _rows_export_response(rows, format, _filtered_name(f"{safe}_{name}", wanted), columns)
+
+    audited = [Depends(audit_export(name))]
+    app.add_api_route(f"/api/companies/{route}/export", export_all, methods=["GET"], name=f"export_all_{name}",
+                      dependencies=audited)
+    app.add_api_route(f"/api/companies/{{company_id}}/{route}/export", export_one, methods=["GET"],
+                      name=f"export_company_{name}", dependencies=audited)
+
+
+_register_csv_export("scans", "scans", SCANS_CSV_COLUMNS, _scans_export_rows)
+_register_csv_export("emails", "emails", EMAILS_CSV_COLUMNS, _emails_export_rows)
 
 
 SUMMARY_CSV_COLUMNS = [
@@ -5714,7 +6014,7 @@ async def export_all_companies_assets_summary(format: str = Query(default="csv")
 ALL_ASSETS_CSV_COLUMNS = ["company_id", "company_name", *ASSETS_CSV_COLUMNS]
 
 
-@app.get("/api/companies/assets/export/all")
+@app.get("/api/companies/assets/export/all", dependencies=[Depends(audit_export("assets"))])
 async def export_all_companies_assets(format: str = Query(default="csv")):
     if format not in ("csv", "json"):
         raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
@@ -5738,7 +6038,7 @@ async def export_all_companies_assets(format: str = Query(default="csv")):
     return _csv_response(buf.getvalue(), "all_assets.csv")
 
 
-@app.get("/api/companies/{company_id}/assets/export")
+@app.get("/api/companies/{company_id}/assets/export", dependencies=[Depends(audit_export("assets"))])
 async def export_company_assets(company_id: int, format: str = Query(default="csv")):
     company = await Company.get_or_none(id=company_id)
     if company is None:
@@ -6481,6 +6781,12 @@ class ChatRequest(BaseModel):
         return v[:4000]
 
 
+def _audit_question(message: str) -> str:
+    """What the user asked, with anything secret-looking masked, in one line."""
+    text, _ = chat_guardrails.redact_secrets(message)
+    return " ".join(text.split())[:300]
+
+
 @app.post("/api/chat")
 async def chat(request: ChatRequest, req: Request, user=Depends(require_role("viewer", "operator", "admin"))):
     if not os.getenv("AI_API_KEY"):
@@ -6492,11 +6798,14 @@ async def chat(request: ChatRequest, req: Request, user=Depends(require_role("vi
     blocked = chat_guardrails.check_input(request.message)
     if blocked is not None:
         logger.warning("Chat request blocked by input rail (user=%s ip=%s)", _user_email(user), client_ip)
+        await audit_log.record("chat.message", user, detail={
+            "question": _audit_question(request.message), "blocked": True}, ip=client_ip)
         return {"reply": blocked, "tools_used": [], "blocked": True}
     try:
         result = await chat_assistant.answer(
             request.message,
             history=[m.model_dump() for m in request.history],
+            is_admin=(user.get("role") if isinstance(user, dict) else getattr(user, "role", None)) == "admin",
         )
     except chat_assistant.AINotConfigured:
         raise HTTPException(status_code=503, detail="AI not configured — set AI_API_KEY")
@@ -6505,11 +6814,124 @@ async def chat(request: ChatRequest, req: Request, user=Depends(require_role("vi
         raise HTTPException(status_code=502, detail="AI backend error")
     # Output rail — redact any secret-looking strings from the LLM reply.
     reply, redacted = chat_guardrails.redact_secrets(result["reply"])
-    response: dict[str, Any] = {"reply": reply, "tools_used": result["tools_used"]}
+    response: dict[str, Any] = {"reply": reply, "tools_used": result["tools_used"],
+                                "downloads": result.get("downloads", [])}
+    # The question and which tools it touched — never the reply (it can quote
+    # the data it read). Reading data through the bot is as sensitive as
+    # reading it in the dashboard, so it leaves the same kind of trail.
+    await audit_log.record("chat.message", user, detail={
+        "question": _audit_question(request.message),
+        "tools": [f"{t.get('tool')} {json.dumps(t.get('args') or {}, ensure_ascii=False)[:150]}"
+                  for t in result["tools_used"][:chat_assistant.MAX_ITERATIONS]] or None,
+        "downloads_offered": len(response["downloads"]) or None,
+        "secrets_redacted": redacted or None,
+        "history_turns": len(request.history)}, ip=client_ip)
     if redacted:
         logger.info("Chat reply redacted %d secret(s) (user=%s)", redacted, _user_email(user))
         response["redacted_secrets"] = redacted
     return response
+
+
+# ── Chat exports: the bot offers a download, the server builds the file ──────────
+@app.get("/api/chat/export")
+async def chat_export(tool: str = Query(max_length=40), args: str = Query(default="{}", max_length=2000),
+                      user=Depends(require_role("viewer", "operator", "admin")), req: Request = None):
+    """The full result of one of the assistant's list tools as a CSV, from the
+    arguments the chat offered. It runs the same read-only query the assistant
+    could run, without its page size, and builds the file here: it never passed
+    through the model, and it is generated when the button is pressed."""
+    try:
+        parsed = json.loads(args)
+        columns, rows = await chat_assistant.export_tool_rows(tool, parsed)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    await audit_log.record("export.download", user, target=f"chat:{tool}", detail={
+        "dataset": chat_assistant.EXPORT_TOOLS.get(tool, tool), "rows": len(rows), "format": "csv",
+        "args": args[:300], "via": "sauronbot"}, ip=_client_ip(req))
+    return _rows_export_response(rows, "csv", f"sauron_{tool}", columns or ["empty"])
+
+
+
+# dataset -> (route, columns, row builder): what the chat's export_csv can offer
+EXPORT_SETS = {
+    "hosts": ("host-inventory", HOSTS_CSV_COLUMNS, _hosts_export_rows),
+    "paths": ("host-paths", PATHS_CSV_COLUMNS, _host_paths_rows),
+    "findings": ("findings", FINDINGS_CSV_COLUMNS, _findings_export_rows),
+    "scans": ("scans", SCANS_CSV_COLUMNS, _scans_export_rows),
+    "emails": ("emails", EMAILS_CSV_COLUMNS, _emails_export_rows),
+}
+
+
+# Columns the chat shows as a preview (the file always has them all)
+PREVIEW_COLUMNS = {
+    "hosts": ["host", "ip", "waf", "open_ports", "technologies", "open_findings", "risk"],
+    "paths": ["host", "type", "path", "http_status", "risk"],
+    "findings": ["host", "module", "risk", "status", "finding"],
+    "scans": ["domain", "target", "kind", "status", "grade", "started_at"],
+    "emails": ["email", "in_leak", "leak_records"],
+}
+PREVIEW_ROWS = 10
+
+
+async def _chat_export(dataset: str, company: Company | None, raw_filters: list[str], offset: int = 0) -> dict:
+    """What the chat's export_csv tool reports and the download it offers. The
+    URL is built here from an id and validated filters — never from model text —
+    and points at the same authenticated export endpoints the dashboard uses;
+    the file itself never passes through the model."""
+    spec = EXPORT_SETS.get(dataset)
+    try:
+        wanted = _parse_filters(raw_filters, spec[1] if spec else [])
+    except HTTPException as e:
+        return {"error": e.detail}
+    companies = [company] if company else list(await Company.all().order_by("name"))
+    scope = company.name if company else "all companies"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", company.name).strip("_") if company else "all"
+    result: dict[str, Any] = {"dataset": dataset, "scope": scope,
+                              "filters": [f"{c} {o} {v}".strip() for c, o, v in wanted]}
+    if spec:
+        route, _columns, build = spec
+        everything = await build(companies)
+        selected = _apply_filters(everything, wanted)
+        base = f"/api/companies/{company.id}/{route}/export" if company else f"/api/companies/{route}/export"
+        name = _filtered_name(f"{safe}_{dataset}", wanted) + ".csv"
+        result |= {"rows": len(selected), "rows_before_filters": len(everything)}
+        if dataset == "hosts":
+            result["hosts_by_waf"] = {k: sum(1 for r in everything if r.get("waf") == k)
+                                      for k in ("yes", "no", "unchecked")}
+            result["hosts_by_waf_scope"] = "all hosts of the scope, before the filters"
+            result["waf_note"] = "waf 'no' = no WAF detected by fingerprinting; 'unchecked' = no scan gave a verdict"
+        # A page of the rows for the chat, so the user sees them before (or instead of) the file
+        offset = max(0, int(offset)) if isinstance(offset, (int, str)) and str(offset).lstrip("-").isdigit() else 0
+        cols = PREVIEW_COLUMNS.get(dataset, [])
+        page = selected[offset:offset + PREVIEW_ROWS]
+        if cols and page:
+            result["preview"] = [{c: str(r.get(c, ""))[:120] for c in cols} for r in page]
+            more = offset + len(page) < len(selected)
+            result["offset"] = offset
+            result["returned"] = len(page)
+            result["truncated"] = more
+            result["next_offset"] = offset + len(page) if more else None
+    else:
+        selected = [True]
+        base = f"/api/companies/{company.id}/assets/export" if company else "/api/companies/assets/export/all"
+        name = f"{safe}_assets.csv"
+    if not selected:
+        out = result | {"ready": False, "note": "Nothing matches these filters, so there is no file. "
+                                                "Check valid_values and call again with a value that exists; "
+                                                "the counts above are NOT the filtered result."}
+        if wanted and spec:
+            out["valid_values"] = {c: sorted({str(r.get(c, "")) for r in everything} - {""})[:10]
+                                   for c, _op, _v in wanted}
+        return out
+    query = "&".join(["format=csv"] + [f"filter={quote(f'{c}:{o}:{v}', safe='')}" for c, o, v in wanted])
+    label = f"{dataset} · {scope}" + (f" · {', '.join(result['filters'])}" if wanted else "")
+    result |= {"ready": True, "note": "A download button is shown to the user. Do not write the file's "
+                                       "contents in the chat; say what it contains and how many rows."}
+    result["download"] = {"label": label, "url": f"{base}?{query}", "filename": name, "rows": result.get("rows")}
+    return result
+
+
+chat_assistant.export_provider = _chat_export
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
