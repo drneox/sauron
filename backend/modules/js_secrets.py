@@ -78,7 +78,10 @@ SECRET_PATTERNS: list[tuple[str, str, str]] = [
     ("OpenAI Key (new)",    r"sk-proj-[a-zA-Z0-9\-_]{50,}",                               "high"),
     ("JWT Token",           r"eyJ[a-zA-Z0-9\-_]+\.eyJ[a-zA-Z0-9\-_]+\.[a-zA-Z0-9\-_]+", "medium"),
     ("Private Key",         r"-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY",                  "critical"),
-    ("Basic Auth in URL",   r"https?://[^@\s]+:[^@\s]+@[^\s/]+",                          "high"),
+    # user:pass@host with NO slash or quote in the userinfo: the old pattern let
+    # `[^@\s]+` run across a whole path and into JSON, so JSON-LD such as
+    # `"url":"https://x.com/a:b","@id":"https:...` matched as "credentials".
+    ("Basic Auth in URL",   r"https?://[^\s/@:\"'<>\\]{1,64}:[^\s/@\"'<>\\]{1,128}@[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}", "high"),
     ("Generic Secret",      r"(?i)(?:secret|password|passwd|api_key|apikey|access_token)['\"\s]*[:=]['\"\s]*['\"][a-zA-Z0-9\-_]{8,}['\"]", "medium"),
 ]
 

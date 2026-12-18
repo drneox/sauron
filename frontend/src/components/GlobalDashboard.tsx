@@ -30,13 +30,15 @@ import {
 } from './assetTable'
 import { HostTable, HostFilter, TaggedHost } from './hostTable'
 import { VulnAlertFocus, VulnAlertPanel, hostsOf, useVulnAlerts } from './VulnAlerts'
-import { downloadFromApi, LinkifyText, RiskBadge } from './ui'
+import { LinkifyText, RiskBadge } from './ui'
 import AddAppModal from './AddAppModal'
 import AttackSurfaceGraph, { type IpGroup } from './AttackSurfaceGraph'
 import RatingTrendCard from './RatingTrend'
 import DashboardAnalytics from './DashboardAnalytics'
 import PortfolioSection from './PortfolioSection'
 import ComplianceSection from './ComplianceSection'
+import AttackSection from './AttackSection'
+import ExportMenu from './ExportMenu'
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -906,6 +908,11 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
       }
     : totals
 
+  const comparePanelRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (compareMode) comparePanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [compareMode])
+
   const toggleCompareMode = () => {
     setCompareMode((prev) => !prev)
     setDiff(null)
@@ -1064,14 +1071,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
             {t('dashboard.remediation')}
           </button>
         )}
-        <button
-          onClick={() => downloadFromApi('/api/companies/assets/export/all?format=csv', 'all_assets.csv')}
-          className="btn-secondary"
-          title={t('dashboard.exportAllCsv')}
-        >
-          <Download className="w-3.5 h-3.5" />
-          {t('dashboard.exportAllCsv')}
-        </button>
+        <ExportMenu company={activeCompany} />
         <button
           onClick={toggleCompareMode}
           className={clsx(
@@ -1084,24 +1084,6 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
           <ArrowLeftRight className="w-3.5 h-3.5" />
           {t('dashboard.compare')}
         </button>
-        {activeCompany && (
-          <>
-            <button
-              onClick={() => downloadFromApi(`/api/companies/${activeCompany.id}/assets/export?format=csv`, `${activeCompany.name}_assets.csv`)}
-              className="btn-secondary"
-            >
-              <Download className="w-3.5 h-3.5" />
-              CSV
-            </button>
-            <button
-              onClick={() => downloadFromApi(`/api/companies/${activeCompany.id}/assets/export?format=json`, `${activeCompany.name}_assets.json`)}
-              className="btn-secondary"
-            >
-              <Download className="w-3.5 h-3.5" />
-              JSON
-            </button>
-          </>
-        )}
         <button
           onClick={() => load()}
           disabled={loading}
@@ -1156,39 +1138,12 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
               </button>
             </span>
           )}
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t('dashboard.filterPlaceholder', { category: t(`dashboard.categories.${category}`).toLowerCase() })}
-            spellCheck={false}
-            className="bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-xs text-dark-100 placeholder:text-dark-600 focus:outline-none focus:border-cyber-500 focus:ring-2 focus:ring-cyber-500/20 transition-colors duration-150 w-64"
-          />
         </div>
       )}
 
-      {/* Compliance coverage — only in single-company context */}
-      {activeCompany && <ComplianceSection companyId={activeCompany.id} />}
-
-      {addAppOpen && (
-        <AddAppModal
-          domains={activeCompany?.domains ?? companies.flatMap((c) => c.domains)}
-          defaultDomain={activeCompany?.domains[0]?.domain}
-          onClose={() => setAddAppOpen(false)}
-          onAdded={() => load(true)}
-        />
-      )}
-
-      <VulnAlertPanel
-        vulns={vulns}
-        company={selectedCompany?.name ?? null}
-        selected={vulnCve}
-        onSelect={selectVuln}
-        readOnly={readOnly}
-      />
-
+      {/* Compare panel: right under the filters so opening it is visible */}
       {compareMode && (
-        <div className="card space-y-4">
+        <div ref={comparePanelRef} className="card space-y-4 scroll-mt-4">
           <div className="flex flex-wrap items-end gap-3">  <h3 className="text-[15px] font-semibold tracking-tight text-dark-100 flex-1 min-w-[120px]">
               {t('dashboard.compareTitle')}{selectedCompany ? ` — ${selectedCompany.name}` : ` — ${t('dashboard.compareAll')}`}
             </h3>
@@ -1253,6 +1208,29 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
           )}
         </div>
       )}
+
+      {/* Compliance coverage — only in single-company context */}
+      {activeCompany && <ComplianceSection companyId={activeCompany.id} />}
+
+      {/* MITRE ATT&CK techniques and attack chains — same single-company context */}
+      {activeCompany && <AttackSection companyId={activeCompany.id} canReview={!readOnly} />}
+
+      {addAppOpen && (
+        <AddAppModal
+          domains={activeCompany?.domains ?? companies.flatMap((c) => c.domains)}
+          defaultDomain={activeCompany?.domains[0]?.domain}
+          onClose={() => setAddAppOpen(false)}
+          onAdded={() => load(true)}
+        />
+      )}
+
+      <VulnAlertPanel
+        vulns={vulns}
+        company={selectedCompany?.name ?? null}
+        selected={vulnCve}
+        onSelect={selectVuln}
+        readOnly={readOnly}
+      />
 
       {error && (
         <div className="card border-red-200 bg-red-50 text-red-700 text-sm flex items-center justify-between gap-4">
@@ -1376,6 +1354,14 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                     ? `${t('dashboard.categories.hosts')} · ${t(`dashboard.categories.${category}`)}`
                     : t(`dashboard.categories.${category}`)}
                 </h3>
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t('dashboard.filterPlaceholder', { category: t(`dashboard.categories.${category}`).toLowerCase() })}
+                spellCheck={false}
+                className="bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-xs text-dark-100 placeholder:text-dark-600 focus:outline-none focus:border-cyber-500 focus:ring-2 focus:ring-cyber-500/20 transition-colors duration-150 w-64"
+              />
                 {!readOnly && MODULE_RESCAN[category] && (
                   <button
                     onClick={() => rescanModule(MODULE_RESCAN[category]!)}

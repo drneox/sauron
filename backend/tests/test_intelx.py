@@ -46,7 +46,7 @@ def client(transport=None, **kw):
 class IntelXTests(unittest.TestCase):
     def setUp(self):
         intelx.set_config({"intelx_enabled": True, "intelx_max_emails": 20})
-        env = patch.dict("os.environ", {"INTELX_API_KEY": "k"})
+        env = patch.dict("os.environ", {"INTELX_API_KEY": "k", "INTELX_API_URL": ""})
         env.start()
         self.addCleanup(env.stop)
         self.addCleanup(lambda: intelx.set_config(None))
@@ -78,7 +78,7 @@ class IntelXTests(unittest.TestCase):
         intelx.set_config({"intelx_enabled": False})
         self.assertFalse(self.run_with(boom)["checked"])
         intelx.set_config({"intelx_enabled": True})
-        with patch.dict("os.environ", {"INTELX_API_KEY": ""}):
+        with patch.dict("os.environ", {"INTELX_API_KEY": "", "INTELX_API_URL": ""}):
             out = self.run_with(boom)
         self.assertFalse(out["checked"])
         self.assertIn("INTELX_API_KEY", out["note"])
@@ -129,7 +129,7 @@ class LookupTests(unittest.TestCase):
                b"nothing here\nana@acme.com\n")
 
     def setUp(self):
-        env = patch.dict("os.environ", {"INTELX_API_KEY": "k"})
+        env = patch.dict("os.environ", {"INTELX_API_KEY": "k", "INTELX_API_URL": ""})
         env.start()
         self.addCleanup(env.stop)
 
@@ -179,7 +179,7 @@ class LookupTests(unittest.TestCase):
 
     def test_invalid_term_and_missing_key(self):
         self.assertEqual(intelx.lookup("not an email")["error"], "invalid_term")
-        with patch.dict("os.environ", {"INTELX_API_KEY": ""}):
+        with patch.dict("os.environ", {"INTELX_API_KEY": "", "INTELX_API_URL": ""}):
             self.assertEqual(intelx.lookup("ana@acme.com")["status"], "not_configured")
 
     def test_errors_are_reported_not_raised(self):
@@ -283,7 +283,7 @@ class LeakedHostsTests(unittest.TestCase):
                 {"selectorvalue": "https://evilacme.com"}]})
 
         intelx.set_config({"intelx_enabled": True})
-        with patch.dict("os.environ", {"INTELX_API_KEY": "k"}), \
+        with patch.dict("os.environ", {"INTELX_API_KEY": "k", "INTELX_API_URL": ""}), \
                 patch.object(httpx, "Client", lambda **k: client(handle, **k)):
             out = intelx.leaked_hosts("acme.com")
         self.assertEqual(out["subdomains"], {"panel.acme.com", "vpn.acme.com"})
@@ -293,13 +293,13 @@ class LeakedHostsTests(unittest.TestCase):
 
     def test_disabled_unkeyed_or_failing_returns_nothing(self):
         intelx.set_config({"intelx_enabled": True})
-        with patch.dict("os.environ", {"INTELX_API_KEY": ""}):
+        with patch.dict("os.environ", {"INTELX_API_KEY": "", "INTELX_API_URL": ""}):
             self.assertEqual(intelx.leaked_hosts("acme.com"), {"subdomains": set(), "related": {}})
-        with patch.dict("os.environ", {"INTELX_API_KEY": "k"}), \
+        with patch.dict("os.environ", {"INTELX_API_KEY": "k", "INTELX_API_URL": ""}), \
                 patch.object(httpx, "Client", lambda **k: client(lambda r: httpx.Response(402), **k)):
             self.assertEqual(intelx.leaked_hosts("acme.com"), {"subdomains": set(), "related": {}})
         intelx.set_config({"intelx_enabled": False})
-        with patch.dict("os.environ", {"INTELX_API_KEY": "k"}):
+        with patch.dict("os.environ", {"INTELX_API_KEY": "k", "INTELX_API_URL": ""}):
             self.assertEqual(intelx.leaked_hosts("acme.com"), {"subdomains": set(), "related": {}})
         intelx.set_config({"intelx_enabled": True})
 
@@ -307,7 +307,7 @@ class LeakedHostsTests(unittest.TestCase):
 class ConfirmUsedByOrgTests(unittest.TestCase):
     def setUp(self):
         intelx.set_config({"intelx_enabled": True})
-        env = patch.dict("os.environ", {"INTELX_API_KEY": "k"})
+        env = patch.dict("os.environ", {"INTELX_API_KEY": "k", "INTELX_API_URL": ""})
         env.start()
         self.addCleanup(env.stop)
         self.reads: list[str] = []

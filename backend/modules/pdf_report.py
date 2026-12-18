@@ -17,6 +17,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm, mm
 from reportlab.platypus import (
     BaseDocTemplate,
+    CondPageBreak,
     FrameBreak,
     HRFlowable,
     Image,
@@ -2475,6 +2476,70 @@ def _asset_table(rows: list[list], headers: list[str], col_widths: list[float]) 
     return t
 
 
+def _build_company_attack(attack: dict, styles: dict) -> list:
+    """MITRE ATT&CK section: how the open findings chain into attack paths and
+    which techniques they evidence. Hypotheses from evidence, not exploitation."""
+    from modules import attack_chains, attack_map
+
+    # Do not leave the header alone at the bottom of a page.
+    elems: list = [CondPageBreak(7 * cm), _section_header("ATTACK CHAINS (MITRE ATT&amp;CK)", "🎯"), _spacer(0.2)]
+    elems.append(Paragraph(
+        "Chains are hypotheses built from open findings: they show what an attacker could "
+        "combine, not that the attack works. Nothing is probed or exploited to build them. "
+        f"Techniques follow MITRE ATT&amp;CK v{_e(attack.get('attack_version', ''))}; Sauron observes the "
+        "organisation from the outside, so execution, lateral movement and impact are not covered.",
+        styles["small"]))
+    elems.append(_spacer(0.2))
+    levels = attack.get("levels") or {}
+    elems.append(_kv_table([
+        ("Findings mapped to ATT&CK", f"{attack.get('mapped', 0)} of {attack.get('findings', 0)}"),
+        ("Attack chains", str(attack.get("chains_total", 0))),
+        ("Critical / High / Medium / Low",
+         " / ".join(str(levels.get(k, 0)) for k in ("critical", "high", "medium", "low"))),
+    ]))
+    elems.append(_spacer(0.3))
+
+    chains = (attack.get("chains") or [])[:15]
+    if chains:
+        rows = []
+        for c in chains:
+            path = " → ".join(
+                f"{attack_map.TACTIC_NAMES.get(s['tactic'], s['tactic'])} ({', '.join(s['techniques'])})"
+                for s in c["steps"])
+            brk = c.get("break_at")
+            fix = (f"Fix the {brk['findings']} finding(s) of step {brk['step'] + 1} "
+                   f"({', '.join(brk['techniques'])})") if brk else "—"
+            title = attack_chains.CHAIN_TITLES.get(c["kind"], c["kind"])
+            rows.append([
+                _risk_label(c["level"], styles),
+                Paragraph(f"<b>{_e(title)}</b><br/>{_e(c['host'])}", styles["small"]),
+                Paragraph(_e(path), styles["small"]),
+                Paragraph(_e(fix), styles["small"]),
+            ])
+        elems.append(_asset_table(rows, ["Level", "Chain / host", "Path", "To break it"],
+                                  [2.2 * cm, 4.6 * cm, COL_W - 11.8 * cm, 5 * cm]))
+        if attack.get("chains_total", 0) > len(chains):
+            elems.append(Paragraph(
+                f"Showing the {len(chains)} highest-scoring of {attack['chains_total']} chains.",
+                styles["small"]))
+    else:
+        elems.append(Paragraph("No attack chain holds with the current open findings.", styles["body"]))
+    elems.append(_spacer(0.3))
+
+    matrix = attack.get("matrix") or []
+    if matrix:
+        rows = [[
+            Paragraph(f"<b>{_e(t['id'])}</b>", styles["small_mono"]),
+            Paragraph(_e(t["name"]), styles["small"]),
+            Paragraph(_e(attack_map.TACTIC_NAMES.get(t["primary"], t["primary"])), styles["small"]),
+            Paragraph(f"{t['count']} / {t['hosts']}", styles["small"]),
+            _risk_label(t["max_risk"], styles),
+        ] for t in matrix]
+        elems.append(_asset_table(rows, ["ID", "Technique", "Tactic", "Findings / hosts", "Worst"],
+                                  [2.1 * cm, COL_W - 11.5 * cm, 3.6 * cm, 3 * cm, 2.8 * cm]))
+    return elems
+
+
 def _build_company_asset_detail(assets: dict, styles: dict) -> list:
     """Full per-asset listing (hosts, endpoints, ports, etc.) aggregated across
     every domain of the company — the detail behind the inventory summary counts."""
@@ -2638,6 +2703,7 @@ def generate_company_pdf(
     domains_data: list[dict],
     assets_summary: dict | None = None,
     assets_detail: dict | None = None,
+    attack: dict | None = None,
 ) -> bytes:
     """
     Build a consolidated PDF report for a company from per-domain findings data
@@ -2683,6 +2749,8 @@ def generate_company_pdf(
     _safe_extend(story, "domain_overview", _build_domain_overview, domains_data, styles)
     if assets_summary:
         _safe_extend(story, "inventory", _build_company_inventory, assets_summary, styles)
+    if attack and (attack.get("chains") or attack.get("matrix")):
+        _safe_extend(story, "attack", _build_company_attack, attack, styles)
     story.append(PageBreak())
 
     for d in domains_data:
@@ -2704,5 +2772,230 @@ def generate_company_pdf(
                     f"{raw[:120]!r} — {xml_err}"
                 ) from xml_err
 
+    doc.build(story)
+    return buf.getvalue()
+
+
+# ─── Per-asset report ─────────────────────────────────────────────────────────
+
+HOST_FINDINGS_CAP = 300
+HOST_LIST_CAP = 40
+
+
+def _fmt_day(value) -> str:
+    """YYYY-MM-DD from an ISO string or a datetime (hosts carry either)."""
+    if hasattr(value, "isoformat"):
+        value = value.isoformat()
+    return (value or "")[:10] or "—"
+
+
+def _build_host_cover(data: dict, styles: dict) -> list:
+    host = data["host"]
+    counts = _severity_counts([{"risk": f["risk"]} for f in data["findings"]])
+    risk = (host.get("risk") or "low").lower()
+    risk_col = RISK_COLOR.get(risk, C_INFO)
+    elems: list = [Spacer(1, 4.2 * cm)]
+    elems.append(Paragraph('<font color="#10b981">SAURON ASM</font>', ParagraphStyle(
+        "brand", fontName="Helvetica-Bold", fontSize=13, textColor=C_CYBER,
+        alignment=TA_CENTER, leading=18, letterSpacing=4)))
+    elems.append(_spacer(0.5))
+    elems.append(Paragraph("Asset Security Report", styles["cover_title"]))
+    elems.append(_spacer(0.6))
+    elems.append(Paragraph(f'<font color="#10b981">{_e(host["value"])}</font>', ParagraphStyle(
+        "hostname", fontName="Helvetica-Bold", fontSize=18, textColor=C_CYBER, alignment=TA_CENTER, leading=24)))
+    elems.append(_spacer(0.3))
+    elems.append(Paragraph(f'<font color="#94a3b8">{_e(data["company_name"])}</font>', ParagraphStyle(
+        "hostco", fontName="Helvetica", fontSize=10, textColor=colors.HexColor("#94a3b8"),
+        alignment=TA_CENTER, leading=14)))
+    elems.append(_spacer(1.4))
+    elems.append(Paragraph(f'<font color="{risk_col.hexval()}"><b>Asset Risk: {risk.upper()}</b></font>',
+                           ParagraphStyle("hostrisk", fontName="Helvetica-Bold", fontSize=11,
+                                          textColor=risk_col, alignment=TA_CENTER, leading=16)))
+    elems.append(_spacer(1.6))
+    meta_rows = [
+        ["Generated on", datetime.now().strftime("%B %d, %Y  %H:%M UTC")],
+        ["Open findings", str(sum(counts.values()))],
+        ["Critical / High", f"{counts['critical']} / {counts['high']}"],
+        ["Medium / Low", f"{counts['medium']} / {counts['low']}"],
+        ["CVEs affecting it", str(len(data["cves"]))],
+        ["Attack chains through it", str(data["attack"].get("chains_total", 0))],
+    ]
+    mk = ParagraphStyle("mk", fontName="Helvetica-Bold", fontSize=8,
+                        textColor=colors.HexColor("#94a3b8"), alignment=TA_RIGHT)
+    mv = ParagraphStyle("mv", fontName="Helvetica", fontSize=8, textColor=colors.white)
+    mt = Table([[Paragraph(_e(k), mk), Paragraph(_e(v), mv)] for k, v in meta_rows],
+               colWidths=[4.5 * cm, 6 * cm], hAlign="CENTER")
+    mt.setStyle(TableStyle([
+        ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("LINEBELOW", (0, 0), (-1, -2), 0.3, colors.HexColor("#1e293b")),
+    ]))
+    elems.append(mt)
+    return elems
+
+
+def _build_host_summary(data: dict, styles: dict) -> list:
+    host, waf = data["host"], data.get("waf") or {}
+    if waf.get("status") == "yes":
+        waf_text = "Yes — " + (", ".join(waf.get("names") or []) or "detected")
+    elif waf.get("status") == "no":
+        waf_text = "No WAF detected" + (f" (CDN: {', '.join(waf['cdn'])})" if waf.get("cdn") else "")
+    else:
+        waf_text = "Not checked"
+    grade = host.get("grade")
+    rows = [
+        ("Type", str(host.get("kind", "")).title()),
+        ("Domain", host.get("domain") or "—"),
+        ("IP address(es)", ", ".join(host.get("ips") or []) or "—"),
+        ("HTTP status", str(host["http_status"]) if host.get("http_status") is not None else "—"),
+        ("WAF", waf_text),
+        ("Last scan grade", f"{grade} ({_fmt_day(host.get('graded_at'))})" if grade else "—"),
+        ("First seen", _fmt_day(host.get("first_seen"))),
+        ("Last seen", _fmt_day(host.get("last_seen"))),
+    ]
+    return [_section_header("ASSET SUMMARY", "🧭"), _spacer(0.2), _kv_table(rows), _spacer(0.3)]
+
+
+def _build_host_exposure(data: dict, styles: dict) -> list:
+    host = data["host"]
+    elems: list = [_section_header("WHAT THIS ASSET EXPOSES", "🌐"), _spacer(0.2)]
+
+    def table(title: str, rows: list[list], headers: list[str], widths: list[float], total: int) -> None:
+        elems.append(Paragraph(f"<b>{_e(title)}</b> ({total})", styles["body"]))
+        elems.append(_spacer(0.1))
+        elems.append(_asset_table(rows, headers, widths))
+        if total > len(rows):
+            elems.append(Paragraph(f"Showing {len(rows)} of {total}.", styles["small"]))
+        elems.append(_spacer(0.3))
+
+    techs = host.get("technologies") or []
+    if techs:
+        table("Technologies", [[Paragraph(_e(t.get("name", "")), styles["small"]),
+                                Paragraph(_e(t.get("version") or "—"), styles["small_mono"]),
+                                Paragraph(_e(t.get("category") or ""), styles["small"])]
+                               for t in techs[:HOST_LIST_CAP]],
+              ["Technology", "Version", "Category"], [6 * cm, 4 * cm, COL_W - 10 * cm], len(techs))
+    ports = host.get("open_ports") or []
+    if ports:
+        table("Open ports", [[Paragraph(str(p.get("port")), styles["small_mono"]),
+                              Paragraph(_e(p.get("service") or "—"), styles["small"]),
+                              Paragraph(_e(("flagged — " + str(p.get("severity"))) if p.get("risky") else ""), styles["small"])]
+                             for p in ports[:HOST_LIST_CAP]],
+              ["Port", "Service", "Note"], [2.5 * cm, 6 * cm, COL_W - 8.5 * cm], len(ports))
+    panels = host.get("admin_panels") or []
+    if panels:
+        table("Admin panels", [[Paragraph(_e(a.get("url", "")), styles["small_mono"]),
+                                Paragraph(_e(a.get("http_status") if a.get("http_status") is not None else "—"), styles["small"]),
+                                Paragraph(_e(a.get("severity") or ""), styles["small"])]
+                               for a in panels[:HOST_LIST_CAP]],
+              ["URL", "HTTP", "Severity"], [COL_W - 6 * cm, 2 * cm, 4 * cm], len(panels))
+    files = host.get("exposed_files") or []
+    if files:
+        table("Exposed files", [[Paragraph(_e(f.get("path", "")), styles["small_mono"]),
+                                 Paragraph(_e(f.get("risk") or ""), styles["small"]),
+                                 Paragraph(_e(f.get("description") or ""), styles["small"])]
+                                for f in files[:HOST_LIST_CAP]],
+              ["Path", "Risk", "Description"], [6 * cm, 2 * cm, COL_W - 8 * cm], len(files))
+    endpoints = host.get("endpoints") or []
+    if endpoints:
+        table("Endpoints discovered", [[Paragraph(_e(e.get("path", "")), styles["small_mono"]),
+                                        Paragraph(_e(e.get("source") or ""), styles["small"])]
+                                       for e in endpoints[:HOST_LIST_CAP]],
+              ["Path", "Source"], [COL_W - 6 * cm, 6 * cm], len(endpoints))
+    if not (techs or ports or panels or files or endpoints):
+        elems.append(Paragraph("No technologies, ports or paths are recorded for this asset yet.", styles["body"]))
+    return elems
+
+
+def _build_host_cves(cves: list[dict], styles: dict) -> list:
+    elems: list = [_section_header(f"CVEs AFFECTING THIS ASSET ({len(cves)})", "🛡"), _spacer(0.2)]
+    verdict = {"confirmed": "CONFIRMED by nuclei check", "not_confirmed": "Not confirmed (not proof of safety)",
+               "inconclusive": "Inconclusive"}
+    rows = []
+    for c in cves:
+        chk = c.get("check")
+        outcome = verdict.get(chk["status"], chk["status"]) + (" — outdated check" if chk.get("stale") else "") if chk else "Not checked"
+        flags = " · ".join(x for x in ("KEV" if c["kev"] else "", f"CVSS {c['cvss']}" if c.get("cvss") else "",
+                                       f"EPSS {c['epss']:.0%}" if c.get("epss") is not None else "") if x)
+        rows.append([
+            Paragraph(f"<b>{_e(c['cve_id'])}</b><br/>{_e(flags)}", styles["small"]),
+            Paragraph(_e(c.get("title") or ""), styles["small"]),
+            Paragraph(_e(f"{c['tech']} {c.get('version') or ''}".strip()), styles["small"]),
+            Paragraph(_e(("Affected" if c["status"] == "affected" else "To verify") + " · " + outcome), styles["small"]),
+        ])
+    elems.append(_asset_table(rows, ["CVE", "Title", "Detected as", "Status"],
+                              [3.2 * cm, COL_W - 11.7 * cm, 3.5 * cm, 5 * cm]))
+    elems.append(_spacer(0.3))
+    return elems
+
+
+def _build_host_findings(findings: list[dict], styles: dict) -> list:
+    total = len(findings)
+    elems: list = [_section_header(f"OPEN FINDINGS ({total})", "🚨"), _spacer(0.2)]
+    shown = findings[:HOST_FINDINGS_CAP]
+    elems.append(_findings_table(shown, styles))
+    if total > len(shown):
+        elems.append(Paragraph(f"Showing the {len(shown)} highest-risk of {total} open findings.", styles["small"]))
+    elems.append(_spacer(0.3))
+    return elems
+
+
+def _build_host_history(data: dict, styles: dict) -> list:
+    elems: list = []
+    history = data.get("history") or []
+    if history:
+        elems.append(_section_header("RECENT CHANGES", "🕘"))
+        elems.append(_spacer(0.2))
+        rows = [[Paragraph(_fmt_day(h.get("changed_at")), styles["small_mono"]),
+                 Paragraph(_e(f"{h.get('asset_type', '')}: {h.get('asset_value', '')}"), styles["small"]),
+                 Paragraph(_e(h.get("field", "")), styles["small"]),
+                 Paragraph(_e(f"{h.get('old')!s} → {h.get('new')!s}"[:160]), styles["small"])]
+                for h in history]
+        elems.append(_asset_table(rows, ["Date", "Asset", "Field", "Change"],
+                                  [2.2 * cm, 5 * cm, 3 * cm, COL_W - 10.2 * cm]))
+        elems.append(_spacer(0.3))
+    scans = data.get("recent_scans") or []
+    if scans:
+        elems.append(_section_header("RECENT SCANS OF ITS DOMAIN", "🔁"))
+        elems.append(_spacer(0.2))
+        rows = [[Paragraph(_fmt_day(sc.get("completed_at")), styles["small_mono"]),
+                 Paragraph(_e(sc.get("grade") or "—"), styles["small"])] for sc in scans]
+        elems.append(_asset_table(rows, ["Completed", "Grade"], [4 * cm, COL_W - 4 * cm]))
+    return elems
+
+
+def generate_host_pdf(data: dict) -> bytes:
+    """PDF report of one asset. `data`: main._host_report_data()."""
+    buf = io.BytesIO()
+    styles = _build_styles()
+    host_name = data["host"]["value"]
+    doc = BaseDocTemplate(
+        buf, pagesize=A4, leftMargin=MARGIN_L, rightMargin=MARGIN_R,
+        topMargin=MARGIN_T + 30, bottomMargin=MARGIN_B + 22,
+        title=f"Asset Security Report — {host_name}", author="Sauron ASM",
+        subject="Asset report",
+    )
+    doc._report_domain = host_name
+    doc.addPageTemplates([
+        PageTemplate(id="cover", frames=[Frame(0, 0, PAGE_W, PAGE_H, id="cover")], onPage=_cover_page_bg),
+        PageTemplate(id="content", frames=[Frame(MARGIN_L, MARGIN_B + 22, COL_W,
+                                                 PAGE_H - MARGIN_T - MARGIN_B - 52, id="content")],
+                     onPage=_content_page_bg),
+    ])
+    story: list = []
+    story.extend(_build_host_cover(data, styles))
+    story.append(NextPageTemplate("content"))
+    story.append(PageBreak())
+    _safe_extend(story, "host_summary", _build_host_summary, data, styles)
+    _safe_extend(story, "host_exposure", _build_host_exposure, data, styles)
+    if data.get("cves"):
+        _safe_extend(story, "host_cves", _build_host_cves, data["cves"], styles)
+    attack = data.get("attack") or {}
+    if attack.get("chains") or attack.get("matrix"):
+        _safe_extend(story, "host_attack", _build_company_attack, attack, styles)
+    if data.get("findings"):
+        story.append(PageBreak())
+        _safe_extend(story, "host_findings", _build_host_findings, data["findings"], styles)
+    _safe_extend(story, "host_history", _build_host_history, data, styles)
     doc.build(story)
     return buf.getvalue()

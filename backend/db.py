@@ -195,11 +195,11 @@ class VulnAlert(Model):
     dismissed = fields.BooleanField(default=False)
     # Read-only verification (modules/vuln_verify): a nuclei template that a
     # person approves before it touches any host.
-    check_status = fields.CharField(max_length=16, default="none")  # none|pending|approved|rejected|unavailable
+    check_status = fields.CharField(max_length=16, default="none")  # none|pending|approved|rejected|unavailable|manual
     check_source = fields.CharField(max_length=16, null=True)        # official|ai
     check_template = fields.TextField(default="")
     check_hash = fields.CharField(max_length=64, null=True)          # sha256 of check_template
-    check_note = fields.TextField(default="")                        # why there is none
+    check_note = fields.TextField(default="")                        # validation or availability details
     check_by = fields.CharField(max_length=255, null=True)           # who approved
     check_at = fields.DatetimeField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)

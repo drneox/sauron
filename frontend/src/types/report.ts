@@ -996,7 +996,7 @@ export interface VulnHost {
 }
 
 export interface VulnCheck {
-  status: 'none' | 'pending' | 'approved' | 'rejected' | 'unavailable'
+  status: 'none' | 'pending' | 'approved' | 'rejected' | 'unavailable' | 'manual'
   source: 'official' | 'ai' | null
   note: string
   template: string
@@ -1046,6 +1046,7 @@ export interface AppSettings {
   vuln_verify_auto?: boolean
   intelx_enabled?: boolean
   intelx_max_emails?: number
+  breach_sources?: Record<string, boolean>
   chain_eval_enabled?: boolean
   chain_eval_max_targets?: number
   chain_eval_fuzz?: boolean
@@ -1070,6 +1071,7 @@ export interface AppSettings {
   notify: { configured: boolean }
   leakcheck: { configured: boolean }
   intelx?: { configured: boolean }
+  breach_providers?: Record<string, { needs_key: boolean; configured: boolean }>
 }
 
 // Scan diff vs previous scan of the same domain
