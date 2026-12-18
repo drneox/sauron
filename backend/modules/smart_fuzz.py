@@ -66,6 +66,11 @@ _PROBE_TIMEOUT = 8.0
 # we stop early: the WAF is answering everything and results would be garbage.
 _WALL_CHECK_MIN_PROBES = 40
 _WALL_SUPPRESS_RATIO = 0.9
+# A host that stops answering turns every probe into an 8 s timeout: 2,000
+# probes over 12 workers is ~22 minutes of waiting for nothing. Cut instead.
+_ERROR_CHECK_MIN_PROBES = 30
+_ERROR_RATIO = 0.5          # this share of the probes so far failed ...
+_ERROR_STREAK = 20          # ... or this many failed in a row
 
 # ── Wordlist selection ────────────────────────────────────────────────────────
 
@@ -282,9 +287,11 @@ async def _probe_path(
             resp = await afetch(url, client=client, allow_redirects=False)
         except Exception as e:
             stats["errors"] += 1
+            stats["error_streak"] += 1
             logger.debug(f"[smart_fuzz] {url}: {e}")
             return None
         stats["requests"] += 1
+        stats["error_streak"] = 0
 
         code = resp.status_code
         body = resp.content
@@ -397,6 +404,62 @@ def _make_hit(path, url, status, size, severity, directed, evidence) -> dict:
     }
 
 
+async def _probe_all(
+    client: httpx.AsyncClient,
+    base_url: str,
+    probes: list[tuple[str, bool]],
+    max_requests: int,
+    min_delay: float,
+    baseline: dict,
+    stats: dict,
+    domain: str,
+) -> tuple[bool, bool, list[dict]]:
+    """Probe with a fixed pool of workers that each take the next path as soon
+    as they are free. (Batches with a barrier made every batch as slow as its
+    slowest probe: one 8 s timeout per batch of 48 was minutes of waiting.)
+    Returns (waf_blocked, unreachable, hits). The run stops early on a 403 or
+    redirect wall, or when the host stops answering."""
+    found: list[dict] = []
+    state: dict[str, Any] = {"next": 0, "done": 0, "cut": None}
+    semaphore = asyncio.Semaphore(_CONCURRENCY)
+
+    def verdict() -> str | None:
+        done = state["done"]
+        if stats["error_streak"] >= _ERROR_STREAK or (
+                done >= _ERROR_CHECK_MIN_PROBES and stats["errors"] / done >= _ERROR_RATIO):
+            return "unreachable"
+        if done >= _WALL_CHECK_MIN_PROBES:
+            # 403 wall: the WAF answers everything, so the rest would be garbage.
+            # Redirect wall: everything bounces to one target (a global login gate).
+            if stats["wall_403"] / done >= _WALL_SUPPRESS_RATIO:
+                return "403 wall"
+            if stats["wall_redirect"] / done >= _WALL_SUPPRESS_RATIO:
+                return "redirect wall"
+        return None
+
+    async def worker() -> None:
+        while state["cut"] is None:
+            i = state["next"]
+            # Attempts, not just answers: a failed probe spends budget too.
+            if i >= len(probes) or stats["requests"] + stats["errors"] >= max_requests:
+                return
+            state["next"] = i + 1
+            path, directed = probes[i]
+            hit = await _probe_path(client, base_url, path, _base_severity(path), directed,
+                                    semaphore, baseline, min_delay, stats)
+            state["done"] += 1
+            if hit is not None:
+                found.append(hit)
+            if state["cut"] is None:
+                state["cut"] = verdict()
+
+    await asyncio.gather(*(worker() for _ in range(_CONCURRENCY)))
+    cut = state["cut"]
+    if cut:
+        logger.info(f"[smart_fuzz] {domain}: {cut} after {state['done']} probes — cutting early")
+    return cut in ("403 wall", "redirect wall"), cut == "unreachable", found
+
+
 async def _run_async(
     domain: str,
     probes: list[tuple[str, bool]],   # (path, directed) already deduped, ordered
@@ -406,7 +469,7 @@ async def _run_async(
 ) -> dict[str, Any]:
     base_url = f"https://{domain}"
     limits = httpx.Limits(max_connections=25, max_keepalive_connections=10)
-    stats = {"requests": 0, "errors": 0, "waf_pages": 0, "wall_403": 0, "wall_redirect": 0}
+    stats = {"requests": 0, "errors": 0, "error_streak": 0, "waf_pages": 0, "wall_403": 0, "wall_redirect": 0}
     async with make_async_client(
         timeout=httpx.Timeout(_PROBE_TIMEOUT),
         headers={"User-Agent": user_agent()},
@@ -428,38 +491,12 @@ async def _run_async(
 
         waf_blocked = bool(baseline["waf_blocked"])
         found: list[dict] = []
+        unreachable = False
         if waf_blocked:
             logger.info(f"[smart_fuzz] {domain}: WAF block page on baseline — cutting early")
         else:
-            semaphore = asyncio.Semaphore(_CONCURRENCY)
-            done = 0
-            for chunk_start in range(0, len(probes), _CONCURRENCY * 4):
-                if stats["requests"] >= max_requests:
-                    break
-                chunk = probes[chunk_start: chunk_start + _CONCURRENCY * 4]
-                results = await asyncio.gather(*[
-                    _probe_path(client, base_url, p, _base_severity(p), d,
-                                semaphore, baseline, min_delay, stats)
-                    for p, d in chunk
-                ])
-                found.extend(r for r in results if r is not None)
-                done += len(chunk)
-                # 403-wall early cut: nearly everything suppressed by the wall
-                if done >= _WALL_CHECK_MIN_PROBES and stats["wall_403"] / done >= _WALL_SUPPRESS_RATIO:
-                    waf_blocked = True
-                    logger.info(
-                        f"[smart_fuzz] {domain}: 403 wall after {done} probes — cutting early"
-                    )
-                    break
-                # Redirect-wall early cut: everything unauthenticated bounces to
-                # the same target (e.g. a global login gate) — no point burning
-                # the rest of the budget on probes that can never resolve.
-                if done >= _WALL_CHECK_MIN_PROBES and stats["wall_redirect"] / done >= _WALL_SUPPRESS_RATIO:
-                    waf_blocked = True
-                    logger.info(
-                        f"[smart_fuzz] {domain}: redirect wall after {done} probes — cutting early"
-                    )
-                    break
+            waf_blocked, unreachable, found = await _probe_all(
+                client, base_url, probes, max_requests, min_delay, baseline, stats, domain)
 
     # Same-run wall check: several sensitive-looking paths answering 401/403 with a
     # byte-identical body is a WAF/catch-all blocking by pattern (the random-path
@@ -490,6 +527,11 @@ async def _run_async(
             "[INFO] WAF blocking fuzzing (block page or uniform 403 wall) — "
             "path discovery cut short; results are a lower bound"
         )
+    if unreachable:
+        findings.append(
+            f"[INFO] Target stopped answering reliably ({stats['errors']} of {stats['requests'] + stats['errors']} "
+            "probes failed) — path discovery cut short; results are a lower bound"
+        )
     if suppressed_count:
         findings.append(
             f"[INFO] Suppressed {suppressed_count} sensitive-path 401/403 hit(s) sharing an "
@@ -509,6 +551,8 @@ async def _run_async(
         "requests_made": stats["requests"],
         "paths_found": found,
         "waf_blocked": waf_blocked,
+        "unreachable": unreachable,
+        "probe_errors": stats["errors"],
         "risk": risk,
         "findings": findings,
     }

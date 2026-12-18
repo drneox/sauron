@@ -21,6 +21,7 @@ import LoginView from './components/LoginView'
 import UsersView from './components/UsersView'
 import SettingsView from './components/SettingsView'
 import AuditView from './components/AuditView'
+import ChangePasswordModal from './components/ChangePasswordModal'
 import ErrorBoundary from './components/ErrorBoundary'
 import axios from 'axios'
 import clsx from 'clsx'
@@ -29,6 +30,7 @@ import {
   Building2,
   ChevronDown,
   History,
+  KeyRound,
   Languages,
   LayoutDashboard,
   LogOut,
@@ -301,6 +303,8 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false)
   const [scanMenuOpen, setScanMenuOpen] = useState(false)
   const [userMenuOpen, setUserMenuOpen] = useState(false)
+  const [passwordOpen, setPasswordOpen] = useState(false)
+  const [passwordDone, setPasswordDone] = useState(false)
 
   // The header's backdrop-blur makes it the containing block for `fixed`
   // descendants, so a full-screen click-catcher inside it only covers the
@@ -358,6 +362,14 @@ export default function App() {
   const handleLogin = (resp: LoginResponse) => {
     setToken(resp.token)
     setUser(resp.user)
+  }
+
+  const handlePasswordChanged = (resp: LoginResponse) => {
+    setToken(resp.token)            // every old session was revoked server-side
+    setUser(resp.user)
+    setPasswordOpen(false)
+    setPasswordDone(true)
+    window.setTimeout(() => setPasswordDone(false), 4000)
   }
 
   const handleLogout = async () => {
@@ -506,6 +518,15 @@ export default function App() {
                       {item.label}
                     </button>
                   ))}
+                  {user.id !== 0 && (   // id 0 is the local dev identity: it has no password
+                    <button
+                      onClick={() => { setUserMenuOpen(false); setPasswordOpen(true) }}
+                      className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-left text-sm text-dark-200 hover:bg-cyber-50 transition-colors duration-150"
+                    >
+                      <KeyRound className="w-4 h-4 text-cyber-600" />
+                      {t('account.password.menu')}
+                    </button>
+                  )}
                   <button
                     onClick={() => i18n.changeLanguage(i18n.language === 'es' ? 'en' : 'es')}
                     className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-left text-sm text-dark-200 hover:bg-cyber-50 transition-colors duration-150"
@@ -528,6 +549,13 @@ export default function App() {
           </div>
         </nav>
       </header>
+
+      {passwordOpen && <ChangePasswordModal onClose={() => setPasswordOpen(false)} onChanged={handlePasswordChanged} />}
+      {passwordDone && (
+        <div role="status" className="fixed bottom-4 right-4 z-50 card px-4 py-2.5 text-sm text-emerald-700 border-emerald-200 bg-emerald-50 shadow-lg">
+          {t('account.password.done')}
+        </div>
+      )}
 
       {/* Content */}
       <main className="max-w-7xl mx-auto px-4 py-8">

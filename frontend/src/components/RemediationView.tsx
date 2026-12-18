@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
@@ -195,9 +195,11 @@ function EvidenceValue({ value }: { value: string | number | string[] }) {
   if (!Array.isArray(value)) return <>{value}</>
   const shown = expanded ? value : value.slice(0, 8)
   const hidden = value.length - shown.length
+  // Long entries (a secret with its file and line) read as lines, short ones inline.
+  const asLines = value.some((v) => v.length > 40)
   return (
     <span>
-      {shown.join(', ')}
+      {asLines ? shown.map((v, i) => <span key={i} className="block">{v}</span>) : shown.join(', ')}
       {hidden > 0 && (
         <button
           type="button"
@@ -235,6 +237,9 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
   const { t } = useTranslation()
   const [searchParams, setSearchParams] = useSearchParams()
   const hostFilter = searchParams.get('host') ?? ''
+  // ?finding=ID (from the ATT&CK view): open that finding, whatever its status or page
+  const focusId = Number(searchParams.get('finding')) || null
+  const focusedRef = useRef<number | null>(null)
   const [data, setData] = useState<RemediationsResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -318,6 +323,18 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     return acc
   }, {})
   const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+
+  useEffect(() => {
+    if (!focusId || focusedRef.current === focusId || rows.length === 0) return
+    const index = rows.findIndex((r) => r.id === focusId)
+    if (index < 0) return
+    focusedRef.current = focusId
+    // Clear every filter so the finding is in the list, then land on its page.
+    setFilter('all'); setCategoryFilter('all'); setSuggestedOnly(false)
+    setPage(Math.floor(index / PAGE_SIZE) + 1)
+    setExpanded(focusId)
+    window.setTimeout(() => document.getElementById(`finding-${focusId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 150)
+  }, [focusId, rows])
 
   const updateStatus = async (row: Row, status: 'accepted' | 'false_positive' | 'fixed' | 'open') => {
     const plainText = splitAgentTool(row.module, row.text).text.slice(0, 120)
@@ -551,8 +568,9 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                   return (
                   <Fragment key={row.id}>
                     <tr
+                      id={`finding-${row.id}`}
                       onClick={() => setExpanded(expanded === row.id ? null : row.id)}
-                      className="hover:bg-dark-900/40 cursor-pointer transition-colors duration-100"
+                      className={clsx('hover:bg-dark-900/40 cursor-pointer transition-colors duration-100', row.id === focusId && 'bg-cyber-50/60')}
                     >
                       <td className="px-2 py-2 text-dark-500">
                         {expanded === row.id ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
