@@ -11,13 +11,16 @@ logger = logging.getLogger(__name__)
 
 TIMEOUT = 10
 
-# (name, category, header_signatures, body_signatures, status_codes)
+# Per vendor: response headers (None = presence is enough), body markers,
+# cookie-name markers (matched against Set-Cookie — a cookie is never in the
+# body), and the status codes of its block page.
 WAF_SIGNATURES: list[dict] = [
     {
         "name": "Cloudflare",
         "category": "CDN/WAF",
         "headers": {"server": ["cloudflare"], "cf-ray": None, "cf-cache-status": None},
         "body": ["cloudflare", "__cf_bm", "cf_clearance"],
+        "cookies": ["__cf_bm", "cf_clearance", "__cfduid"],
         "status_on_block": [403, 429, 503],
     },
     {
@@ -32,13 +35,17 @@ WAF_SIGNATURES: list[dict] = [
         "category": "CDN/WAF",
         "headers": {"x-akamai-transformed": None, "x-check-cacheable": None, "server": ["akamaighost", "akamai"]},
         "body": ["akamai", "reference #"],
+        "cookies": ["ak_bmsc", "_abck"],
         "status_on_block": [403],
     },
     {
         "name": "Imperva / Incapsula",
         "category": "WAF",
-        "headers": {"x-iinfo": None, "x-cdn": ["incapsula"]},
-        "body": ["incapsula incident", "incap_ses"],
+        "headers": {"x-iinfo": None, "x-cdn": ["incapsula", "imperva"]},
+        "body": ["incapsula incident", "incap_ses", "_incapsula_resource"],
+        # What Imperva sets on practically every protected site; the technology
+        # fingerprint reads these too, so the two modules now agree.
+        "cookies": ["incap_ses_", "visid_incap_", "nlbi_", "___utmvc", "reese84"],
         "status_on_block": [403],
     },
     {
@@ -52,6 +59,7 @@ WAF_SIGNATURES: list[dict] = [
         "name": "Sucuri",
         "category": "WAF",
         "headers": {"x-sucuri-id": None, "server": ["sucuri/cloudproxy"]},
+        "cookies": ["sucuri_cloudproxy_"],
         "body": ["sucuri website firewall", "access denied - sucuri"],
         "status_on_block": [403],
     },
@@ -66,6 +74,7 @@ WAF_SIGNATURES: list[dict] = [
         "name": "F5 BIG-IP ASM",
         "category": "WAF",
         "headers": {"x-wa-info": None, "server": ["bigip"]},
+        "cookies": ["bigipserver"],
         "body": ["the requested url was rejected", "f5 networks"],
         "status_on_block": [403],
     },
@@ -111,6 +120,7 @@ def _check_waf(headers: dict, body: str, status_code: int) -> list[dict]:
     detected = []
     headers_lower = {k.lower(): v.lower() for k, v in headers.items()}
     body_lower = body[:5000].lower()
+    cookies_lower = headers_lower.get("set-cookie", "")
 
     for sig in WAF_SIGNATURES:
         score = 0
@@ -132,8 +142,14 @@ def _check_waf(headers: dict, body: str, status_code: int) -> list[dict]:
                 score += 2
                 matched.append(f"body:{body_str[:30]}")
 
+        for cookie in sig.get("cookies", []):
+            if cookie in cookies_lower:
+                score += 3
+                matched.append(f"cookie:{cookie}")
+
         if score >= 2:
-            detected.append({"name": sig["name"], "category": sig["category"], "confidence": min(100, score * 20), "signals": matched})
+            detected.append({"name": sig["name"], "category": sig["category"], "confidence": min(100, score * 20),
+                             "signals": matched, "source": "waf_probe"})
 
     return detected
 
@@ -199,3 +215,70 @@ def run(domain: str) -> dict[str, Any]:
         "risk": risk,
         "findings": findings,
     }
+
+
+# Technology names (lowercase, as the technology fingerprint and httpx's
+# Wappalyzer detection report them) that are a WAF or a CDN. When the
+# fingerprint names one of these, the host is protected as far as Sauron is
+# concerned, whatever the WAF probe itself managed to see.
+TECH_VENDORS: dict[str, tuple[str, str]] = {
+    "imperva": ("Imperva / Incapsula", "WAF"),
+    "incapsula": ("Imperva / Incapsula", "WAF"),
+    "cloudflare": ("Cloudflare", "CDN/WAF"),
+    "akamai": ("Akamai", "CDN/WAF"),
+    "sucuri": ("Sucuri", "WAF"),
+    "f5 big-ip": ("F5 BIG-IP ASM", "WAF"),
+    "big-ip": ("F5 BIG-IP ASM", "WAF"),
+    "aws waf": ("AWS WAF", "WAF"),
+    "azure front door": ("Azure Front Door", "CDN/WAF"),
+    "barracuda": ("Barracuda WAF", "WAF"),
+    "wallarm": ("Wallarm", "WAF"),
+    "radware": ("Radware", "WAF"),
+    "aws cloudfront": ("AWS CloudFront", "CDN"),
+    "amazon cloudfront": ("AWS CloudFront", "CDN"),
+    "cloudfront": ("AWS CloudFront", "CDN"),
+    "fastly": ("Fastly", "CDN"),
+}
+NO_WAF_FINDING = "No WAF or CDN detected"
+
+
+def reconcile_with_tech(results: dict) -> None:
+    """Fold the technology fingerprint into the WAF verdict, in place, once
+    both modules have run. The two look at different things (the WAF probe at
+    headers, cookies and a block page; the fingerprint at everything Wappalyzer
+    knows), so a vendor named by the fingerprint that the probe missed used to
+    leave a host reported as unprotected while its own technologies listed the
+    WAF. Never raises: a malformed result leaves the verdict as it was."""
+    try:
+        waf, tech = results.get("waf"), results.get("tech")
+        if not isinstance(waf, dict) or waf.get("status") != "ok" or not isinstance(tech, dict):
+            return
+        detected = waf.setdefault("detected", [])
+        if not isinstance(detected, list):
+            return
+        known = {d.get("name") for d in detected}
+        added = []
+        for name in tech.get("technologies") or []:
+            vendor = TECH_VENDORS.get(str(name).strip().lower())
+            if vendor and vendor[0] not in known:
+                known.add(vendor[0])
+                entry = {"name": vendor[0], "category": vendor[1], "confidence": 60,
+                         "signals": [f"technology:{name}"], "source": "technology_fingerprint"}
+                detected.append(entry)
+                added.append(entry)
+        if not added:
+            return
+        waf_found = [d for d in detected if d["category"] in ("WAF", "CDN/WAF")]
+        cdn_found = [d for d in detected if d["category"] == "CDN"]
+        waf["waf_found"], waf["cdn_found"] = bool(waf_found), bool(cdn_found)
+        waf["waf_names"] = [d["name"] for d in waf_found]
+        waf["cdn_names"] = [d["name"] for d in cdn_found]
+        # The verdict changed, so the findings written for the old one go
+        findings = [f for f in (waf.get("findings") or []) if not f.startswith(NO_WAF_FINDING)]
+        for d in added:
+            if d["category"] in ("WAF", "CDN/WAF"):
+                findings.append(f"WAF detected: {d['name']} (technology fingerprint)")
+        waf["findings"] = findings
+        waf["risk"] = "low"
+    except Exception:
+        logger.warning("WAF/technology reconciliation failed", exc_info=True)

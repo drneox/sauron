@@ -919,6 +919,10 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
         logger.info(f"[{scan_id}] Stop requested — halting before the summary")
         raise _ScanStopped()
 
+    # The technology fingerprint also knows WAFs and CDNs: a vendor it names
+    # that the WAF probe missed must not leave the host reported as unprotected.
+    waf_detect.reconcile_with_tech(results)
+
     # Aggregate summary — each step degrades independently instead of killing the scan
     all_findings = []
     for mod_name, mod_result in results.items():
@@ -5183,9 +5187,16 @@ WAF_RESULT_CHUNK = 25           # scan results (big JSON) held in memory at once
 def _waf_verdict(waf: dict, started) -> dict | None:
     if waf.get("status") != "ok":
         return None
+    # Where the verdict came from: the WAF probe itself, the technology
+    # fingerprint, or both. Results saved before the fingerprint was folded in
+    # have no `source` on their detections and were all the probe's.
+    sources = {d.get("source") or "waf_probe" for d in (waf.get("detected") or [])
+               if isinstance(d, dict) and d.get("category") in ("WAF", "CDN/WAF", "CDN")}
+    source = None if not sources else ("both" if len(sources) > 1 else next(iter(sources)))
     return {"status": "yes" if waf.get("waf_found") else "no",
             "names": list(waf.get("waf_names") or [])[:4],
             "cdn": list(waf.get("cdn_names") or [])[:4],
+            "source": source,
             "at": started.isoformat() if started else None}
 
 
@@ -5199,7 +5210,7 @@ async def _waf_states(hosts) -> dict[str, dict]:
     domain scans without a target. Scan results are large, so the scans are
     picked from light columns first and only the chosen ones are read, in chunks."""
     wanted = {h.strip().lower() for h in hosts if h}
-    out = {h: {"status": "unchecked", "names": [], "cdn": [], "at": None} for h in wanted}
+    out = {h: {"status": "unchecked", "names": [], "cdn": [], "source": None, "at": None} for h in wanted}
     if not wanted:
         return out
     by_host: dict[str, list[tuple[Any, str]]] = {}
@@ -5473,7 +5484,7 @@ def audit_export(dataset: str):
 HOSTS_CSV_COLUMNS = [
     "company_id", "company_name", "domain", "subdomain", "host", "ip", "kind", "hosts_on_ip",
     "open_ports", "risky_ports",
-    "technologies", "waf", "waf_names", "cdn", "waf_checked_at", "last_scan",
+    "technologies", "waf", "waf_names", "waf_source", "cdn", "waf_checked_at", "last_scan",
     "risk", "grade", "open_findings", "critical", "high", "medium", "low",
     "cves", "kev_cves", "admin_panels", "admin_paths", "exposed_files", "exposed_paths", "endpoints",
     "first_seen", "last_seen", "is_new", "first_of_host", "first_of_ip",
@@ -5585,6 +5596,7 @@ def _host_ip_row(company: Company, h: dict | None, ip: str, ip_facts: dict, find
             for t in h.get("technologies") or []),
         "waf": waf["status"],
         "waf_names": ";".join(waf["names"]),
+        "waf_source": waf.get("source") or "",
         "cdn": ";".join(waf["cdn"]),
         "waf_checked_at": (waf["at"] or "")[:10],
         "last_scan": last_scan,
