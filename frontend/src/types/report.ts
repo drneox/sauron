@@ -1054,7 +1054,9 @@ export interface AppSettings {
   fanout_enabled?: boolean
   fanout_max_targets?: number
   fanout_scope?: 'new' | 'changed' | 'new_or_changed' | 'all_alive'
+  fanout_ips_with_host?: boolean
   ai_domain_suggestions?: boolean
+  mobile_apps_by_name?: boolean
   constellation_enabled?: boolean
   triage_enabled?: boolean
   learned_auto_approve?: boolean

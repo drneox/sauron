@@ -232,6 +232,7 @@ export default function SettingsView() {
     chain_eval_fuzz?: boolean
     chain_eval_scope?: 'new' | 'all'
     ai_domain_suggestions?: boolean
+    mobile_apps_by_name?: boolean
     triage_enabled?: boolean
     learned_auto_approve?: boolean
     constellation_enabled?: boolean
@@ -253,6 +254,7 @@ export default function SettingsView() {
     fanout_enabled?: boolean
     fanout_max_targets?: number
     fanout_scope?: 'new' | 'changed' | 'new_or_changed' | 'all_alive'
+    fanout_ips_with_host?: boolean
   }) => {
     if (!settings) return
     const prev = settings
@@ -578,6 +580,16 @@ export default function SettingsView() {
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <Switch
+                  checked={settings.mobile_apps_by_name ?? true}
+                  onChange={(next) => saveChainEval({ mobile_apps_by_name: next })}
+                />
+                <div>
+                  <span className="text-sm text-dark-200">{t('settings.mobileAppsByNameToggle')}</span>
+                  <p className="text-xs text-dark-500 leading-relaxed">{t('settings.mobileAppsByNameDesc')}</p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <Switch
                   checked={settings.triage_enabled ?? false}
                   onChange={(next) => saveChainEval({ triage_enabled: next })}
                 />
@@ -661,6 +673,14 @@ export default function SettingsView() {
                 </select>
                 <span className="text-xs text-dark-500">{t('settings.fanoutScopeHint')}</span>
               </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <Switch
+                  checked={settings.fanout_ips_with_host ?? false}
+                  onChange={(next) => saveFanout({ fanout_ips_with_host: next })}
+                />
+                <span className="text-sm text-dark-200">{t('settings.fanoutIpsWithHost')}</span>
+              </div>
+              <p className="text-xs text-dark-500 leading-relaxed">{t('settings.fanoutIpsWithHostDesc')}</p>
             </div>
           </SectionCard>
 

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import axios from 'axios'
+import { detailText } from './ImportAssetsModal'
 import clsx from 'clsx'
 import {
   Bot,
@@ -33,8 +34,10 @@ const MODULE_CHOICES = Object.keys(MODULE_LABELS).filter(
   (m) => m !== 'agent' && m !== 'subdomain_eval',
 )
 
-function validateTarget(v: string): string | null {
+function validateTarget(v: string, allowIp = false): string | null {
   const clean = v.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0]
+  // An IP can only be the target of an asset scan; the server checks it is public
+  if (allowIp && /^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) return clean
   const re = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/
   return re.test(clean) ? clean : null
 }
@@ -85,7 +88,7 @@ export default function NewScanView() {
   }
 
   const launch = async () => {
-    const clean = validateTarget(target)
+    const clean = validateTarget(target, profile === 'host')
     if (!clean) { setError(t('newScan.invalidTarget')); return }
     if (profile === 'module' && pickedModules.length === 0) { setError(t('newScan.pickModules')); return }
     setError('')
@@ -104,8 +107,7 @@ export default function NewScanView() {
       const { data } = await axios.post('/api/scan', payload)
       navigate(profile === 'full' && agentMode ? `/agent/${data.scan_id}` : `/scanning/${data.scan_id}`)
     } catch (err: unknown) {
-      const msg = axios.isAxiosError(err) ? err.response?.data?.detail || err.message : String(err)
-      setError(t('newScan.launchError', { msg }))
+      setError(t('newScan.launchError', { msg: detailText(err, String(err)) }))
       setLaunching(false)
     }
   }

@@ -3,6 +3,27 @@ import unittest
 from modules import nuclei_integration, tech_fingerprint as tf
 
 
+class ServerHeaderTests(unittest.TestCase):
+    def detected(self, server):
+        import re
+        return {t for t, src, pat in tf.TECH_PATTERNS if src == "server" and re.search(pat, server.lower(), re.I)}
+
+    def test_microsoft_httpapi_is_identified_with_its_version(self):
+        self.assertEqual(self.detected("Microsoft-HTTPAPI/2.0"), {"Microsoft HTTPAPI"})
+        self.assertEqual(tf.extract_versions({"server": "microsoft-httpapi/2.0"}, ""), {"Microsoft HTTPAPI": "2.0"})
+
+    def test_it_is_not_mistaken_for_iis_nor_the_other_way_round(self):
+        self.assertNotIn("IIS", self.detected("Microsoft-HTTPAPI/2.0"))
+        self.assertEqual(self.detected("Microsoft-IIS/10.0"), {"IIS"})
+
+    def test_wappalyzer_name_maps_to_the_same_technology(self):
+        self.assertEqual(tf.HTTPX_ALIASES["microsoft httpapi"], "Microsoft HTTPAPI")
+
+    def test_it_is_filed_as_a_server(self):
+        import main
+        self.assertEqual(main._tech_category("Microsoft HTTPAPI"), "server")
+
+
 class VersionExtractionTests(unittest.TestCase):
     def test_server_and_powered_by_versions(self):
         v = tf.extract_versions({"server": "nginx/1.18.0 (ubuntu)", "x-powered-by": "php/7.4.3"}, "")
