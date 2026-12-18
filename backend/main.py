@@ -9,6 +9,7 @@ import httpx
 import csv
 import hashlib
 import ipaddress
+import asset_import
 import io
 import json
 import logging
@@ -3431,21 +3432,14 @@ async def list_companies():
     return out
 
 
-@app.post("/api/companies/{company_id}/domains")
-async def create_domain(company_id: int, request: DomainCreateRequest,
-                        user=Depends(require_role("operator", "admin"))):
-    company = await Company.get_or_none(id=company_id)
-    if company is None:
-        raise HTTPException(status_code=404, detail="Company not found")
-    existing = await Domain.get_or_none(company_id=company.id, domain=request.domain)
-    if existing is not None:
-        raise HTTPException(status_code=409, detail="Domain already registered for this company")
+async def _register_company_domain(company: Company, domain: str) -> Domain:
+    """Adds `domain` to `company` with the default recurrence from settings."""
     # Adopts an orphan row (a prior no-company quick scan) instead of creating
     # a second Domain for the same string — two rows for "example.com" used to
     # split its scan/asset history in two, with the orphan half invisible in
     # every company view (Remediation, the report, the PDF) since they all
     # query by company_id.
-    dom = await _get_or_create_domain(company.id, request.domain)
+    dom = await _get_or_create_domain(company.id, domain)
     adopted = await Schedule.filter(domain_id=dom.id).exists()
 
     # New domains inherit the default recurrence from settings so the whole
@@ -3470,9 +3464,141 @@ async def create_domain(company_id: int, request: DomainCreateRequest,
     logger.info(f"Domain {dom.domain} added to company {company.id}"
                 + ("" if adopted else f" with default schedule every {interval}h"
                    f" (agent_mode={settings['agent_mode_default']}, discovery={discover_on} every {discover_interval}h)"))
+    return dom
+
+
+@app.post("/api/companies/{company_id}/domains")
+async def create_domain(company_id: int, request: DomainCreateRequest,
+                        user=Depends(require_role("operator", "admin"))):
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    existing = await Domain.get_or_none(company_id=company.id, domain=request.domain)
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="Domain already registered for this company")
+    dom = await _register_company_domain(company, request.domain)
     await audit_log.record("domain.create", user, target=f"domain:{dom.domain}",
                            detail={"company": company.name})
     return {"id": dom.id, "company_id": company.id, "domain": dom.domain, "created_at": dom.created_at}
+
+
+class IpCreateRequest(BaseModel):
+    ip: str
+
+    @field_validator("ip")
+    @classmethod
+    def validate_ip(cls, v: str) -> str:
+        ip = _public_ipv4(v)
+        if ip is None:
+            raise ValueError("Only public IPv4 addresses can be added")
+        return ip
+
+
+async def _company_parent_domain(company_id: int) -> Domain | None:
+    """The domain an IP added by hand hangs from: assets belong to a domain, and
+    a company's oldest one is as good a container as any."""
+    return await Domain.filter(company_id=company_id).order_by("id").first()
+
+
+async def _company_has_ip(company_id: int, ip: str) -> bool:
+    return await Asset.filter(domain__company_id=company_id, type="ip", value=ip).exists()
+
+
+async def _add_company_ip(parent: Domain, ip: str) -> Asset:
+    """An IP added by hand: kept across scans (they never remove what they stop
+    seeing) and flagged `manual`. No scan is launched."""
+    return await Asset.create(
+        domain_id=parent.id, type="ip", value=ip,
+        metadata={"domains": [], "open_ports": [], "ports_scanned": False,
+                  "sources": ["manual"], "manual": True},
+        first_seen_scan_id="manual", last_seen_scan_id="manual",
+    )
+
+
+@app.post("/api/companies/{company_id}/ips")
+async def create_company_ip(company_id: int, request: IpCreateRequest,
+                            user=Depends(require_role("operator", "admin"))):
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    if await _company_has_ip(company.id, request.ip):
+        raise HTTPException(status_code=409, detail="IP already in this company's inventory")
+    parent = await _company_parent_domain(company.id)
+    if parent is None:
+        raise HTTPException(status_code=422, detail="Add a domain to the company first: IPs are kept under one")
+    asset = await _add_company_ip(parent, request.ip)
+    await audit_log.record("asset.create", user, target=f"ip:{request.ip}",
+                           detail={"company": company.name, "type": "ip"})
+    return {"id": asset.id, "company_id": company.id, "ip": request.ip}
+
+
+class AssetImportRequest(BaseModel):
+    csv: str
+    # False: only report what would happen. True: do it.
+    apply: bool = False
+
+    @field_validator("csv")
+    @classmethod
+    def validate_csv(cls, v: str) -> str:
+        if len(v) > asset_import.MAX_CHARS:
+            raise ValueError("File too large")
+        return v
+
+
+@app.post("/api/companies/{company_id}/assets/import")
+async def import_company_assets(company_id: int, request: AssetImportRequest,
+                                user=Depends(require_role("operator", "admin"))):
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    try:
+        parsed = asset_import.parse(request.csv, _normalize_domain, _public_ipv4)
+    except asset_import.TooManyRows as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+    domains = {d.domain: d for d in await Domain.filter(company_id=company.id).order_by("id")}
+    known_ips = set(await Asset.filter(domain__company_id=company.id, type="ip").values_list("value", flat=True))
+    parent = next(iter(domains.values()), None)
+    new_domains = [r for r in parsed if not r.error and r.kind == "domain" and r.value not in domains]
+
+    rows = []
+    for r in parsed:
+        if r.error:
+            status, error = "error", r.error
+        elif r.kind == "domain":
+            status, error = ("exists", None) if r.value in domains else ("new", None)
+        elif r.value in known_ips:
+            status, error = "exists", None
+        elif parent is None and not new_domains:
+            status, error = "error", "no_domain"
+        else:
+            status, error = "new", None
+        rows.append({"line": r.line, "kind": r.kind, "value": r.value, "status": status, "error": error})
+
+    if request.apply:
+        # Domains first: a company with none can take its IPs under the first new one
+        for row in rows:
+            if row["status"] == "new" and row["kind"] == "domain":
+                try:
+                    dom = await _register_company_domain(company, row["value"])
+                    parent = parent or dom
+                except Exception as e:  # one bad row must not undo the others
+                    logger.warning(f"Import: could not add domain {row['value']}: {e}")
+                    row["status"], row["error"] = "error", "failed"
+        for row in rows:
+            if row["status"] == "new" and row["kind"] == "ip":
+                try:
+                    await _add_company_ip(parent, row["value"])
+                except Exception as e:
+                    logger.warning(f"Import: could not add IP {row['value']}: {e}")
+                    row["status"], row["error"] = "error", "failed"
+    summary = {k: sum(1 for r in rows if r["status"] == k) for k in ("new", "exists", "error")}
+    summary["domains"] = sum(1 for r in rows if r["status"] == "new" and r["kind"] == "domain")
+    summary["ips"] = sum(1 for r in rows if r["status"] == "new" and r["kind"] == "ip")
+    if request.apply:
+        await audit_log.record("assets.import", user, target=f"company:{company.name}",
+                               detail={"rows": len(rows), **summary})
+    return {"applied": request.apply, "rows": rows, "summary": summary}
 
 
 def _serialize_learned(row: LearnedPath) -> dict:
