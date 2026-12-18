@@ -506,7 +506,7 @@ SETTINGS_KEYS = ("enabled_modules", "agent_default_steps", "default_interval_hou
                  "default_discover_interval_hours", "skip_discovery_default",
                  "ai_domain_suggestions", "constellation_enabled", "user_agent",
                  "audit_retention_days", "triage_enabled", "learned_auto_approve",
-                 "vuln_feed_interval_hours", "vuln_verify_enabled",
+                 "vuln_feed_interval_hours", "vuln_verify_enabled", "vuln_verify_auto",
                  "intelx_enabled", "intelx_max_emails")
 DEFAULT_AGENT_STEPS = 15
 DEFAULT_INTERVAL_HOURS = 24
@@ -600,6 +600,9 @@ def _merge_settings(stored: dict[str, Any]) -> dict[str, Any]:
         # AI-written, person-approved read-only checks against exposed hosts. Off:
         # it sends requests to the clients' hosts.
         "vuln_verify_enabled": stored.get("vuln_verify_enabled") is True,
+        # Also write and approve the checks by itself (the validator is the only
+        # gate). Off: a person approves each template. Needs vuln_verify_enabled.
+        "vuln_verify_auto": stored.get("vuln_verify_auto") is True,
         # How often the vulnerability feeds are queried; 0 = only by hand
         "vuln_feed_interval_hours": stored.get("vuln_feed_interval_hours")
             if isinstance(stored.get("vuln_feed_interval_hours"), int) and 0 <= stored.get("vuln_feed_interval_hours") <= 168
@@ -1740,6 +1743,18 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
             "sources": sorted(entry.get("sources") or []),
         }
 
+    # Hosts outside the domain that the same leaks mention (lookalikes, sister
+    # domains, third-party sites): inventory only, filed with the neighbors but
+    # with no shared IP. Never resolved or scanned.
+    for rel in (subs_mod.get("related_hosts") or []):
+        if isinstance(rel, dict) and rel.get("host"):
+            wanted.setdefault(("neighbor", rel["host"], ""), {
+                "ip": None,
+                "neighbor_of": dom.domain,
+                "relation": rel.get("relation") or "mentioned",
+                "source": rel.get("source") or "intelx",
+            })
+
     # Host scans refresh the scanned host's own subdomain asset in place
     # (fresh IPs from its DNS records; enum/merge blocks only run on full scans).
     if result.get("kind") == "host" and target != dom.domain and not _is_ip(target):
@@ -1908,6 +1923,9 @@ async def _upsert_assets(dom: Domain, result: dict, scan_id: str) -> None:
                 old_ports = (rec.metadata or {}).get("open_ports")
                 if old_ports:
                     meta = meta | {"open_ports": old_ports}
+            if rec.type == "neighbor" and (rec.metadata or {}).get("relation") == "used_by_org":
+                # Confirmed from a leaked credential line: a scan's guess never downgrades it
+                meta = meta | {"relation": "used_by_org", "source": (rec.metadata or {}).get("source") or "intelx"}
             if (rec.metadata or {}).get("manual"):
                 # Added by hand: a scan may refresh its data but never un-approve it
                 meta = meta | {"manual": True, "suspicious": False, "llm_verdict": "official"}
@@ -3765,6 +3783,64 @@ async def update_finding_status(
     return _serialize_finding(rec)
 
 
+LEAK_HOSTS_PER_QUERY = 10
+
+
+async def _adopt_leaked_hosts(email: str, result: dict) -> list[dict]:
+    """Sites that appear next to this email's credentials in the leaked lines
+    join the inventory of the company that owns the email's domain: hosts under
+    that domain as subdomains (only if they resolve in DNS), any other host as an
+    external `neighbor` with relation "used_by_org". Only hostnames are stored —
+    never the line, URL or secret — and nothing is visited. Removable from the
+    assets view like any other asset."""
+    email_domain = email.rsplit("@", 1)[-1].strip().lower()
+    owner = None
+    for d in await Domain.all():
+        name = d.domain.lower()
+        if (email_domain == name or email_domain.endswith("." + name)) and (owner is None or len(name) > len(owner.domain)):
+            owner = d
+    if owner is None:
+        return []
+    apex = owner.domain.lower()
+    hosts: list[str] = []
+    for rec in result.get("records") or []:
+        for line in rec.get("lines") or []:
+            h = line.get("host")
+            if h and h != apex and h not in hosts:
+                hosts.append(h)
+    added: list[dict] = []
+    sem = asyncio.Semaphore(1)
+    for host in hosts[:LEAK_HOSTS_PER_QUERY]:
+        if intelx.in_domain(host, apex):
+            existing = await Asset.get_or_none(domain_id=owner.id, type="subdomain", value=host, host="")
+            if existing is not None:
+                continue
+            resolved = await subdomain_enum._resolve_async(host, sem)
+            if not resolved:
+                continue
+            await Asset.create(
+                domain_id=owner.id, type="subdomain", value=host, host="",
+                metadata={"ips": sorted(resolved["ips"]), "http_status": None, "status": "active",
+                          "sensitive": False, "sources": ["intelx"]},
+                first_seen_scan_id="manual", last_seen_scan_id="manual")
+            added.append({"host": host, "kind": "subdomain"})
+            continue
+        existing = await Asset.get_or_none(domain_id=owner.id, type="neighbor", value=host, host="")
+        if existing is not None:
+            meta = dict(existing.metadata or {})
+            if meta.get("relation") == "used_by_org":
+                continue
+            existing.metadata = meta | {"relation": "used_by_org", "source": "intelx"}
+            await existing.save()
+        else:
+            await Asset.create(
+                domain_id=owner.id, type="neighbor", value=host, host="",
+                metadata={"ip": None, "neighbor_of": apex, "relation": "used_by_org", "source": "intelx"},
+                first_seen_scan_id="manual", last_seen_scan_id="manual")
+        added.append({"host": host, "kind": "external"})
+    return added
+
+
 @app.get("/api/intelx/query")
 async def intelx_query(term: str, user=Depends(require_role("operator", "admin"))):
     """On-demand lookup of one leaked email in IntelX: the records behind it,
@@ -3775,8 +3851,15 @@ async def intelx_query(term: str, user=Depends(require_role("operator", "admin")
         return {"status": "error", "error": "IntelX is turned off in Settings"}
     logger.info(f"IntelX manual query by {getattr(user, 'email', user)} (term redacted)")
     result = await asyncio.to_thread(intelx.lookup, term)
+    if result.get("status") == "ok":
+        try:
+            result["inventory"] = await _adopt_leaked_hosts(term, result)
+        except Exception as e:  # inventory is a bonus: never lose the lookup itself
+            logger.warning(f"IntelX host adoption failed: {type(e).__name__}")
+            result["inventory"] = []
     await audit_log.record("intelx.query", user,
-                           detail={"term_hash": audit_log.redact_term(term), "result": result.get("status")})
+                           detail={"term_hash": audit_log.redact_term(term), "result": result.get("status"),
+                                   "inventory_added": len(result.get("inventory") or [])})
     if result.get("status") == "error" and result.get("error") == "invalid_term":
         raise HTTPException(status_code=400, detail="term must be an email address")
     return result
@@ -4173,6 +4256,7 @@ async def _build_company_assets(company: Company) -> dict:
             grouped["neighbors"].append(base | {
                 "ip": meta.get("ip"),
                 "neighbor_of": meta.get("neighbor_of"),
+                "relation": meta.get("relation") or "cohosted",
             })
 
     return {
@@ -4768,6 +4852,48 @@ async def _technology_inventory() -> list[dict]:
     return out
 
 
+async def _waf_state(host: str) -> dict:
+    """WAF verdict for one host from its latest scan that ran the waf module:
+    {"status": "yes"|"no"|"unchecked", "names": [...], "cdn": [...], "at": date}.
+    "no" only means no WAF was detected by fingerprinting; "unchecked" means no
+    scan of that host (or of the domain, for the apex) got a verdict."""
+    wanted = host.strip().lower()
+    scans = await Scan.filter(status="completed").filter(
+        Q(scan_target__iexact=wanted)
+        | ((Q(scan_target__isnull=True) | Q(scan_target="")) & Q(domain__domain__iexact=wanted))
+    ).order_by("-started_at").limit(3).values_list("result", "started_at")
+    for result, started in scans:
+        waf = ((result or {}).get("modules") or {}).get("waf") or {}
+        if waf.get("status") == "ok":
+            return {"status": "yes" if waf.get("waf_found") else "no",
+                    "names": list(waf.get("waf_names") or [])[:4],
+                    "cdn": list(waf.get("cdn_names") or [])[:4],
+                    "at": started.isoformat() if started else None}
+    return {"status": "unchecked", "names": [], "cdn": [], "at": None}
+
+
+async def _attach_waf(alerts: list[dict]) -> None:
+    """Add `waf` to every host row of the serialized alerts (one lookup per host)."""
+    hosts = {h["host"] for a in alerts for h in a["hosts"]}
+    states = {host: await _waf_state(host) for host in hosts}
+    for a in alerts:
+        for h in a["hosts"]:
+            h["waf"] = states[h["host"]]
+
+
+async def _auto_verify_after_refresh() -> None:
+    """Feed refresh finished: verify the new findings with approved checks and,
+    if the setting is on, write and approve checks for alerts that have none."""
+    settings = await _load_settings()
+    if not settings["vuln_verify_enabled"]:
+        return
+    await vuln_alerts.auto_verify(scan_queue, await _technology_inventory(),
+                                  auto=settings["vuln_verify_auto"])
+
+
+vuln_alerts.after_refresh = _auto_verify_after_refresh
+
+
 @app.get("/api/vuln-alerts")
 async def list_vuln_alerts():
     inventory = await _technology_inventory()
@@ -4776,6 +4902,7 @@ async def list_vuln_alerts():
         results.setdefault(r.alert_id, {})[r.host] = r
     alerts = [vuln_alerts.serialize(a, inventory, results.get(a.id))
               for a in await VulnAlert.filter(dismissed=False)]
+    await _attach_waf(alerts)
     alerts.sort(key=lambda a: (not a["kev"], -(a["cvss"] or 0), a["cve_id"]))
     state = await vuln_alerts.state()
     settings = await _load_settings()
@@ -4811,7 +4938,9 @@ async def add_vuln_alert(request: VulnAlertAddRequest, user=Depends(require_role
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="CVE.org could not be reached, try again")
     await audit_log.record("vuln_alerts.add", user, target=alert.cve_id)
-    return vuln_alerts.serialize(alert, await _technology_inventory())
+    out = vuln_alerts.serialize(alert, await _technology_inventory())
+    await _attach_waf([out])
+    return out
 
 
 @app.post("/api/vuln-alerts/{cve_id}/dismiss")
@@ -5404,6 +5533,7 @@ class SettingsUpdateRequest(BaseModel):
     learned_auto_approve: bool | None = None
     vuln_feed_interval_hours: int | None = None
     vuln_verify_enabled: bool | None = None
+    vuln_verify_auto: bool | None = None
     intelx_enabled: bool | None = None
     intelx_max_emails: int | None = None
     tools_subfinder: bool | None = None
@@ -5531,6 +5661,7 @@ async def update_settings(request: SettingsUpdateRequest, user=Depends(require_r
         "learned_auto_approve": request.learned_auto_approve,
         "vuln_feed_interval_hours": request.vuln_feed_interval_hours,
         "vuln_verify_enabled": request.vuln_verify_enabled,
+        "vuln_verify_auto": request.vuln_verify_auto,
         "intelx_enabled": request.intelx_enabled,
         "intelx_max_emails": request.intelx_max_emails,
         "tools_subfinder": request.tools_subfinder,
