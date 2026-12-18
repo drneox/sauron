@@ -623,9 +623,9 @@ const en = {
     filterToDomainTitle: 'Filter the dashboard to {{name}}',
     clearDomainFilter: 'Clear domain filter',
     clearNodeFilter: 'Clear node filter',
-    nav: { label: 'Dashboard sections', summary: 'Summary', attention: 'Needs attention', overview: 'Overview', detail: 'Detail', compliance: 'Compliance' },
+    nav: { label: 'Dashboard sections', summary: 'Summary', attention: 'Needs attention', rating: 'Rating', overview: 'Overview', detail: 'Detail', compliance: 'Compliance' },
     section: {
-      attention: 'Needs attention', overview: 'Overview', compliance: 'Compliance',
+      attention: 'Needs attention', rating: 'Risk rating', overview: 'Overview', compliance: 'Compliance',
       collapse: 'Fold this section', expand: 'Unfold this section',
       newCount_one: '{{count}} new', newCount_other: '{{count}} new',
       vulns_one: '{{count}} vulnerability', vulns_other: '{{count}} vulnerabilities',
@@ -2197,9 +2197,9 @@ const es: typeof en = {
     filterToDomainTitle: 'Filtrar el dashboard a {{name}}',
     clearDomainFilter: 'Quitar filtro de dominio',
     clearNodeFilter: 'Quitar filtro del nodo',
-    nav: { label: 'Secciones del panel', summary: 'Resumen', attention: 'Atención ahora', overview: 'Panorama', detail: 'Detalle', compliance: 'Cumplimiento' },
+    nav: { label: 'Secciones del panel', summary: 'Resumen', attention: 'Atención ahora', rating: 'Calificación', overview: 'Panorama', detail: 'Detalle', compliance: 'Cumplimiento' },
     section: {
-      attention: 'Atención ahora', overview: 'Panorama', compliance: 'Cumplimiento',
+      attention: 'Atención ahora', rating: 'Calificación de riesgo', overview: 'Panorama', compliance: 'Cumplimiento',
       collapse: 'Plegar esta sección', expand: 'Desplegar esta sección',
       newCount_one: '{{count}} nueva', newCount_other: '{{count}} nuevas',
       vulns_one: '{{count}} vulnerabilidad', vulns_other: '{{count}} vulnerabilidades',

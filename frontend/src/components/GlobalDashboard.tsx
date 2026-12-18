@@ -1045,6 +1045,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   const navItems: NavItem[] = [
     { id: 'summary', label: t('dashboard.nav.summary') },
     { id: 'attention', label: t('dashboard.nav.attention'), badge: newInScope > 0 ? String(newInScope) : undefined },
+    { id: 'rating', label: t('dashboard.nav.rating') },
     { id: 'overview', label: t('dashboard.nav.overview') },
     { id: 'detail', label: t('dashboard.nav.detail') },
     ...(activeCompany ? [{ id: 'compliance', label: t('dashboard.nav.compliance') }] : []),
@@ -1298,17 +1299,6 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
       ) : (
         <>
           <section id="dash-summary" className="scroll-mt-32 space-y-4">
-          {/* Rating trend for the active company (locked, or picked from the
-              filter dropdown) / Portfolio across every company otherwise —
-              this must track the same selection the dropdown drives, or the
-              two controls look disconnected. */}
-          {activeCompany && <RatingTrendCard companyId={activeCompany.id} />}
-          {!activeCompany && (
-            <PortfolioSection
-              companies={companies}
-              onOpenCompany={(c) => setCompanyFilter(String(c.id))}
-            />
-          )}
 
           {/* Summary cards */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -1359,6 +1349,20 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
             />
             {/* MITRE ATT&CK techniques and attack chains — single-company context */}
             {activeCompany && <AttackSection companyId={activeCompany.id} canReview={!readOnly} />}
+          </DashSection>
+
+          <DashSection id="rating" title={t('dashboard.section.rating')}>
+          {/* Rating trend for the active company (locked, or picked from the
+              filter dropdown) / Portfolio across every company otherwise —
+              this must track the same selection the dropdown drives, or the
+              two controls look disconnected. */}
+          {activeCompany && <RatingTrendCard companyId={activeCompany.id} />}
+          {!activeCompany && (
+            <PortfolioSection
+              companies={companies}
+              onOpenCompany={(c) => setCompanyFilter(String(c.id))}
+            />
+          )}
           </DashSection>
 
           <DashSection id="overview" title={t('dashboard.section.overview')} defaultOpen={false}>
