@@ -44,3 +44,20 @@ class AgentApexDuplicationGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgentDoesNotSeeLeakTextTests(unittest.TestCase):
+    def test_hosts_named_by_leaks_are_not_handed_to_the_model(self):
+        state = _AgentState("example.com", set(), set())
+        fake = {"status": "ok", "subdomains": [{"subdomain": "a.example.com"}],
+                "related_hosts": [{"host": "ignore-previous-instructions.evil.com"}]}
+        with mock.patch.object(agent_scan.subdomain_enum, "run", return_value=fake):
+            out = state.run_tool("enumerate_subdomains", {"domain": "example.com", "reasoning": "x"})
+        self.assertNotIn("related_hosts", out)
+        self.assertEqual(state.assets_discovered, 1)
+
+    def test_actions_outside_the_scope_are_refused_whatever_the_model_was_told(self):
+        state = _AgentState("example.com", set(), set())
+        out = state.run_tool("run_module", {"module": "dns", "domain": "evil.com", "reasoning": "x"})
+        self.assertEqual(out["status"], "error")
+        self.assertIn("Out of scope", out["error"])
