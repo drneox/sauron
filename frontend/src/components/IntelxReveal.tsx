@@ -3,12 +3,13 @@ import axios from 'axios'
 import { useTranslation } from 'react-i18next'
 import { Eye, EyeOff } from 'lucide-react'
 
-interface Line { line: string; secret: string | null }
+interface Line { line: string; host?: string | null; secret: string | null }
 interface Rec { source: string | null; name: string; date: string | null; lines: Line[] }
 interface Result {
   status: 'ok' | 'not_configured' | 'error'
   found?: number
   records?: Rec[]
+  inventory?: { host: string; kind: 'subdomain' | 'external' }[]
   error?: string
 }
 
@@ -66,7 +67,8 @@ export default function IntelxReveal({ email }: { email: string }) {
               {r.lines.map((l, j) => (
                 <div key={j} className="font-mono text-[11px] break-all mt-0.5">
                   {l.secret != null ? (
-                    <><span className="text-dark-300">{email}</span>
+                    <>{l.host && <><span className="text-dark-400">{l.host}</span><span className="text-dark-500"> </span></>}
+                      <span className="text-dark-300">{email}</span>
                       <span className="text-dark-500">:</span>
                       <span className="text-red-700 font-semibold">{l.secret}</span></>
                   ) : (
@@ -76,6 +78,11 @@ export default function IntelxReveal({ email }: { email: string }) {
               ))}
             </div>
           ))}
+          {(result.inventory?.length ?? 0) > 0 && (
+            <p className="text-[11px] text-amber-700">
+              {t('report.breach.intelxInventory', { hosts: result.inventory!.map((h) => h.host).join(', ') })}
+            </p>
+          )}
           <p className="text-[10px] text-dark-600">{t('report.breach.intelxDisclaimer')}</p>
         </div>
       )}

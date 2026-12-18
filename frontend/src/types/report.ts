@@ -866,6 +866,8 @@ export interface AppAsset extends AssetBase {
 export interface NeighborAsset extends AssetBase {
   ip: string | null
   neighbor_of: string | null
+  /** cohosted (same IP) | similar_name / mentioned (seen in leaks, never scanned) | used_by_org (next to a leaked credential) */
+  relation?: 'cohosted' | 'similar_name' | 'mentioned' | 'used_by_org'
 }
 
 // Asset row merged across companies (global dashboard) — carries its origin company name
