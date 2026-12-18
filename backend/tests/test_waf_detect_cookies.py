@@ -109,6 +109,42 @@ class TechReconciliationTests(unittest.TestCase):
         waf_detect.reconcile_with_tech({})
 
 
+class TechVendorNameTests(unittest.TestCase):
+    def test_names_match_whatever_the_case_symbols_or_extra_words(self):
+        cases = {
+            "Imperva": "Imperva / Incapsula", "IMPERVA Incapsula WAF": "Imperva / Incapsula",
+            "Incapsula": "Imperva / Incapsula", "Cloudflare Bot Management": "Cloudflare",
+            "Akamai Bot Manager": "Akamai", "F5 BIG-IP": "F5 BIG-IP ASM", "Amazon CloudFront": "AWS CloudFront",
+            "AWS WAF": "AWS WAF", "Fortinet FortiWeb": "Fortinet FortiWeb", "Citrix NetScaler": "Citrix NetScaler",
+            "DataDome": "DataDome", "Bunny.net": "BunnyCDN", "KeyCDN": "KeyCDN", "Azure Front Door": "Azure Front Door",
+            "Google Cloud CDN": "Google Cloud CDN", "PerimeterX": "PerimeterX / HUMAN", "StackPath": "StackPath",
+        }
+        for tech, vendor in cases.items():
+            self.assertEqual((waf_detect.tech_vendor(tech) or ("nothing",))[0], vendor, tech)
+
+    def test_ordinary_technologies_are_not_vendors(self):
+        for tech in ("nginx", "PHP", "WordPress", "React", "Apache HTTP Server", "jQuery", "Humanity", "Varnish", "", None):
+            self.assertIsNone(waf_detect.tech_vendor(tech), tech)
+
+    def test_categories_decide_waf_or_cdn(self):
+        self.assertEqual(waf_detect.tech_vendor("Imperva")[1], "WAF")
+        self.assertEqual(waf_detect.tech_vendor("Fastly")[1], "CDN")
+        self.assertEqual(waf_detect.tech_vendor("Cloudflare")[1], "CDN/WAF")
+
+    def test_a_fuzzy_name_clears_the_unprotected_finding(self):
+        results = {"waf": unprotected(), "tech": {"technologies": ["Imperva Incapsula WAF"]}}
+        waf_detect.reconcile_with_tech(results)
+        self.assertEqual(results["waf"]["waf_names"], ["Imperva / Incapsula"])
+        self.assertTrue(results["waf"]["waf_found"])
+
+    def test_the_vendor_names_agree_with_the_probes_so_one_vendor_is_one_detection(self):
+        probe_names = {sig["name"] for sig in waf_detect.WAF_SIGNATURES}
+        for _pat, name, _cat in waf_detect.TECH_VENDORS:
+            if name in ("Imperva / Incapsula", "Cloudflare", "Akamai", "Sucuri", "F5 BIG-IP ASM", "AWS WAF",
+                        "AWS CloudFront", "Fastly", "ModSecurity"):
+                self.assertIn(name, probe_names)
+
+
 class VerdictSourceTests(unittest.TestCase):
     def verdict(self, detected):
         import main

@@ -3,6 +3,7 @@ WAF / CDN Detection Module
 Identifies web application firewalls and CDN providers from headers and response patterns
 """
 import logging
+import re
 from typing import Any
 
 from modules.common import fetch, make_client, user_agent
@@ -217,28 +218,56 @@ def run(domain: str) -> dict[str, Any]:
     }
 
 
-# Technology names (lowercase, as the technology fingerprint and httpx's
-# Wappalyzer detection report them) that are a WAF or a CDN. When the
-# fingerprint names one of these, the host is protected as far as Sauron is
-# concerned, whatever the WAF probe itself managed to see.
-TECH_VENDORS: dict[str, tuple[str, str]] = {
-    "imperva": ("Imperva / Incapsula", "WAF"),
-    "incapsula": ("Imperva / Incapsula", "WAF"),
-    "cloudflare": ("Cloudflare", "CDN/WAF"),
-    "akamai": ("Akamai", "CDN/WAF"),
-    "sucuri": ("Sucuri", "WAF"),
-    "f5 big-ip": ("F5 BIG-IP ASM", "WAF"),
-    "big-ip": ("F5 BIG-IP ASM", "WAF"),
-    "aws waf": ("AWS WAF", "WAF"),
-    "azure front door": ("Azure Front Door", "CDN/WAF"),
-    "barracuda": ("Barracuda WAF", "WAF"),
-    "wallarm": ("Wallarm", "WAF"),
-    "radware": ("Radware", "WAF"),
-    "aws cloudfront": ("AWS CloudFront", "CDN"),
-    "amazon cloudfront": ("AWS CloudFront", "CDN"),
-    "cloudfront": ("AWS CloudFront", "CDN"),
-    "fastly": ("Fastly", "CDN"),
-}
+# WAFs and CDNs the technology fingerprint can name, as (pattern, name,
+# category). A technology name is lowercased and stripped of symbols before it
+# is matched on whole words, so "Imperva Incapsula WAF", "imperva" and
+# "Cloudflare Bot Management" all land on their vendor. When the fingerprint
+# names one, the host is protected as far as Sauron is concerned, whatever the
+# WAF probe itself managed to see. Names match the probe's, so a vendor seen
+# by both is one detection.
+TECH_VENDORS: list[tuple[str, str, str]] = [
+    (r"imperva|incapsula", "Imperva / Incapsula", "WAF"),
+    (r"cloudflare", "Cloudflare", "CDN/WAF"),
+    (r"akamai|kona site defender", "Akamai", "CDN/WAF"),
+    (r"sucuri", "Sucuri", "WAF"),
+    (r"f5 big ip|big ip asm|f5 advanced waf|f5 networks", "F5 BIG-IP ASM", "WAF"),
+    (r"aws waf|amazon waf|aws web application firewall", "AWS WAF", "WAF"),
+    (r"azure front door|azure application gateway|azure waf", "Azure Front Door", "CDN/WAF"),
+    (r"google cloud armor", "Google Cloud Armor", "WAF"),
+    (r"barracuda", "Barracuda WAF", "WAF"),
+    (r"fortiweb|fortinet", "Fortinet FortiWeb", "WAF"),
+    (r"citrix netscaler|netscaler|citrix adc", "Citrix NetScaler", "WAF"),
+    (r"wallarm", "Wallarm", "WAF"),
+    (r"radware", "Radware", "WAF"),
+    (r"datadome", "DataDome", "WAF"),
+    (r"perimeterx|human security", "PerimeterX / HUMAN", "WAF"),
+    (r"reblaze", "Reblaze", "WAF"),
+    (r"signal sciences|fastly next gen waf", "Fastly Next-Gen WAF", "WAF"),
+    (r"modsecurity|mod security", "ModSecurity", "WAF"),
+    (r"stackpath", "StackPath", "CDN/WAF"),
+    (r"alibaba cloud waf|aliyun waf", "Alibaba Cloud WAF", "WAF"),
+    (r"cloudfront", "AWS CloudFront", "CDN"),
+    (r"fastly", "Fastly", "CDN"),
+    (r"azure cdn", "Azure CDN", "CDN"),
+    (r"google cloud cdn|cloud cdn", "Google Cloud CDN", "CDN"),
+    (r"keycdn", "KeyCDN", "CDN"),
+    (r"bunny ?cdn|bunny net", "BunnyCDN", "CDN"),
+    (r"cdn77", "CDN77", "CDN"),
+    (r"edgio|limelight", "Edgio", "CDN"),
+    (r"alibaba cloud cdn|aliyun cdn", "Alibaba Cloud CDN", "CDN"),
+]
+_TECH_VENDOR_RES = [(re.compile(rf"\b(?:{pat})\b"), name, cat) for pat, name, cat in TECH_VENDORS]
+
+
+def tech_vendor(technology: Any) -> tuple[str, str] | None:
+    """(vendor, category) when a technology name is a WAF or a CDN."""
+    text = re.sub(r"[^a-z0-9]+", " ", str(technology).lower()).strip()
+    for pattern, name, category in _TECH_VENDOR_RES:
+        if pattern.search(text):
+            return name, category
+    return None
+
+
 NO_WAF_FINDING = "No WAF or CDN detected"
 
 
@@ -259,7 +288,7 @@ def reconcile_with_tech(results: dict) -> None:
         known = {d.get("name") for d in detected}
         added = []
         for name in tech.get("technologies") or []:
-            vendor = TECH_VENDORS.get(str(name).strip().lower())
+            vendor = tech_vendor(name)
             if vendor and vendor[0] not in known:
                 known.add(vendor[0])
                 entry = {"name": vendor[0], "category": vendor[1], "confidence": 60,
