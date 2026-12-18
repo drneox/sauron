@@ -469,6 +469,10 @@ const en = {
     thinking: 'Sauron is thinking…',
     inputPlaceholder: 'Ask about your attack surface…',
     redacted: 'secrets redacted for safety',
+    downloadCsv: 'Download CSV',
+    downloadRows_one: '{{count}} row',
+    downloadRows_other: '{{count}} rows',
+    downloadError: 'The file could not be downloaded. Ask again or try later.',
     sug: {
       howManyAssets: 'How many assets do we have?',
       newSubs: 'New subdomains this week?',
@@ -2008,6 +2012,10 @@ const es: typeof en = {
     thinking: 'Sauron está pensando…',
     inputPlaceholder: 'Pregunta sobre tu superficie de ataque…',
     redacted: 'secretos ocultados por seguridad',
+    downloadCsv: 'Descargar CSV',
+    downloadRows_one: '{{count}} fila',
+    downloadRows_other: '{{count}} filas',
+    downloadError: 'No se pudo descargar el archivo. Pídelo de nuevo o inténtalo más tarde.',
     sug: {
       howManyAssets: '¿Cuántos activos tenemos?',
       newSubs: '¿Subdominios nuevos esta semana?',

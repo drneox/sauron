@@ -403,16 +403,13 @@ export default function App() {
   ]
   const adminItems: NavItem[] = isAdmin
     ? [
+        { to: '/audit', label: t('nav.audit'), icon: ScrollText },
         { to: '/users', label: t('nav.users'), icon: Users },
         { to: '/settings', label: t('nav.settings'), icon: Settings },
       ]
     : []
-  // Audit is operator+admin (viewers get 403 from the API), so it sits in the
-  // user menu ahead of the admin-only entries.
-  const userMenuItems: NavItem[] = [
-    ...(!readOnly ? [{ to: '/audit', label: t('nav.audit'), icon: ScrollText }] : []),
-    ...adminItems,
-  ]
+  // The audit log is admin-only, like users and settings.
+  const userMenuItems: NavItem[] = [...adminItems]
 
   const scanMenuActive = ['/scan', '/agent', '/history', '/scanning'].some((p) => location.pathname.startsWith(p))
 
@@ -575,7 +572,7 @@ export default function App() {
           <Route path="/history" element={<HistoryPage readOnly={readOnly} />} />
           <Route path="/users" element={isAdmin ? <UsersView currentUser={user} /> : <Navigate to="/dashboard" replace />} />
           <Route path="/settings" element={isAdmin ? <SettingsView /> : <Navigate to="/dashboard" replace />} />
-          <Route path="/audit" element={readOnly ? <Navigate to="/dashboard" replace /> : <AuditView />} />
+          <Route path="/audit" element={isAdmin ? <AuditView /> : <Navigate to="/dashboard" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
