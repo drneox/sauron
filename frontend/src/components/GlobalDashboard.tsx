@@ -1043,12 +1043,12 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
     ...(vulnsInScope.length > 0 ? [{ text: t('dashboard.section.vulns', { count: vulnsInScope.length }) }] : []),
   ]
   const navItems: NavItem[] = [
-    { id: 'summary', label: t('dashboard.nav.summary') },
-    { id: 'attention', label: t('dashboard.nav.attention'), badge: newInScope > 0 ? String(newInScope) : undefined },
-    { id: 'rating', label: t('dashboard.nav.rating') },
-    { id: 'overview', label: t('dashboard.nav.overview') },
-    { id: 'detail', label: t('dashboard.nav.detail') },
-    ...(activeCompany ? [{ id: 'compliance', label: t('dashboard.nav.compliance') }] : []),
+    { id: 'summary', tone: 'cyber', label: t('dashboard.nav.summary') },
+    { id: 'attention', tone: 'red', label: t('dashboard.nav.attention'), badge: newInScope > 0 ? String(newInScope) : undefined },
+    { id: 'rating', tone: 'amber', label: t('dashboard.nav.rating') },
+    { id: 'overview', tone: 'blue', label: t('dashboard.nav.overview') },
+    { id: 'detail', tone: 'neutral', label: t('dashboard.nav.detail') },
+    ...(activeCompany ? [{ id: 'compliance', tone: 'green' as const, label: t('dashboard.nav.compliance') }] : []),
   ]
 
   return (
