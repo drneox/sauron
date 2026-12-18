@@ -18,7 +18,7 @@ WAF_NO = {"status": "ok", "waf_found": False, "waf_names": [], "cdn_names": []}
 
 
 def parse(resp):
-    return list(csv.DictReader(io.StringIO(resp.body.decode())))
+    return list(csv.DictReader(io.StringIO(resp.body.decode("utf-8-sig"))))
 
 
 class Base(unittest.IsolatedAsyncioTestCase):
@@ -155,8 +155,10 @@ class HostExportTests(Base):
 
     async def test_every_row_has_every_column(self):
         resp = await main.export_all_companies_hosts("csv")
-        self.assertEqual(next(csv.reader(io.StringIO(resp.body.decode()))), main.HOSTS_CSV_COLUMNS)
+        self.assertEqual(next(csv.reader(io.StringIO(resp.body.decode("utf-8-sig")))), main.HOSTS_CSV_COLUMNS)
         self.assertIn("all_hosts.csv", resp.headers["content-disposition"])
+        self.assertTrue(resp.body.startswith(b"\xef\xbb\xbf"))             # BOM: accents survive in Excel/Numbers
+        self.assertEqual(resp.media_type, "text/csv; charset=utf-8")
         for row in parse(resp):
             self.assertEqual(set(row), set(main.HOSTS_CSV_COLUMNS))
             self.assertTrue(row["host"] or row["ip"])
