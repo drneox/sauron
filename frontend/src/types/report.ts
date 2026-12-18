@@ -1281,9 +1281,18 @@ export interface ChatToolUse {
   result_count: number
 }
 
+/** A file the assistant offers: built by the server when the button is pressed. */
+export interface ChatDownload {
+  label: string
+  url: string
+  filename: string
+  rows: number | null
+}
+
 export interface ChatResponse {
   reply: string
   tools_used: ChatToolUse[]
+  downloads?: ChatDownload[]
   blocked?: boolean
   redacted_secrets?: number
 }
