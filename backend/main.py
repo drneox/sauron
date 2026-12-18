@@ -56,6 +56,9 @@ from scoring import (
     overall_score as _overall_score,
 )
 from modules import (
+    attack_chains,
+    attack_map,
+    chain_review,
     whois_lookup,
     dns_enum,
     subdomain_enum,
@@ -507,7 +510,7 @@ SETTINGS_KEYS = ("enabled_modules", "agent_default_steps", "default_interval_hou
                  "ai_domain_suggestions", "constellation_enabled", "user_agent",
                  "audit_retention_days", "triage_enabled", "learned_auto_approve",
                  "vuln_feed_interval_hours", "vuln_verify_enabled", "vuln_verify_auto",
-                 "intelx_enabled", "intelx_max_emails")
+                 "intelx_enabled", "intelx_max_emails", "breach_sources")
 DEFAULT_AGENT_STEPS = 15
 DEFAULT_INTERVAL_HOURS = 24
 DEFAULT_AUDIT_RETENTION_DAYS = 90
@@ -613,6 +616,11 @@ def _merge_settings(stored: dict[str, Any]) -> dict[str, Any]:
         "intelx_max_emails": stored.get("intelx_max_emails")
             if isinstance(stored.get("intelx_max_emails"), int) and 1 <= stored.get("intelx_max_emails") <= 100
             else intelx.DEFAULT_MAX_EMAILS,
+        # Which breach/leak sources a scan may contact (all on unless switched off)
+        "breach_sources": {
+            name: not (isinstance(stored.get("breach_sources"), dict)
+                       and stored["breach_sources"].get(name) is False)
+            for name in breach_check.SOURCES},
         # "" = the built-in default; anything invalid also falls back to it
         "user_agent": clean_user_agent(stored.get("user_agent")) or "",
         **{f"tools_{name}": flag for name, flag in tools.items()},
@@ -640,6 +648,16 @@ def _settings_payload(settings: dict[str, Any]) -> dict[str, Any]:
         "notify": {"configured": bool(os.getenv("NOTIFY_WEBHOOK_URL", "").strip())},
         "leakcheck": {"configured": bool(os.getenv("LEAKCHECK_API_KEY", "").strip())},
         "intelx": {"configured": bool(intelx.api_key())},
+        # Per source: does it need a key, and is one set? (LeakCheck works without
+        # one; the key only adds the on-demand per-email lookup.)
+        "breach_providers": {
+            "hibp": {"needs_key": True, "configured": bool(os.getenv("HIBP_API_KEY", "").strip())},
+            "hunter": {"needs_key": True, "configured": bool(os.getenv("HUNTER_API_KEY", "").strip())},
+            "leakcheck": {"needs_key": False, "configured": bool(os.getenv("LEAKCHECK_API_KEY", "").strip())},
+            "proxynova": {"needs_key": False, "configured": True},
+            "crtsh": {"needs_key": False, "configured": True},
+            "grepapp": {"needs_key": False, "configured": True},
+        },
     }
 
 
@@ -714,6 +732,7 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
     tools_runner.set_tool_flags(settings)
     set_user_agent((settings or {}).get("user_agent"))
     intelx.set_config(settings)
+    breach_check.set_config(settings)
     results: dict[str, Any] = {}
     # Handoff channel for full candidate key values extracted by js_secrets.
     # js_secrets.pop("_raw") fills it; secret_verification reads it via closure.
@@ -1000,7 +1019,7 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
                 # Agent findings are appended after the scorecard; tag them and
                 # keep findings_by_category coherent (score/grade untouched —
                 # the scorecard remains purely deterministic).
-                f.setdefault("category", _finding_category("agent", f.get("finding")))
+                f["category"], f["risk"] = _agent_line_class(f)
             result["findings"] = sorted(
                 result["findings"] + agent_result["findings"],
                 key=lambda f: RISK_ORDER.get(f["risk"], 0), reverse=True,
@@ -1298,9 +1317,36 @@ def _breach_evidence(text: str, mod: dict) -> dict | None:
     return None
 
 
+_JS_SECRET_LINES = (
+    (re.compile(r"^\d+ critical secret\(s\) found in JS files"), "critical"),
+    (re.compile(r"^\d+ high-severity secret\(s\) found in JS files"), "high"),
+    (re.compile(r"^\d+ potential secret\(s\) \(medium\) found in JS files"), "medium"),
+)
+MAX_SECRET_EVIDENCE = 25
+
+
+def _js_secret_lines_evidence(text: str, mod: dict) -> dict | None:
+    """Which secrets, where: one 'type · redacted value · file:line' per secret of
+    the severity the line counts. Only the redacted snippet is kept — the full
+    `value` stays in the scan result, never in the finding."""
+    severity = next((sev for rx, sev in _JS_SECRET_LINES if rx.match(text)), None)
+    candidates = text.endswith("found near APIM-related keywords")
+    if severity is None and not candidates:
+        return None
+    rows = [x for x in mod.get("secrets_found") or [] if isinstance(x, dict)
+            and (("candidate" in str(x.get("type")).lower()) if candidates else x.get("severity") == severity)]
+    if not rows:
+        return None
+    lines = []
+    for x in rows[:MAX_SECRET_EVIDENCE]:
+        where = f"{x.get('file') or '?'}" + (f":{x['line']}" if x.get("line") else "")
+        lines.append(f"{x.get('type') or 'Secret'} · {x.get('snippet') or '***'} · {where}")
+    return {"secrets": lines}
+
+
 def _js_secrets_evidence(text: str, mod: dict) -> dict | None:
     if not re.match(r"^JS bundle exposes \d+ API endpoints and \d+ cloud gateway hosts$", text):
-        return None
+        return _js_secret_lines_evidence(text, mod)
     out: dict[str, Any] = {}
     # Lists, not a pre-joined/truncated string: js_secrets already caps these at
     # MAX_ENDPOINTS (50), so the full list is small enough to keep — the UI
@@ -1338,6 +1384,23 @@ _AGENT_TOOL_EVIDENCE_RULES: dict[str, Callable[[str, dict], dict | None]] = {
     "fuzz_paths": lambda text, mod: _path_evidence(text, mod, ("paths_found",)),
     "probe_sensitive_files": lambda text, mod: _path_evidence(text, mod, ("exposed", "admin_panels")),
 }
+
+
+def _agent_line_class(f: dict) -> tuple[str, str]:
+    """(category, risk) of one agent finding line. A tool that wraps ONE module
+    reports the line that module would have reported, so it gets that module's
+    category and per-line risk: "Sensitive subdomain exposed: x" is inventory
+    (info) from the subdomains module, and must not read as HIGH only because
+    the agent step inherited the tool's worst risk. Other tools keep the agent's
+    own category and the step's risk."""
+    text = f.get("finding") or ""
+    m = _AGENT_FINDING_RE.match(text)
+    modules = agent_scan._TOOL_MODULES.get(m.group(1)) if m else None
+    if modules and len(modules) == 1:
+        rest = m.group(2)
+        category = _finding_category(modules[0], rest)
+        return category, finding_risk(f.get("risk") or "low", category, rest)
+    return _finding_category("agent", text), f.get("risk") or "low"
 
 
 def _agent_step_for(text: str, result: dict) -> tuple[str, dict] | None:
@@ -2386,6 +2449,16 @@ class BootstrapRequest(BaseModel):
         return _validate_password(v)
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, v: str) -> str:
+        return _validate_password(v)
+
+
 class UserCreateRequest(BaseModel):
     email: str
     password: str
@@ -2479,6 +2552,34 @@ async def logout(req: Request):
         await audit_log.record("auth.logout", user,
                                ip=req.client.host if req.client else None)
     return {"message": "Logged out"}
+
+
+PASSWORD_CHANGE_RATE_MAX = 5
+_password_change_hits: dict[str, list[float]] = {}
+
+
+@app.post("/api/auth/change-password")
+async def change_password(request: ChangePasswordRequest, req: Request, user=Depends(current_user)):
+    """A user changes their OWN password (any role). Needs the current one, so a
+    stolen session alone cannot lock the owner out. Every session is revoked and
+    a fresh token comes back for this one. Wrong-password answers are 400, never
+    401: the client treats 401 as "session expired" and would log the user out."""
+    if not isinstance(user, User):
+        raise HTTPException(status_code=400, detail="Password change is not available when authentication is disabled")
+    if not _rate_limit_check(f"user:{user.id}", _password_change_hits, PASSWORD_CHANGE_RATE_MAX):
+        raise HTTPException(status_code=429, detail="Too many attempts: try again in a minute")
+    ip = req.client.host if req.client else None
+    if not verify_password(request.current_password, user.password_hash):
+        await audit_log.record("auth.password_change_failed", user, ip=ip)
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    if request.new_password == request.current_password:
+        raise HTTPException(status_code=400, detail="The new password must be different from the current one")
+    user.password_hash = hash_password(request.new_password)
+    await user.save()
+    await revoke_user_tokens(user.id)          # every other session is gone
+    token = await issue_token(user)
+    await audit_log.record("auth.password_change", user, ip=ip)   # the password itself is never logged
+    return _session_payload(user, token)
 
 
 @app.get("/api/auth/me")
@@ -3981,6 +4082,101 @@ async def company_compliance(company_id: int):
     }
 
 
+async def _attack_scope(company_id: int, host: str | None) -> tuple[Company, list[int], str | None]:
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    host = (host or "").strip().lower() or None
+    if host and len(host) > 255:
+        raise HTTPException(status_code=422, detail="host too long")
+    ids = [d.id for d in await Domain.filter(company_id=company_id)]
+    return company, ids, host
+
+
+@app.get("/api/companies/{company_id}/attack")
+async def company_attack(company_id: int, host: str | None = None):
+    """MITRE ATT&CK view of a company, or of one of its hosts (?host=): the
+    techniques its open findings map to and the attack chains they make
+    plausible. Hypotheses built from evidence — nothing is probed here."""
+    company, ids, host = await _attack_scope(company_id, host)
+    result = await attack_chains.analyze_domains(ids, host)
+    chain_review.merge(result["chains"], await _load_chain_reviews(company_id))
+    return {
+        "company_id": company.id,
+        "company_name": company.name,
+        "host": host,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "ai_review": bool(os.getenv("AI_API_KEY", "").strip()),
+        "catalog": attack_map.catalog(),
+        **result,
+    }
+
+
+# ── AI viability review of the chains (suggestion only — see modules/chain_review) ──
+_chain_review_lock = asyncio.Lock()
+
+
+def _chain_reviews_key(company_id: int) -> str:
+    return f"chain_reviews:{company_id}"[:64]
+
+
+async def _load_chain_reviews(company_id: int) -> dict:
+    row = await AppSetting.get_or_none(key=_chain_reviews_key(company_id))
+    return row.value if row is not None and isinstance(row.value, dict) else {}
+
+
+@app.post("/api/companies/{company_id}/attack/review")
+async def review_company_chains(company_id: int, host: str | None = None, force: bool = False,
+                                user=Depends(require_role("operator", "admin"))):
+    """Ask the LLM whether the highest-scoring chains are viable or smoke. The
+    answer is stored beside the chain as a suggestion: score and findings are
+    never touched. Reviews already made on the same evidence are not repeated
+    unless `force`."""
+    _company, ids, host = await _attack_scope(company_id, host)
+    if not os.getenv("AI_API_KEY", "").strip():
+        raise HTTPException(status_code=409, detail="AI is not configured (AI_API_KEY)")
+    async with _chain_review_lock:
+        everything = (await attack_chains.analyze_domains(ids, None))["chains"]
+        stored = await _load_chain_reviews(company_id)
+        scope = [c for c in everything if not host or host in c["hosts"]]
+        todo = chain_review.pending(scope, stored, force)
+        reviewed = 0
+        for i in range(0, len(todo), chain_review.BATCH_SIZE):
+            chunk = todo[i:i + chain_review.BATCH_SIZE]
+            items = [chain_review.build_item(c, n) for n, c in enumerate(chunk)]
+            answers = await asyncio.to_thread(chain_review.review, items)
+            for n, c in enumerate(chunk):
+                if n in answers:
+                    stored[c["id"]] = chain_review.stamp(answers[n], chain_review.chain_hash(c))
+                    reviewed += 1
+        current = {c["id"] for c in everything}
+        stored = {k: v for k, v in stored.items() if k in current}      # chains that no longer exist
+        await AppSetting.update_or_create(key=_chain_reviews_key(company_id), defaults={"value": stored})
+    await audit_log.record("attack.review", user, target=f"company:{company_id}",
+                           detail={"chains": len(todo), "reviewed": reviewed, "host": host or ""})
+    remaining = sum(1 for c in scope if (stored.get(c["id"]) or {}).get("hash") != chain_review.chain_hash(c))
+    return {"requested": len(todo), "reviewed": reviewed, "remaining": remaining}
+
+
+@app.get("/api/companies/{company_id}/attack/navigator")
+async def company_attack_navigator(company_id: int, host: str | None = None):
+    """The same techniques as an ATT&CK Navigator layer (JSON) that a red or
+    blue team can open at mitre-attack.github.io/attack-navigator."""
+    company, ids, host = await _attack_scope(company_id, host)
+    result = await attack_chains.analyze_domains(ids, host)
+    title = f"{company.name} — {host}" if host else company.name
+    layer = attack_chains.navigator_for(
+        result, f"Sauron · {title}",
+        f"Techniques evidenced by open findings, generated by Sauron ASM on "
+        f"{datetime.now(timezone.utc).date().isoformat()}. Score = highest finding risk (1 low … 4 critical).")
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{company.name}_{host}" if host else company.name).strip("_") or "company"
+    return Response(
+        content=json.dumps(layer, ensure_ascii=False),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="sauron_attack_{safe}.json"'},
+    )
+
+
 @app.get("/api/companies/{company_id}/rating-history")
 async def company_rating_history(company_id: int):
     """Score/grade over time per domain of the company — feeds the trend chart."""
@@ -4142,9 +4338,15 @@ async def company_report_pdf(company_id: int, host: str | None = None):
         assets_summary = None
         assets_detail = None
     try:
+        attack = await attack_chains.analyze_domains(
+            [d.id for d in await Domain.filter(company_id=company_id)], (host or "").lower() or None)
+    except Exception as e:
+        logger.warning(f"Company PDF: ATT&CK analysis unavailable for company {company_id}: {e}")
+        attack = None
+    try:
         pdf_bytes = pdf_report.generate_company_pdf(
             f"{company.name} — {host}" if host else company.name,
-            findings_payload["domains"], assets_summary, assets_detail,
+            findings_payload["domains"], assets_summary, assets_detail, attack,
         )
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{company.name}_{host}" if host else company.name).strip("_") or "company"
         return Response(
@@ -4759,6 +4961,18 @@ async def company_hosts(company_id: int):
     return await _build_company_hosts(company)
 
 
+async def _host_open_findings(company_id: int, key: str, apexes: set[str]) -> list[Finding]:
+    """Open findings of one host, riskiest first: its own, plus the domain-level
+    ones that name it (a "sensitive subdomain" line is filed under the apex)."""
+    records = await Finding.filter(domain__company_id=company_id, status="open")
+    out = []
+    for f in sorted(records, key=lambda f: -_sev_rank(f.risk)):
+        f_host = (f.host or "").lower()
+        if f_host == key or (key not in apexes and f_host in apexes | {""} and key in f.text.lower()):
+            out.append(f)
+    return out
+
+
 @app.get("/api/companies/{company_id}/hosts/{host_value}")
 async def company_host_detail(company_id: int, host_value: str):
     company = await Company.get_or_none(id=company_id)
@@ -4812,13 +5026,8 @@ async def company_host_detail(company_id: int, host_value: str):
     # Open findings of this host, plus the domain-level ones that name it (a
     # "sensitive subdomain" line is filed under the apex).
     apexes = {d.domain.lower() for d in collected["domains"]}
-    records = await Finding.filter(domain__company_id=company.id, status="open")
-    for f in sorted(records, key=lambda f: -_sev_rank(f.risk)):
-        f_host = (f.host or "").lower()
-        if f_host == key or (key not in apexes and f_host in apexes | {""} and key in f.text.lower()):
-            related_findings.append({"module": f.module, "finding": f.text, "risk": f.risk})
-        if len(related_findings) >= 50:
-            break
+    for f in (await _host_open_findings(company.id, key, apexes))[:50]:
+        related_findings.append({"module": f.module, "finding": f.text, "risk": f.risk})
 
     return {
         "company_id": company.id,
@@ -4828,6 +5037,72 @@ async def company_host_detail(company_id: int, host_value: str):
         "recent_scans": recent_scans,
         "related_findings": related_findings,
     }
+
+
+async def _host_report_data(company: Company, host_value: str) -> dict:
+    """Everything the per-asset report says about one host."""
+    detail = await company_host_detail(company.id, host_value)       # 404s when unknown
+    host = detail["host"]
+    key = host["value"].lower()
+    domains = await Domain.filter(company_id=company.id)
+    apexes = {d.domain.lower() for d in domains}
+
+    findings = [{
+        "module": f.module, "finding": f.text, "risk": f.risk, "category": f.category,
+        "first_seen_at": f.first_seen_at.isoformat() if f.first_seen_at else None,
+    } for f in await _host_open_findings(company.id, key, apexes)]
+
+    inventory = await _technology_inventory()
+    results: dict[int, VulnCheckResult] = {
+        r.alert_id: r for r in await VulnCheckResult.filter(host__iexact=key)}
+    cves: list[dict] = []
+    for alert in await VulnAlert.filter(dismissed=False):
+        exposed, _safe = vuln_alerts.exposure(alert, inventory)
+        mine = next((h for h in exposed if h["host"].lower() == key and h.get("company_id") == company.id), None)
+        if mine is None:
+            continue
+        res = results.get(alert.id)
+        cves.append({
+            "cve_id": alert.cve_id, "title": alert.title, "cvss": alert.cvss, "epss": alert.epss,
+            "kev": alert.kev, "status": mine["status"], "tech": mine["tech"], "version": mine.get("version"),
+            "check": ({"status": res.status, "detail": res.detail,
+                       "stale": res.template_hash != alert.check_hash} if res else None),
+        })
+    cves.sort(key=lambda c: (not c["kev"], -(c["cvss"] or 0), c["cve_id"]))
+
+    return {
+        "company_name": company.name,
+        "host": host,
+        "waf": await _waf_state(host["value"]),
+        "findings": findings,
+        "cves": cves,
+        "attack": await attack_chains.analyze_domains([d.id for d in domains], key),
+        "history": detail["history"][:25],
+        "recent_scans": detail["recent_scans"],
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/companies/{company_id}/hosts/{host_value}/report.pdf")
+async def company_host_report_pdf(company_id: int, host_value: str):
+    """PDF report of ONE asset: what it exposes, its open findings, CVEs that
+    affect it, WAF, ATT&CK chains through it and its recent changes. The company
+    report (…/report.pdf) stays the portfolio view; this is the detail view."""
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    data = await _host_report_data(company, host_value)
+    try:
+        pdf_bytes = pdf_report.generate_host_pdf(data)
+    except Exception as e:
+        logger.error(f"Host PDF generation error for {company_id}/{host_value}: {e}")
+        raise HTTPException(status_code=500, detail="PDF generation failed")
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", data["host"]["value"]).strip("_") or "asset"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="sauron_asset_{safe}.pdf"'},
+    )
 
 
 # ── Vulnerability alerts ─────────────────────────────────────────────────────
@@ -4852,33 +5127,69 @@ async def _technology_inventory() -> list[dict]:
     return out
 
 
-async def _waf_state(host: str) -> dict:
-    """WAF verdict for one host from its latest scan that ran the waf module:
-    {"status": "yes"|"no"|"unchecked", "names": [...], "cdn": [...], "at": date}.
+attack_chains.inventory_provider = _technology_inventory   # alerts count in the attack chains
+
+
+WAF_SCANS_PER_HOST = 3          # latest scans of a host looked at for a verdict
+WAF_RESULT_CHUNK = 25           # scan results (big JSON) held in memory at once
+
+
+def _waf_verdict(waf: dict, started) -> dict | None:
+    if waf.get("status") != "ok":
+        return None
+    return {"status": "yes" if waf.get("waf_found") else "no",
+            "names": list(waf.get("waf_names") or [])[:4],
+            "cdn": list(waf.get("cdn_names") or [])[:4],
+            "at": started.isoformat() if started else None}
+
+
+async def _waf_states(hosts) -> dict[str, dict]:
+    """WAF verdict per host ({host.lower(): state}) from each host's latest scan
+    that ran the waf module: {"status": "yes"|"no"|"unchecked", "names", "cdn", "at"}.
     "no" only means no WAF was detected by fingerprinting; "unchecked" means no
-    scan of that host (or of the domain, for the apex) got a verdict."""
-    wanted = host.strip().lower()
-    scans = await Scan.filter(status="completed").filter(
-        Q(scan_target__iexact=wanted)
-        | ((Q(scan_target__isnull=True) | Q(scan_target="")) & Q(domain__domain__iexact=wanted))
-    ).order_by("-started_at").limit(3).values_list("result", "started_at")
-    for result, started in scans:
-        waf = ((result or {}).get("modules") or {}).get("waf") or {}
-        if waf.get("status") == "ok":
-            return {"status": "yes" if waf.get("waf_found") else "no",
-                    "names": list(waf.get("waf_names") or [])[:4],
-                    "cdn": list(waf.get("cdn_names") or [])[:4],
-                    "at": started.isoformat() if started else None}
-    return {"status": "unchecked", "names": [], "cdn": [], "at": None}
+    scan of that host (or of the domain, for the apex) got a verdict.
+
+    A host's own scans are those with scan_target = host; the apex's are the
+    domain scans without a target. Scan results are large, so the scans are
+    picked from light columns first and only the chosen ones are read, in chunks."""
+    wanted = {h.strip().lower() for h in hosts if h}
+    out = {h: {"status": "unchecked", "names": [], "cdn": [], "at": None} for h in wanted}
+    if not wanted:
+        return out
+    by_host: dict[str, list[tuple[Any, str]]] = {}
+    for sid, target, started, apex in await Scan.filter(status="completed").values_list(
+            "id", "scan_target", "started_at", "domain__domain"):
+        key = (target or apex or "").strip().lower()
+        if key in wanted:
+            by_host.setdefault(key, []).append((started, sid))
+    picked: dict[str, list[tuple[Any, str]]] = {}
+    for host, scans in by_host.items():
+        picked[host] = sorted(scans, key=lambda x: x[0], reverse=True)[:WAF_SCANS_PER_HOST]
+    ids = sorted({sid for scans in picked.values() for _, sid in scans})
+    waf_of: dict[str, dict] = {}
+    for i in range(0, len(ids), WAF_RESULT_CHUNK):
+        for sid, result in await Scan.filter(id__in=ids[i:i + WAF_RESULT_CHUNK]).values_list("id", "result"):
+            waf_of[sid] = ((result or {}).get("modules") or {}).get("waf") or {}
+    for host, scans in picked.items():
+        for started, sid in scans:
+            verdict = _waf_verdict(waf_of.get(sid) or {}, started)
+            if verdict:
+                out[host] = verdict
+                break
+    return out
+
+
+async def _waf_state(host: str) -> dict:
+    """WAF verdict for one host (see _waf_states)."""
+    return (await _waf_states([host]))[host.strip().lower()]
 
 
 async def _attach_waf(alerts: list[dict]) -> None:
-    """Add `waf` to every host row of the serialized alerts (one lookup per host)."""
-    hosts = {h["host"] for a in alerts for h in a["hosts"]}
-    states = {host: await _waf_state(host) for host in hosts}
+    """Add `waf` to every host row of the serialized alerts."""
+    states = await _waf_states(h["host"] for a in alerts for h in a["hosts"])
     for a in alerts:
         for h in a["hosts"]:
-            h["waf"] = states[h["host"]]
+            h["waf"] = states[h["host"].strip().lower()]
 
 
 async def _auto_verify_after_refresh() -> None:
@@ -5044,10 +5355,12 @@ def _assets_csv_rows(payload: dict) -> list[dict]:
 
     for item in assets.get("subdomains", []):
         row = _base("subdomain", item)
+        row["host"] = row["host"] or item.get("value", "")
         row["ips"] = ";".join(item.get("ips") or [])
         rows.append(row)
     for item in assets.get("ips", []):
         row = _base("ip", item)
+        row["host"] = row["host"] or item.get("value", "")
         row["domain"] = ";".join(item.get("domains") or [])
         row["ips"] = item.get("value", "")
         row["ports"] = ";".join(str(p.get("port")) for p in item.get("open_ports") or [] if p.get("port"))
@@ -5068,11 +5381,292 @@ def _assets_csv_rows(payload: dict) -> list[dict]:
         rows.append(row)
     for item in assets.get("ports", []):
         row = _base("port", item)
+        row["host"] = row["host"] or item.get("ip") or ""
         row["detail"] = item.get("service") or ""
         row["ips"] = item.get("ip") or ""
         row["ports"] = str(item.get("port") or "")
         rows.append(row)
     return rows
+
+
+# ── Host × IP export ──────────────────────────────────────────────────────────
+# One row per (host, IP) pair — a host with two IPs gets two rows and the host
+# repeats; an IP no known name resolves to gets a row with an empty host. Ports
+# belong to the IP of the row, technology / WAF / findings / CVEs to the host, so
+# each value sits on the row it is true for. `first_of_host` / `first_of_ip`
+# mark one row per unique host / IP (filter them to count or sum without dupes).
+HOSTS_CSV_COLUMNS = [
+    "company_id", "company_name", "domain", "subdomain", "host", "ip", "kind", "hosts_on_ip",
+    "open_ports", "risky_ports",
+    "technologies", "waf", "waf_names", "cdn", "waf_checked_at", "last_scan",
+    "risk", "grade", "open_findings", "critical", "high", "medium", "low",
+    "cves", "kev_cves", "admin_panels", "admin_paths", "exposed_files", "exposed_paths", "endpoints",
+    "first_seen", "last_seen", "is_new", "first_of_host", "first_of_ip",
+]
+CELL_PATHS = 10      # paths listed in one cell; the host + path export has them all
+NAME_KINDS = ("domain", "subdomain")
+
+
+async def _host_cve_counts() -> dict[tuple, dict]:
+    """{(company_id, host): {"cves": n, "kev": n}} over the live vulnerability alerts."""
+    inventory = await _technology_inventory()
+    counts: dict[tuple, dict] = {}
+    for alert in await VulnAlert.filter(dismissed=False):
+        exposed, _safe = vuln_alerts.exposure(alert, inventory)
+        for h in exposed:
+            cell = counts.setdefault((h.get("company_id"), h["host"].lower()), {"cves": 0, "kev": 0})
+            cell["cves"] += 1
+            cell["kev"] += 1 if alert.kev else 0
+    return counts
+
+
+async def _open_finding_counts(company_id: int) -> dict[str, dict[str, int]]:
+    """{host: {risk: n}} of the open findings, by the host each is filed on."""
+    out: dict[str, dict[str, int]] = {}
+    for host, apex, risk in await Finding.filter(domain__company_id=company_id, status="open").values_list(
+            "host", "domain__domain", "risk"):
+        cell = out.setdefault((host or apex or "").lower(), {})
+        cell[risk] = cell.get(risk, 0) + 1
+    return out
+
+
+async def _ip_facts() -> dict[str, dict]:
+    """{ip: {"names": {hostnames that resolve to it}, "ports": [{port, service}]}}.
+    Ports are measured on the IP, never on a name, so they are read per IP."""
+    facts: dict[str, dict] = {}
+
+    def cell(ip: str) -> dict:
+        return facts.setdefault(ip, {"names": set(), "ports": {}})
+
+    for ip, meta in await Asset.filter(type="ip").values_list("value", "metadata"):
+        meta = meta or {}
+        c = cell(ip)
+        c["names"].update(str(n).lower() for n in meta.get("domains") or [])
+        for p in meta.get("open_ports") or []:
+            if isinstance(p, dict) and p.get("port"):
+                c["ports"][p["port"]] = p.get("service")
+    # "ip:port" rows are a second record of the same thing; they fill gaps.
+    for value, meta in await Asset.filter(type="port").values_list("value", "metadata"):
+        ip, _, port = value.partition(":")
+        if ip and port.isdigit():
+            cell(ip)["ports"].setdefault(int(port), (meta or {}).get("service"))
+    return facts
+
+
+async def _last_scan_dates(hosts) -> dict[str, str]:
+    """{host.lower(): YYYY-MM-DD} of the latest completed scan that actually
+    ran modules on it (its own host scan, or a full scan for the apex). A host
+    missing here was never scanned, so a blank technology or WAF means "not
+    looked at", not "nothing found"."""
+    wanted = {h.lower() for h in hosts}
+    latest: dict[str, Any] = {}
+    for target, started, apex in await Scan.filter(status="completed", kind__in=["full", "host"]).values_list(
+            "scan_target", "started_at", "domain__domain"):
+        key = (target or apex or "").lower()
+        if key in wanted and started and (key not in latest or started > latest[key]):
+            latest[key] = started
+    return {k: v.date().isoformat() for k, v in latest.items()}
+
+
+def _subdomain_of(host: str, apex: str) -> str:
+    """'api.dev.acme.com' under 'acme.com' -> 'api.dev'; the apex itself -> ''."""
+    host, apex = (host or "").lower(), (apex or "").lower()
+    return host[: -len(apex) - 1] if apex and host.endswith("." + apex) else ""
+
+
+def _path_of(value: str | None) -> str:
+    """The path part of a URL; a bare path is kept as is."""
+    value = (value or "").strip()
+    return (urlparse(value).path or "/") if "://" in value else value
+
+
+def _paths_cell(paths: list[str]) -> str:
+    paths = [p for p in paths if p]
+    shown = ";".join(paths[:CELL_PATHS])
+    return shown + (f";(+{len(paths) - CELL_PATHS} more)" if len(paths) > CELL_PATHS else "")
+
+
+def _host_ip_row(company: Company, h: dict | None, ip: str, ip_facts: dict, findings: dict,
+                 cves: dict, waf: dict, last_scan: str) -> dict:
+    """One CSV row. `h` is the host (None for an IP no known name resolves to)."""
+    h = h or {}
+    key = (h.get("value") or "").lower()
+    ports = sorted(ip_facts.get("ports", {}).items())
+    risk = findings or {}
+    return {
+        "company_id": company.id,
+        "company_name": company.name,
+        "host": h.get("value") or "",
+        "ip": ip,
+        "kind": h.get("kind") or "ip",
+        "domain": h.get("domain") or "",
+        "subdomain": _subdomain_of(h.get("value") or "", h.get("domain") or ""),
+        # Names known on this IP, the host itself counted: 1 = the ports are its own.
+        "hosts_on_ip": len(ip_facts.get("names", set()) | ({key} if key else set())) if ip else 0,
+        "open_ports": ";".join(f"{port}/{service or '?'}" for port, service in ports),
+        "risky_ports": ";".join(str(port) for port, _ in ports if port in port_scan.FLAGGED_PORTS),
+        "technologies": ";".join(
+            f"{t['name']} {t['version']}" if t.get("version") else t["name"]
+            for t in h.get("technologies") or []),
+        "waf": waf["status"],
+        "waf_names": ";".join(waf["names"]),
+        "cdn": ";".join(waf["cdn"]),
+        "waf_checked_at": (waf["at"] or "")[:10],
+        "last_scan": last_scan,
+        "risk": h.get("risk") or "",
+        "grade": h.get("grade") or "",
+        "open_findings": sum(risk.values()),
+        **{k: risk.get(k, 0) for k in ("critical", "high", "medium", "low")},
+        "cves": cves.get("cves", 0),
+        "kev_cves": cves.get("kev", 0),
+        "admin_panels": len(h.get("admin_panels") or []),
+        "admin_paths": _paths_cell([_path_of(a.get("url")) for a in h.get("admin_panels") or []]),
+        "exposed_files": len(h.get("exposed_files") or []),
+        "exposed_paths": _paths_cell([_path_of(f.get("path") or f.get("url")) for f in h.get("exposed_files") or []]),
+        "endpoints": len(h.get("endpoints") or []),
+        "first_seen": (h.get("first_seen") or "")[:10],
+        "last_seen": (h.get("last_seen") or "")[:10],
+        "is_new": "true" if h.get("is_new") else "false",
+        "first_of_host": "",
+        "first_of_ip": "",
+    }
+
+
+async def _hosts_export_rows(companies: list[Company]) -> list[dict]:
+    payloads = [(c, (await _build_company_hosts(c))["hosts"]) for c in companies]
+    names = [h["value"] for _, hosts in payloads for h in hosts]
+    waf = await _waf_states(names)
+    scanned = await _last_scan_dates(names)
+    facts = await _ip_facts()
+    cves = await _host_cve_counts()
+    rows: list[dict] = []
+    seen_hosts: set[tuple] = set()
+    seen_ips: set[str] = set()
+    for company, hosts in payloads:
+        findings = await _open_finding_counts(company.id)
+        named = [h for h in hosts if h["kind"] in NAME_KINDS]
+        covered: set[str] = set()
+        pairs: list[tuple[dict | None, str]] = []
+        for h in named:
+            ips = sorted(h.get("ips") or []) or [""]      # a host with no IP still gets its row
+            covered.update(ips)
+            pairs.extend((h, ip) for ip in ips)
+        # IPs in the inventory that none of the company's names resolve to.
+        pairs.extend((None, h["value"]) for h in hosts if h["kind"] == "ip" and h["value"] not in covered)
+        for h, ip in pairs:
+            key = ((h or {}).get("value") or ip).lower()
+            row = _host_ip_row(company, h, ip, facts.get(ip, {}), findings.get(key, {}) if h else {},
+                               cves.get((company.id, key), {}) if h else {}, waf[key],
+                               scanned.get(key, ""))
+            host_id = (company.id, key)
+            row["first_of_host"] = "true" if h and host_id not in seen_hosts else "false"
+            row["first_of_ip"] = "true" if ip and ip not in seen_ips else "false"
+            if h:
+                seen_hosts.add(host_id)
+            if ip:
+                seen_ips.add(ip)
+            rows.append(row)
+    return rows
+
+
+def _hosts_export_response(rows: list[dict], fmt: str, filename: str) -> Response:
+    if fmt == "json":
+        return Response(content=json.dumps(rows, ensure_ascii=False, default=str),
+                        media_type="application/json",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=HOSTS_CSV_COLUMNS)
+    writer.writeheader()
+    writer.writerows(rows)
+    return Response(content=buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}.csv"'})
+
+
+@app.get("/api/companies/host-inventory/export")
+async def export_all_companies_hosts(format: str = Query(default="csv")):
+    """Every host of every company, one row each — ports, technologies, WAF,
+    open findings and CVEs in the same row (the asset export is one row per
+    asset of each type, so no row carries all of them)."""
+    if format not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+    return _hosts_export_response(await _hosts_export_rows(await Company.all().order_by("name")),
+                                  format, "all_hosts")
+
+
+@app.get("/api/companies/{company_id}/host-inventory/export")
+async def export_company_hosts(company_id: int, format: str = Query(default="csv")):
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    if format not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", company.name).strip("_") or "company"
+    return _hosts_export_response(await _hosts_export_rows([company]), format, f"{safe}_hosts")
+
+
+# ── Host × path export: every path found on a host, one row each ─────────────
+PATHS_CSV_COLUMNS = [
+    "company_id", "company_name", "domain", "subdomain", "host", "ips", "type", "path", "url",
+    "detail", "http_status", "risk",
+]
+
+
+async def _host_paths_rows(companies: list[Company]) -> list[dict]:
+    """Endpoints, admin panels and exposed files of every named host. Joins the
+    host + IP export on (company_id, host)."""
+    rows: list[dict] = []
+    for company in companies:
+        for h in (await _build_company_hosts(company))["hosts"]:
+            if h["kind"] not in NAME_KINDS:
+                continue
+            base = {"company_id": company.id, "company_name": company.name, "domain": h.get("domain") or "",
+                    "subdomain": _subdomain_of(h["value"], h.get("domain") or ""), "host": h["value"],
+                    "ips": ";".join(sorted(h.get("ips") or [])), "url": "", "detail": "", "http_status": "", "risk": ""}
+            for e in h.get("endpoints") or []:
+                rows.append(base | {"type": "endpoint", "path": _path_of(e.get("path")), "detail": e.get("source") or ""})
+            for a in h.get("admin_panels") or []:
+                url = a.get("url") or ""
+                rows.append(base | {"type": "admin_panel", "path": _path_of(url), "url": url,
+                                    "http_status": a["http_status"] if a.get("http_status") is not None else "",
+                                    "risk": a.get("severity") or ""})
+            for f in h.get("exposed_files") or []:
+                rows.append(base | {"type": "exposed_file", "path": _path_of(f.get("path") or f.get("url")), "url": f.get("url") or "",
+                                    "detail": f.get("description") or "", "risk": f.get("risk") or ""})
+    return rows
+
+
+def _paths_export_response(rows: list[dict], fmt: str, filename: str) -> Response:
+    if fmt == "json":
+        return Response(content=json.dumps(rows, ensure_ascii=False, default=str),
+                        media_type="application/json",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=PATHS_CSV_COLUMNS)
+    writer.writeheader()
+    writer.writerows(rows)
+    return Response(content=buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}.csv"'})
+
+
+@app.get("/api/companies/host-paths/export")
+async def export_all_companies_paths(format: str = Query(default="csv")):
+    """Every path found on every host (endpoints, admin panels, exposed files),
+    one row each, with company / domain / subdomain / host to filter by."""
+    if format not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+    return _paths_export_response(await _host_paths_rows(await Company.all().order_by("name")),
+                                  format, "all_host_paths")
+
+
+@app.get("/api/companies/{company_id}/host-paths/export")
+async def export_company_paths(company_id: int, format: str = Query(default="csv")):
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    if format not in ("csv", "json"):
+        raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", company.name).strip("_") or "company"
+    return _paths_export_response(await _host_paths_rows([company]), format, f"{safe}_paths")
 
 
 SUMMARY_CSV_COLUMNS = [
@@ -5508,6 +6102,7 @@ async def get_schedule(domain_id: int):
 # ── App settings ───────────────────────────────────────────────────────────────
 class SettingsUpdateRequest(BaseModel):
     enabled_modules: dict[str, bool] | None = None
+    breach_sources: dict[str, bool] | None = None
     agent_default_steps: int | None = None
     default_interval_hours: int | None = None
     agent_mode_default: bool | None = None
@@ -5630,12 +6225,28 @@ async def get_settings():
 
 @app.put("/api/settings")
 async def update_settings(request: SettingsUpdateRequest, user=Depends(require_role("admin"))):
+    current = await _load_settings()
+    enabled_modules = None
     if request.enabled_modules is not None:
         unknown = sorted(set(request.enabled_modules) - set(SCAN_MODULE_NAMES))
         if unknown:
             raise HTTPException(status_code=400, detail=f"Unknown module(s): {', '.join(unknown)}")
+        # The UI sends only the module that changed: keep the others as they are
+        # (storing the partial map used to switch every other module back on).
+        enabled_modules = {**current["enabled_modules"], **request.enabled_modules}
+    breach_sources = None
+    if request.breach_sources is not None:
+        unknown = sorted(set(request.breach_sources) - set(breach_check.SOURCES))
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"Unknown breach source(s): {', '.join(unknown)}")
+        if (enabled_modules or current["enabled_modules"]).get("breach") is False:
+            raise HTTPException(status_code=409,
+                                detail="Turn on the Breaches & leaks module before changing its sources")
+        # A partial change keeps the switches it does not mention.
+        breach_sources = {**current["breach_sources"], **request.breach_sources}
     updates = {
-        "enabled_modules": request.enabled_modules,
+        "enabled_modules": enabled_modules,
+        "breach_sources": breach_sources,
         "agent_default_steps": request.agent_default_steps,
         "default_interval_hours": request.default_interval_hours,
         "agent_mode_default": request.agent_mode_default,

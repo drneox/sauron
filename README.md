@@ -1,5 +1,9 @@
 # SAURON ASM
 
+<p align="center">
+  <img src="https://repository-images.githubusercontent.com/1379076895/c73de05c-e09a-44c6-af00-c0d63f7acafc" alt="Sauron ASM — open source attack surface management. Know your surface before they do." width="100%">
+</p>
+
 **External Attack Surface Management platform** — discover, monitor and assess everything your organization exposes to the internet, from a single dashboard.
 
 Sauron maps your company's external footprint (domains, subdomains, IPs, open ports, endpoints, technologies, mobile apps, exposed files, admin panels), scans it for vulnerabilities and misconfigurations, tracks how the surface changes over time, and uses an AI layer to cut through the noise.
@@ -14,14 +18,18 @@ Sauron maps your company's external footprint (domains, subdomains, IPs, open po
 - **Multi-source discovery** — crt.sh (incl. O= organization match), Certificate Spotter, Wayback Machine, permutations, grep.app, GitHub, reverse IP, and optional SecurityTrails / OTX / Hunter / HIBP keys.
 - **AI-assisted discovery** — an LLM brainstorms likely domains for a company and verifies them (DNS/HTTP) before they enter the inventory; mobile apps found in the App Store / Google Play are classified by the LLM as official / suspicious / unrelated.
 - **Review workflow** — suspicious assets (e.g. third-party apps with colliding brand names) can be approved (become officially monitored) or rejected, individually or in bulk.
-- **Real scanning tools** — nuclei, subfinder, httpx, katana, naabu and trufflehog ship inside the backend image, alongside ~34 built-in modules: TLS, headers, cookies, email security (SPF/DMARC), exposed files, admin panels, JS secret mining, cloud buckets, API/docs exposure (incl. Postman & GitHub), credential combo leaks, smart fuzzing with curated wordlists + LLM-directed paths, and more.
+- **Real scanning tools** — nuclei, subfinder, httpx, katana, naabu and trufflehog ship inside the backend image, alongside ~34 built-in modules: TLS, headers, cookies, email security (SPF/DMARC), exposed files, admin panels, JS secret mining, cloud buckets, API/docs exposure (incl. Postman & GitHub), credential combo leaks, smart fuzzing with curated wordlists + LLM-directed paths (it backs off on WAF walls and stops when a host stops answering), and more.
 - **Discovery vs. vulnerability scanning are separate pipelines** — each has its own enable switch and recurrence (daily / weekly / monthly) per domain, per company and globally. Vulnerability scans can skip discovery and only assess inventoried assets.
 - **Agent Scan** — an autonomous AI agent that reasons over the deterministic results, picks next steps and narrates what it's doing in real time.
 - **Security rating** — Xpanse-style letter grade per domain and per company, with saturation-aware scoring, historical trend charts, and coherent badge/grade caps.
 - **Remediation workflow** — persistent findings with fingerprinting (open / accepted / fixed), auto-fixed detection on subsequent full scans, and compliance mapping to NIST CSF, ISO 27001, PCI DSS and CIS Controls.
+- **Vulnerability alerts** — public feeds (CISA KEV, NVD, CVE.org, FIRST EPSS) are matched against the technologies detected on your hosts: each alert lists the affected hosts (with their WAF) and can be exported to CSV. Exposure can be confirmed with **nuclei** using read-only templates — official ones or AI-written — that a person reviews and approves; an optional automatic mode writes, approves and runs them after each feed refresh.
+- **Breaches & leaks** — a per-domain breach report from several sources, each with its own switch in Settings (HIBP, Hunter, LeakCheck, ProxyNova, crt.sh, grep.app), plus IntelX: the domain's emails, which of them appear in leaks or pastes, and the hosts those leaks name (they join the inventory). Credentials are revealed only on demand, matched on the exact email, and never stored. A LeakCheck key adds an on-demand per-email lookup.
+- **MITRE ATT&CK and attack chains** — open findings are mapped to ATT&CK techniques (v20.1) and combined into attack-path hypotheses (leaked credentials + reachable login, exploitable public app — including monitored vulnerability alerts, marked unverified until nuclei confirms them —, exposed secrets, spoofable email…), per company or per host, each with the cheapest step to fix to break it. An optional **AI viability review** (one click, suggestion only) rates each chain plausible / weak / unlikely, says what is missing to be sure and proposes a read-only next step; it never changes the score. Exports an ATT&CK Navigator layer and a PDF section; nothing is probed or exploited to build them.
+- **Exports and reports** — CSV/JSON exports, global or per company: the asset inventory, a **host × IP** inventory (one row per host and IP pair: company, domain, subdomain, host, IP, ports, technologies, WAF, findings, CVEs) and every **path** found on each host. PDF reports per company and per asset.
 - **SauronBot** — a cheerful in-app AI assistant (floating chat or full page) that answers questions about companies, assets, scans, dates and findings, with guardrails against prompt injection and secret redaction.
 - **Dashboards that match** — the global dashboard and the per-company dashboard are the same component; one is just pre-filtered. Both support date-range comparison (deltas between any two scans).
-- **RBAC + edge gate** — users with viewer / operator / admin roles, plus an optional HTTP-Basic network gate with IP whitelist in front of the app login.
+- **RBAC + edge gate** — users with viewer / operator / admin roles (any user can change their own password; doing so signs out their other sessions), plus an optional HTTP-Basic network gate with IP whitelist in front of the app login.
 - **Notifications** — webhook (Slack/Discord/generic) on new assets, critical findings and grade changes.
 - **Proxy pool** — optional outbound IP rotation via proxy file or rotating gateway.
 - **i18n** — full English / Spanish UI, switchable at runtime.
@@ -67,6 +75,7 @@ With `AUTH_ENABLED=true` and zero users, the first visit offers **bootstrap**: c
 | `PROXY_ENABLED` / `PROXY_FILE` / `PROXY_GATEWAY` | Outbound IP rotation |
 | `NOTIFY_WEBHOOK_URL` / `NOTIFY_ON` / `DASHBOARD_URL` | Delta notifications |
 | `SECURITYTRAILS_API_KEY` / `OTX_API_KEY` / `HIBP_API_KEY` / `HUNTER_API_KEY` / `GITHUB_TOKEN` | Optional discovery sources |
+| `LEAKCHECK_API_KEY` | Optional, paid. Enables the on-demand per-email LeakCheck lookup on breach findings; never used during scans |
 | `INTELX_API_KEY` / `INTELX_API_URL` | Optional. IntelX: domain emails and which of them appear in leaks/pastes (breach report). On/off and email cap in Settings; free keys need `INTELX_API_URL=https://free.intelx.io` |
 
 See [`.env.example`](.env.example) for the full annotated list.
