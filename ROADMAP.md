@@ -16,6 +16,15 @@ Hybrid RAG: keep tool-calling as the backbone for structured data, add one seman
 ### Host-scan fan-out
 After a full vulnerability scan, automatically enqueue per-host scans for alive inventoried hosts — capped (`host_scan_max_targets`), delta-aware (only never-scanned / changed / stale hosts), aliveness-probed first. Settings toggle, off by default.
 
+### Agent findings that repeat a deterministic one
+The agent's tool lines (`[enumerate_subdomains] …`) and the deterministic modules often report the same fact on the same host, as two findings. Lines from single-module tools now take the module's category and per-line risk, but they are still stored twice; dedupe on (host, text) at persistence and decide whether to keep the "also seen by the agent" mark.
+
+### Proactive insights
+Persist "what changed" notices (new critical chains, KEV alerts touching the inventory, grade drops, new hosts) when a scan or feed refresh finishes, show them as a badge in the app and let SauronBot mention them when opened; optionally reuse the webhook. Deterministic first, LLM narration later.
+
+### Per-host ports
+Ports are measured per IP and rolled up to the hosts that resolve to it. Probing host:port with SNI / Host headers would give real per-host ports on shared IPs.
+
 ## Security follow-ups (from the pre-release audit)
 
 - **SSRF pinning (DNS rebinding)**: resolve-pin the validated IP through the actual connection, or verify the peer IP after connect, in `modules/common.py`

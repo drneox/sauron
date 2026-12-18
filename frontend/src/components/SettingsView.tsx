@@ -11,6 +11,7 @@ import {
   Bot,
   Clock,
   Cloud,
+  Database,
   Fingerprint,
   GitFork,
   Globe,
@@ -319,6 +320,20 @@ export default function SettingsView() {
     } catch (err) {
       setSettings(prev)
       setError(errorMessage(err, t('settings.intelxError')))
+    }
+  }
+
+  const saveBreachSource = async (name: string, enabled: boolean) => {
+    if (!settings) return
+    const prev = settings
+    setSettings({ ...settings, breach_sources: { ...settings.breach_sources, [name]: enabled } })
+    try {
+      const { data } = await axios.put<AppSettings>('/api/settings', { breach_sources: { [name]: enabled } })
+      setSettings(data)
+      setError('')
+    } catch (err) {
+      setSettings(prev)
+      setError(errorMessage(err, t('settings.breachError')))
     }
   }
 
@@ -817,6 +832,51 @@ export default function SettingsView() {
               <p className="text-xs text-dark-500 mt-1 leading-relaxed">{t('settings.vulnVerifyAutoDesc')}</p>
             </div>
           </SectionCard>
+
+          {/* Breach & leak sources: only editable while the module is on */}
+          {(() => {
+            const breachOn = settings.enabled_modules?.breach !== false
+            const sources = Object.keys(settings.breach_providers ?? {})
+            return (
+              <SectionCard title={t('settings.breachTitle')} icon={<Database />}>
+                <p className="text-xs text-dark-500 mb-3 leading-relaxed">{t('settings.breachDesc')}</p>
+                {!breachOn && (
+                  <p className="text-xs rounded-md bg-amber-50 border border-amber-200 text-amber-800 px-2.5 py-1.5 mb-3">
+                    {t('settings.breachModuleOff')}
+                  </p>
+                )}
+                <div className="space-y-2.5">
+                  {sources.map((name) => {
+                    const info = settings.breach_providers![name]
+                    const on = settings.breach_sources?.[name] ?? true
+                    return (
+                      <div key={name} className={clsx('flex items-start gap-3', !breachOn && 'opacity-60')}>
+                        <div className="pt-0.5">
+                          <Switch checked={on} disabled={!breachOn} onChange={(v) => saveBreachSource(name, v)} />
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm text-dark-200">{t(`settings.breachSrc.${name}.name`)}</span>
+                            {info.needs_key ? (
+                              <StatusChip ok={info.configured} okLabel={t('settings.breachKeySet')} badLabel={t('settings.breachKeyMissing')} />
+                            ) : (
+                              <span className="chip bg-dark-900/60 text-dark-400 border-dark-800">{t('settings.breachNoKey')}</span>
+                            )}
+                          </div>
+                          <p className="text-xs text-dark-500 leading-relaxed">{t(`settings.breachSrc.${name}.desc`)}</p>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+                <p className="text-xs text-dark-500 mt-4 leading-relaxed border-t border-dark-800 pt-3">
+                  {t('settings.breachIntelxNote', {
+                    state: (settings.intelx_enabled ?? true) ? t('settings.breachOn') : t('settings.breachOff'),
+                  })}
+                </p>
+              </SectionCard>
+            )
+          })()}
 
           {/* Leaked emails (IntelX) in the domain breach report */}
           <SectionCard title={t('settings.intelxTitle')} icon={<Skull />}>
