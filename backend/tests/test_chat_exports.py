@@ -216,6 +216,49 @@ class ExportResultTests(ExportBase):
         self.assertEqual((out["ready"], out["rows"]), (False, 0))
 
 
+class PreviewTests(ExportBase):
+    def many_hosts(self, n=25):
+        rows = [{"company_id": 1, "company_name": "Acme", "host": f"h{i}.acme.com", "ip": f"1.1.1.{i}",
+                 "waf": "no" if i % 2 == 0 else "yes", "open_ports": "80", "technologies": "nginx",
+                 "open_findings": "1", "risk": "high", "password_hash": "never-shown"} for i in range(n)]
+        return patch.dict(main.EXPORT_SETS, {"hosts": ("host-inventory", main.HOSTS_CSV_COLUMNS, AsyncMock(return_value=rows))})
+
+    async def test_the_chat_gets_a_page_of_rows_and_the_button_for_all_of_them(self):
+        with self.many_hosts():
+            out = await main._chat_export("hosts", None, ["waf:eq:no"])
+        self.assertEqual(out["rows"], 13)
+        self.assertEqual((out["returned"], out["truncated"], out["next_offset"]), (10, True, 10))
+        self.assertEqual(len(out["preview"]), 10)
+        self.assertTrue(out["ready"])
+        self.assertEqual(out["download"]["rows"], 13)                                # the file has every row
+        self.assertEqual(set(out["preview"][0]), set(main.PREVIEW_COLUMNS["hosts"]))  # only the short column set
+        self.assertNotIn("never-shown", json.dumps(out["preview"]))
+
+    async def test_the_preview_pages_with_offset_but_the_file_does_not(self):
+        with self.many_hosts():
+            first = await main._chat_export("hosts", None, ["waf:eq:no"])
+            last = await main._chat_export("hosts", None, ["waf:eq:no"], offset=10)
+        self.assertEqual((last["returned"], last["truncated"], last["next_offset"]), (3, False, None))
+        self.assertEqual(first["download"]["url"], last["download"]["url"])
+        self.assertNotIn("offset", last["download"]["url"])
+
+    async def test_a_filter_that_matches_nothing_says_which_values_exist(self):
+        with self.many_hosts():
+            out = await main._chat_export("hosts", None, ["waf:eq:No WAF detected"])
+        self.assertFalse(out["ready"])
+        self.assertNotIn("download", out)
+        self.assertEqual(out["valid_values"], {"waf": ["no", "yes"]})
+        self.assertIn("NOT the filtered result", out["note"])
+        self.assertEqual(out["hosts_by_waf_scope"], "all hosts of the scope, before the filters")
+
+    async def test_the_tool_passes_the_offset_to_the_provider(self):
+        provider = AsyncMock(return_value={"ready": True})
+        with patch.object(chat, "export_provider", provider):
+            await chat._tool_export_csv("hosts", offset="20")
+        self.assertEqual(provider.call_args.args, ("hosts", None, [], 20))
+        self.assertIn("offset", chat._tool_arg_names("export_csv"))
+
+
 class AnswerLoopTests(ExportBase):
     async def test_the_download_reaches_the_user_but_not_the_model(self):
         await self.finding(1)

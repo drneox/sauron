@@ -276,5 +276,22 @@ class BotAuditToolTests(AuditBase):
             await chat_assistant.export_tool_rows("audit_events", {})
 
 
+class BotIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_bot_knows_who_made_sauron_and_which_version_it_is(self):
+        prompts = []
+
+        async def fake(client, base_url, api_key, payload):
+            prompts.append(payload["messages"][0]["content"])
+            return {"choices": [{"message": {"content": "hola"}}]}
+
+        with patch.dict(os.environ, {"AI_API_KEY": "k"}), patch.object(chat_assistant, "_async_chat_request", fake):
+            await chat_assistant.answer("quién te creó?")
+        from version import __version__
+        self.assertIn("Carlos Ganoza", prompts[0])
+        self.assertIn("https://sauron.punkbot.ai", prompts[0])
+        self.assertIn(f"versión {__version__}", prompts[0])
+        self.assertNotIn("{version}", prompts[0])
+
+
 if __name__ == "__main__":
     unittest.main()
