@@ -5,10 +5,13 @@ import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router-dom'
 import { Company, HostDetail, ScanListItem } from '../types/report'
 import { ExpandedHost, KindChip } from './hostTable'
+import { AttackBody } from './AttackSection'
 import { fmtShort, gradeChipColor, td, th } from './assetTable'
-import { KeyValue, LinkifyText, RiskBadge, SectionCard } from './ui'
+import { downloadFromApi, KeyValue, LinkifyText, RiskBadge, SectionCard } from './ui'
 import {
   ArrowLeft,
+  Crosshair,
+  FileDown,
   Fingerprint,
   History,
   Play,
@@ -37,6 +40,7 @@ export default function AssetDetailView({ company, hostValue, readOnly = false, 
   const [error, setError] = useState('')
   const [hostScans, setHostScans] = useState<ScanListItem[]>([])
   const [launching, setLaunching] = useState(false)
+  const [pdfBusy, setPdfBusy] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -80,6 +84,21 @@ export default function AssetDetailView({ company, hostValue, readOnly = false, 
     }
   }
 
+  const downloadPdf = async () => {
+    if (pdfBusy) return
+    setPdfBusy(true)
+    try {
+      await downloadFromApi(
+        `/api/companies/${company.id}/hosts/${encodeURIComponent(hostValue)}/report.pdf`,
+        `sauron_asset_${hostValue.replace(/[^A-Za-z0-9._-]+/g, '_')}.pdf`,
+      )
+    } catch (err: unknown) {
+      alert(t('report.pdfError', { msg: err instanceof Error ? err.message : String(err) }))
+    } finally {
+      setPdfBusy(false)
+    }
+  }
+
   const host = detail?.host
 
   return (
@@ -110,6 +129,15 @@ export default function AssetDetailView({ company, hostValue, readOnly = false, 
         <Link to={`/companies/${company.id}/report?host=${encodeURIComponent(hostValue)}`} className="btn-secondary">
           {t('hosts.detail.reportBtn')}
         </Link>
+        <button
+          onClick={downloadPdf}
+          disabled={pdfBusy}
+          className="btn-secondary inline-flex items-center gap-1.5 disabled:opacity-50"
+          title={t('hosts.detail.pdfBtnTitle')}
+        >
+          <FileDown className="w-3.5 h-3.5" />
+          {pdfBusy ? t('hosts.detail.pdfBtnBusy') : t('hosts.detail.pdfBtn')}
+        </button>
         {!readOnly && (
           <button
             onClick={scanHost}
@@ -167,6 +195,10 @@ export default function AssetDetailView({ company, hostValue, readOnly = false, 
                 ))}
               </ul>
             )}
+          </SectionCard>
+
+          <SectionCard title={t('attack.title')} icon={<Crosshair />}>
+            <AttackBody companyId={company.id} host={hostValue} canReview={!readOnly} />
           </SectionCard>
 
           <SectionCard title={t('hosts.detail.history')} icon={<History />}>

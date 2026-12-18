@@ -110,11 +110,21 @@ function exportAlerts(
   downloadCsv(filename, headers, rows)
 }
 
-/** The approved template as a file, with the comment a pentester needs to rerun it. */
+/** Keep the warning and provenance outside the hashed template body. */
 function downloadTemplate(alert: VulnAlert) {
   const c = alert.check
-  const text = [
-    `# Sauron ASM — read-only detection check for ${alert.cve_id} (${alert.title})`,
+  if (!c.template || (c.status !== 'approved' && c.status !== 'manual')) return
+  const manual = c.status === 'manual'
+  const text = (manual ? [
+    `# Sauron ASM — official nuclei template for ${alert.cve_id}, NOT verified by Sauron`,
+    '# Source: official nuclei-templates repository, unchanged.',
+    c.hash ? `# sha256 of the template below: ${c.hash}` : '',
+    '# Sauron did not accept it as a read-only check and never runs it. It may send attack payloads:',
+    '# review it first and run it manually only against assets you are authorized to test.',
+    '',
+    c.template,
+  ] : [
+    `# Sauron ASM — read-only detection check for ${alert.cve_id} (${alert.title.replace(/[\r\n]+/g, ' ')})`,
     `# Source: ${c.source === 'official' ? 'official nuclei template' : 'AI-written, human-approved'}` +
       (c.approved_by ? ` — approved by ${c.approved_by}` : ''),
     c.hash ? `# sha256 of the template below: ${c.hash}` : '',
@@ -122,11 +132,11 @@ function downloadTemplate(alert: VulnAlert) {
     '# Run: nuclei -t <this file> -u https://host',
     '',
     c.template,
-  ].filter((l, i) => l !== '' || i > 4).join('\n')
+  ]).filter((l, i) => l !== '' || i > 4).join('\n')
   const url = URL.createObjectURL(new Blob([text], { type: 'text/yaml;charset=utf-8' }))
   const a = document.createElement('a')
   a.href = url
-  a.download = `sauron-verify-${alert.cve_id.toLowerCase()}.yaml`
+  a.download = `sauron-${manual ? 'official' : 'verify'}-${alert.cve_id.toLowerCase()}.yaml`
   document.body.appendChild(a)
   a.click()
   a.remove()
@@ -322,10 +332,29 @@ function CheckBlock({ alert, vulns, readOnly }: {
   return (
     <div className="mt-3 rounded-lg border border-dark-800 bg-white p-3">
       <div className="text-sm font-semibold text-dark-100">{t('vulnAlerts.check.title')}</div>
-      <p className="text-xs text-dark-500 mt-0.5">{t('vulnAlerts.check.intro')}</p>
+      {c.status !== 'manual' && (
+        <p className="text-xs text-dark-500 mt-0.5">{t('vulnAlerts.check.intro')}</p>
+      )}
       {c.running && <p className="text-xs text-amber-700 mt-2">{t(`vulnAlerts.check.${c.running}`)}</p>}
       {c.status === 'unavailable' && <p className="text-xs text-dark-300 mt-2">{t('vulnAlerts.check.unavailable')} {c.note}</p>}
       {c.status === 'rejected' && <p className="text-xs text-dark-500 mt-2">{t('vulnAlerts.check.rejected')}</p>}
+      {c.status === 'manual' && (
+        <div className="mt-2 space-y-2">
+          <p className="text-xs rounded-md bg-red-50 border border-red-200 text-red-800 px-2.5 py-1.5">
+            {t('vulnAlerts.check.manualWarning')}
+          </p>
+          {c.note && <p className="text-[11px] text-dark-400 break-words">{c.note}</p>}
+          {c.template && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button onClick={() => downloadTemplate(alert)} className="btn-secondary">
+                <Download className="w-3.5 h-3.5" />
+                {t('vulnAlerts.check.downloadManual')}
+              </button>
+              <span className="text-[11px] text-dark-500 font-mono">{t('vulnAlerts.check.manualHint')}</span>
+            </div>
+          )}
+        </div>
+      )}
       {(c.status === 'pending' || c.status === 'approved') && (
         <>
           <p className="text-xs text-dark-300 mt-2">
@@ -346,7 +375,7 @@ function CheckBlock({ alert, vulns, readOnly }: {
       )}
       {!readOnly && !c.running && (
         <div className="flex flex-wrap gap-2 mt-2">
-          {['none', 'rejected', 'unavailable'].includes(c.status) && (
+          {['none', 'rejected', 'unavailable', 'manual'].includes(c.status) && (
             <button disabled={busy} onClick={() => step('prepare')} className="btn-secondary disabled:opacity-50">
               {t('vulnAlerts.check.prepare')}
             </button>
@@ -360,6 +389,11 @@ function CheckBlock({ alert, vulns, readOnly }: {
                 {t('vulnAlerts.check.reject')}
               </button>
             </>
+          )}
+          {c.status === 'manual' && (
+            <button disabled={busy} onClick={() => step('reject')} className="btn-secondary disabled:opacity-50">
+              {t('vulnAlerts.check.discard')}
+            </button>
           )}
           {c.status === 'approved' && (
             <>

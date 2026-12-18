@@ -7,7 +7,7 @@ import yaml
 from tortoise import Tortoise
 
 import vuln_alerts
-from db import VulnAlert, VulnCheckResult
+from db import AuditEvent, VulnAlert, VulnCheckResult
 from modules import vuln_verify
 
 CVE = "CVE-2026-151070"
@@ -34,6 +34,21 @@ def variant(**http):
     doc["http"][0].update(http)
     return yaml.safe_dump(doc)
 
+
+UNSAFE_OFFICIAL = """
+id: CVE-2026-151070
+info:
+  name: Example product path traversal
+  severity: critical
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/static/..%2f..%2fconfig/settings.ini"
+    matchers:
+      - type: word
+        part: body
+        words: ["[settings]"]
+"""
 
 class ValidatorTests(unittest.TestCase):
     def test_matchers_are_joined_with_and_unless_the_template_says_otherwise(self):
@@ -212,6 +227,92 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         saved = await VulnCheckResult.get()
         self.assertEqual((saved.host, saved.status, saved.template_hash), ("a.example.com", "confirmed", alert.check_hash))
         self.assertIsNone(vuln_alerts.checking(CVE))
+
+    async def prepare_with_official(self, raw, generated=None, why="not verifiable"):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / f"{CVE}.yaml"
+            target.write_text(raw)
+            with patch.object(vuln_verify, "find_official", return_value=target), \
+                    patch.object(vuln_verify, "generate", AsyncMock(return_value=(generated, why))) as gen:
+                return await vuln_alerts.prepare_check(CVE), gen
+
+    async def test_an_official_template_that_is_not_read_only_is_kept_for_manual_download_only(self):
+        alert, gen = await self.prepare_with_official(UNSAFE_OFFICIAL)
+        self.assertEqual((alert.check_status, alert.check_source), ("manual", "official"))
+        self.assertEqual(alert.check_template, UNSAFE_OFFICIAL)              # unchanged, as published
+        self.assertEqual(alert.check_hash, vuln_verify.digest(UNSAFE_OFFICIAL))
+        self.assertEqual(alert.check_note, "; ".join(vuln_verify.validate(UNSAFE_OFFICIAL, CVE)[1]))
+        gen.assert_not_awaited()
+        out = vuln_alerts.serialize(alert, self.inventory)
+        self.assertEqual(out["check"]["template"], UNSAFE_OFFICIAL)         # the download needs the text
+
+    async def test_a_manual_template_can_never_be_approved_or_run(self):
+        alert, _ = await self.prepare_with_official(UNSAFE_OFFICIAL)
+        with self.assertRaises(vuln_alerts.CheckError):
+            await vuln_alerts.approve_check(CVE, alert.check_hash, "me@example.com")
+        with self.assertRaises(vuln_alerts.CheckError):
+            await vuln_alerts.request_check_run(AsyncMock(), CVE, self.inventory)
+        self.assertEqual((await VulnAlert.get(id=alert.id)).check_status, "manual")
+
+    async def test_a_manual_template_is_never_picked_up_by_the_automatic_pass(self):
+        await self.prepare_with_official(UNSAFE_OFFICIAL)
+        queue = AsyncMock()
+        stats = await vuln_alerts.auto_verify(queue, self.inventory, auto=True)
+        self.assertEqual(stats, {"prepared": 0, "approved": 0, "queued_hosts": 0})
+        queue.enqueue_job.assert_not_awaited()
+
+    async def test_automatic_preparation_audits_manual_without_approval(self):
+        queue = AsyncMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / f"{CVE}.yaml"
+            target.write_text(variant(method="POST"))
+            with patch.object(vuln_verify, "find_official", return_value=target):
+                stats = await vuln_alerts.auto_verify(queue, self.inventory, auto=True)
+        self.assertEqual(stats, {"prepared": 1, "approved": 0, "queued_hosts": 0})
+        queue.enqueue_job.assert_not_awaited()
+        event = await AuditEvent.get(action="vuln_alerts.check.prepare", target=CVE)
+        self.assertEqual(event.detail, {"source": "official", "status": "manual"})
+
+    async def test_rejected_official_is_preserved_without_ai_fallback(self):
+        raw = variant(method="POST").replace("\n", "\r\n")
+        alert, gen = await self.prepare_with_official(raw)
+        gen.assert_not_awaited()
+        self.assertEqual((alert.check_status, alert.check_template), ("manual", raw))
+        self.assertEqual(alert.check_hash, vuln_verify.digest(raw))
+        self.assertIn("method POST", alert.check_note)
+
+    async def test_run_revalidates_before_invoking_nuclei(self):
+        with patch.object(vuln_verify, "_nuclei_available") as binary:
+            for method in ("OPTIONS", "POST"):
+                with self.assertRaisesRegex(ValueError, f"method {method}"):
+                    await vuln_verify.run_check(variant(method=method), CVE, ["a.example.com"])
+            binary.assert_not_called()
+
+    async def test_queued_job_skips_a_replaced_check(self):
+        alert, _ = await self.prepare_with_official(GOOD)
+        await vuln_alerts.approve_check(CVE, alert.check_hash, "me@example.com")
+        queue = AsyncMock()
+        await vuln_alerts.request_check_run(queue, CVE, self.inventory)
+        await vuln_alerts.reject_check(CVE)
+        await self.prepare_with_official(UNSAFE_OFFICIAL)
+        with patch.object(vuln_verify, "run_check") as run:
+            await queue.enqueue_job.await_args.args[1]()
+            run.assert_not_awaited()
+
+    async def test_without_an_official_template_there_is_nothing_to_download(self):
+        alert = await self.prepare(None, "memory corruption cannot be seen from outside")
+        self.assertEqual((alert.check_status, alert.check_template), ("unavailable", ""))
+
+    async def test_a_valid_official_template_is_still_an_approvable_check_not_a_manual_one(self):
+        alert, gen = await self.prepare_with_official(GOOD)
+        self.assertEqual((alert.check_status, alert.check_source), ("pending", "official"))
+        gen.assert_not_awaited()
+
+    async def test_discarding_a_manual_template_clears_it(self):
+        await self.prepare_with_official(UNSAFE_OFFICIAL)
+        await vuln_alerts.reject_check(CVE)
+        alert = await VulnAlert.get()
+        self.assertEqual((alert.check_status, alert.check_template), ("rejected", ""))
 
     async def test_unavailable_keeps_the_reason(self):
         alert = await self.prepare(None, "memory corruption cannot be seen from outside")
