@@ -233,6 +233,7 @@ export default function SettingsView() {
     chain_eval_scope?: 'new' | 'all'
     ai_domain_suggestions?: boolean
     mobile_apps_by_name?: boolean
+    browser_detect_enabled?: boolean
     triage_enabled?: boolean
     learned_auto_approve?: boolean
     constellation_enabled?: boolean
@@ -586,6 +587,16 @@ export default function SettingsView() {
                 <div>
                   <span className="text-sm text-dark-200">{t('settings.mobileAppsByNameToggle')}</span>
                   <p className="text-xs text-dark-500 leading-relaxed">{t('settings.mobileAppsByNameDesc')}</p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <Switch
+                  checked={settings.browser_detect_enabled ?? false}
+                  onChange={(next) => saveChainEval({ browser_detect_enabled: next })}
+                />
+                <div>
+                  <span className="text-sm text-dark-200">{t('settings.browserDetectToggle')}</span>
+                  <p className="text-xs text-dark-500 leading-relaxed">{t('settings.browserDetectDesc')}</p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-3">
