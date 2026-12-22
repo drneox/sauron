@@ -1,4 +1,5 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
+import axios from 'axios'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
@@ -6,6 +7,7 @@ import { HostAsset, HostKind, WithCompany } from '../types/report'
 import { RiskBadge, pathUrl } from './ui'
 import { gradeChipColor } from './assetTable'
 import { SourceChip } from './assetTable'
+import { aliveText, type AliveInfo } from './RemediationView'
 import { fmtShort, td, th } from './assetTable'
 import { ChevronDown } from 'lucide-react'
 
@@ -132,9 +134,43 @@ function PortChips({ host, limit }: { host: HostAsset; limit?: number }) {
   )
 }
 
-export function ExpandedHost({ host }: { host: HostAsset }) {
+/** Up / down of one host. Given by the page that already has it, or asked for when the row opens. */
+function HostAlive({ companyId, host, known }: { companyId?: number; host: string; known?: AliveInfo | null }) {
+  const { t } = useTranslation()
+  const [alive, setAlive] = useState<AliveInfo | null>(known ?? null)
+  useEffect(() => {
+    if (known || companyId == null) return
+    let live = true
+    axios.get<AliveInfo>(`/api/companies/${companyId}/hosts/${encodeURIComponent(host)}/alive`)
+      .then(({ data }) => { if (live) setAlive(data) })
+      .catch(() => { /* the row simply has no status line */ })
+    return () => { live = false }
+  }, [companyId, host, known])
+  if (!alive) return <span className="text-dark-600">…</span>
+  const text = aliveText(alive, t)
+  return (
+    <span className={clsx(
+      'text-xs font-semibold',
+      alive.status === 'up' ? 'text-emerald-700' : alive.status === 'down' ? 'text-slate-600' : 'text-dark-500 font-normal',
+    )}>
+      {text}
+      {alive.at && alive.status !== 'unchecked' && (
+        <span className="ml-2 font-normal text-dark-500">{t('remediation.alive.checkedAt')} {alive.at.slice(0, 10)}</span>
+      )}
+    </span>
+  )
+}
+
+export function ExpandedHost({ host, companyId, alive }: { host: HostAsset; companyId?: number; alive?: AliveInfo | null }) {
   const { t } = useTranslation()
   const sections: { label: string; content: React.ReactNode }[] = []
+
+  if (host.kind !== 'ip') {
+    sections.push({
+      label: t('hosts.detail.hostStatus'),
+      content: <HostAlive companyId={companyId} host={host.value} known={alive} />,
+    })
+  }
 
   if ((host.ips ?? []).length > 0 && host.kind !== 'ip') {
     sections.push({
@@ -329,7 +365,7 @@ export function HostTable({ hosts, filter, search, showCompany = false }: {
               {open && (
                 <tr key={`${key}:detail`} className="bg-dark-900/40">
                   <td colSpan={cols} className="px-8 py-3">
-                    <ExpandedHost host={h} />
+                    <ExpandedHost host={h} companyId={h.companyId} />
                   </td>
                 </tr>
               )}

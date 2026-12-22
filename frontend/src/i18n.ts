@@ -1491,6 +1491,7 @@ const en = {
       secureFlag: 'Secure flag',
       httpOnlyFlag: 'HttpOnly flag',
     },
+    alive: { title: 'Host status', reason: 'Reason', checkedAt: 'Checked', resolves: 'resolves', noDns: 'the name does not resolve' },
     waf: {
       title: 'WAF / CDN Detection',
       noWaf: 'No WAF detected',
@@ -3181,6 +3182,7 @@ const es: typeof en = {
       secureFlag: 'Flag Secure',
       httpOnlyFlag: 'Flag HttpOnly',
     },
+    alive: { title: 'Estado del host', reason: 'Motivo', checkedAt: 'Comprobado', resolves: 'resuelve', noDns: 'el nombre no resuelve' },
     waf: {
       title: 'Detección de WAF / CDN',
       noWaf: 'No se detectó WAF',
