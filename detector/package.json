@@ -1,0 +1,10 @@
+{
+  "name": "sauron-detector",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Headless-browser technology detection for Sauron (Wappalyzer engine and fingerprints)",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "wappalyzer": "6.10.66"
+  }
+}
