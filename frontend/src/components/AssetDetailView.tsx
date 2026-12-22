@@ -180,7 +180,7 @@ export default function AssetDetailView({ company, hostValue, readOnly = false, 
           </SectionCard>
 
           <SectionCard title={t('hosts.detail.attributes')} icon={<ScanSearch />}>
-            <ExpandedHost host={host} />
+            <ExpandedHost host={host} companyId={detail.company_id} alive={detail.alive} />
           </SectionCard>
 
           <SectionCard title={t('hosts.detail.findings')} icon={<Siren />}>

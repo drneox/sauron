@@ -618,6 +618,19 @@ export interface WafDetected {
   signals: string[]
 }
 
+/** Result of the `alive` probe: any HTTP answer is up; no DNS or no answer is down */
+export interface AliveResult {
+  status?: string
+  error?: string
+  alive: boolean
+  dns: boolean
+  ips: string[]
+  http_status: number | null
+  scheme: string | null
+  reason: string
+  checked_at: string
+}
+
 export interface WafResult {
   status: string
   detected: WafDetected[]
@@ -1273,6 +1286,7 @@ export interface ScanReport {
     js_secrets?: JsSecretsResult
     secret_verification?: SecretVerificationResult
     waf?: WafResult
+    alive?: AliveResult
     robots?: RobotsResult
     dnssec?: DnssecResult
     admin?: AdminDiscoveryResult

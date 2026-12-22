@@ -5629,6 +5629,18 @@ async def _host_report_data(company: Company, host_value: str) -> dict:
     }
 
 
+@app.get("/api/companies/{company_id}/hosts/{host_value}/alive")
+async def company_host_alive(company_id: int, host_value: str):
+    """Is the host up, from its latest `alive` probe. Light (one host), so the host lists can ask for it
+    when a row is opened instead of computing it for every host."""
+    if await Company.get_or_none(id=company_id) is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    key = (host_value or "").strip().lower()
+    if not key or len(key) > 255:
+        raise HTTPException(status_code=404, detail="Host not found")
+    return (await _alive_states([key]))[key]
+
+
 @app.get("/api/companies/{company_id}/hosts/{host_value}/report.pdf")
 async def company_host_report_pdf(company_id: int, host_value: str):
     """PDF report of ONE asset: what it exposes, its open findings, CVEs that
