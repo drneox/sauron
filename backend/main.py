@@ -5577,6 +5577,7 @@ async def company_host_detail(company_id: int, host_value: str):
         "company_id": company.id,
         "company_name": company.name,
         "host": host,
+        "alive": (await _alive_states([host["value"]]))[host["value"].strip().lower()],
         "history": history,
         "recent_scans": recent_scans,
         "related_findings": related_findings,
@@ -5618,6 +5619,7 @@ async def _host_report_data(company: Company, host_value: str) -> dict:
         "company_name": company.name,
         "host": host,
         "waf": await _waf_state(host["value"]),
+        "alive": detail["alive"],
         "findings": findings,
         "cves": cves,
         "attack": await attack_chains.analyze_domains([d.id for d in domains], key),
@@ -6316,7 +6318,7 @@ def audit_export(dataset: str):
 HOSTS_CSV_COLUMNS = [
     "company_id", "company_name", "domain", "subdomain", "host", "ip", "kind", "hosts_on_ip",
     "open_ports", "risky_ports",
-    "technologies", "waf", "waf_names", "waf_source", "cdn", "waf_checked_at", "last_scan",
+    "technologies", "alive", "alive_reason", "alive_checked_at", "waf", "waf_names", "waf_source", "cdn", "waf_checked_at", "last_scan",
     "risk", "grade", "open_findings", "critical", "high", "medium", "low",
     "cves", "kev_cves", "admin_panels", "admin_paths", "exposed_files", "exposed_paths", "endpoints",
     "first_seen", "last_seen", "is_new", "first_of_host", "first_of_ip",
@@ -6405,7 +6407,7 @@ def _paths_cell(paths: list[str]) -> str:
 
 
 def _host_ip_row(company: Company, h: dict | None, ip: str, ip_facts: dict, findings: dict,
-                 cves: dict, waf: dict, last_scan: str) -> dict:
+                 cves: dict, waf: dict, last_scan: str, alive: dict | None = None) -> dict:
     """One CSV row. `h` is the host (None for an IP no known name resolves to)."""
     h = h or {}
     key = (h.get("value") or "").lower()
@@ -6426,6 +6428,9 @@ def _host_ip_row(company: Company, h: dict | None, ip: str, ip_facts: dict, find
         "technologies": ";".join(
             f"{t['name']} {t['version']}" if t.get("version") else t["name"]
             for t in h.get("technologies") or []),
+        "alive": (alive or {}).get("status") or "unchecked",
+        "alive_reason": (alive or {}).get("reason") or "",
+        "alive_checked_at": ((alive or {}).get("at") or "")[:10],
         "waf": waf["status"],
         "waf_names": ";".join(waf["names"]),
         "waf_source": waf.get("source") or "",
@@ -6455,6 +6460,7 @@ async def _hosts_export_rows(companies: list[Company]) -> list[dict]:
     payloads = [(c, (await _build_company_hosts(c))["hosts"]) for c in companies]
     names = [h["value"] for _, hosts in payloads for h in hosts]
     waf = await _waf_states(names)
+    alive = await _alive_states(names)
     scanned = await _last_scan_dates(names)
     facts = await _ip_facts()
     cves = await _host_cve_counts()
@@ -6476,7 +6482,7 @@ async def _hosts_export_rows(companies: list[Company]) -> list[dict]:
             key = ((h or {}).get("value") or ip).lower()
             row = _host_ip_row(company, h, ip, facts.get(ip, {}), findings.get(key, {}) if h else {},
                                cves.get((company.id, key), {}) if h else {}, waf[key],
-                               scanned.get(key, ""))
+                               scanned.get(key, ""), alive.get(key))
             host_id = (company.id, key)
             row["first_of_host"] = "true" if h and host_id not in seen_hosts else "false"
             row["first_of_ip"] = "true" if ip and ip not in seen_ips else "false"
