@@ -590,6 +590,7 @@ SETTINGS_KEYS = ("enabled_modules", "agent_default_steps", "default_interval_hou
                  "discovery_enabled", "vuln_scan_enabled",
                  "default_discover_interval_hours", "skip_discovery_default",
                  "ai_domain_suggestions", "constellation_enabled", "user_agent", "mobile_apps_by_name",
+                 "browser_detect_enabled",
                  "audit_retention_days", "triage_enabled", "learned_auto_approve",
                  "vuln_feed_interval_hours", "vuln_verify_enabled", "vuln_verify_auto",
                  "intelx_enabled", "intelx_max_emails", "breach_sources")
@@ -677,6 +678,7 @@ def _merge_settings(stored: dict[str, Any]) -> dict[str, Any]:
         # Mobile apps: add what a store search by the brand name finds (on), or
         # only the catalogs of developers a person confirmed (off)
         "mobile_apps_by_name": stored.get("mobile_apps_by_name") is not False,
+        "browser_detect_enabled": stored.get("browser_detect_enabled") is True,   # opt-in
         # AI triage of path findings after each scan (suggestions only). Off by
         # default: it sends short redacted response snippets to the AI provider.
         "triage_enabled": stored.get("triage_enabled") is True,
@@ -2364,6 +2366,11 @@ async def _persist_completed_scan(scan_id: str, domain: str, domain_id: int | No
         logger.exception(f"[{scan_id}] Findings upsert failed")
     else:
         _spawn(_triage_after_scan(dom.id))
+    try:        # the scan may have found technologies an alert applies to
+        if await VulnAlert.filter(dismissed=False).exists():
+            await _sync_alert_findings()
+    except Exception:
+        logger.exception(f"[{scan_id}] Alert findings sync failed")
     try:
         auto = bool((await _load_settings()).get("learned_auto_approve"))
         await learned_paths.record_hits(result, smart_fuzz.known_wordlist_paths(), auto_approve=auto)
@@ -3935,7 +3942,7 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
     """Latest-scan findings per domain. With `host`, only the findings about
     that host (a subdomain's findings live in its parent domain's scan)."""
     host = (host or "").strip().lower() or None
-    domains = _real(await Domain.filter(company_id=company.id).order_by("domain"))
+    domains = list(await Domain.filter(company_id=company.id).order_by("domain"))
     # Findings resolved or accepted in the remediation tracker are excluded so
     # the report (and the PDF built from it) reflects the same open backlog as
     # the remediation view instead of the raw scan snapshot.
@@ -3943,6 +3950,14 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
     async for rec in Finding.filter(domain_id__in=[d.id for d in domains],
                                     status__in=["accepted", "fixed", "false_positive"]):
         closed_fps.setdefault(rec.domain_id, set()).add(rec.fingerprint)
+    # The open alert findings are not in any scan's result: they join the report from here
+    alert_findings: dict[int, list[dict]] = {}
+    async for rec in Finding.filter(domain_id__in=[d.id for d in domains], module=VULN_ALERT_MODULE, status="open"):
+        if host and (rec.host or "").lower() != host:
+            continue
+        alert_findings.setdefault(rec.domain_id, []).append({
+            "module": rec.module, "finding": rec.text, "risk": rec.risk, "category": rec.category,
+            "host": rec.host, "evidence": rec.evidence})
     out_domains: list[dict] = []
     for d in domains:
         latest = await Scan.filter(domain_id=d.id, status="completed",
@@ -3956,8 +3971,10 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
             if host_scan is not None and host_scan.result:
                 sources.append(host_scan)
         if not sources:
+            if d.origin == HOLDER_ORIGIN and not alert_findings.get(d.id):
+                continue        # the holder of loose IPs has no scan of its own: nothing to list
             out_domains.append({"domain": d.domain, "scan_id": None, "grade": None, "score": None,
-                                "completed_at": None, "findings": []})
+                                "completed_at": None, "findings": list(alert_findings.get(d.id, []))})
             continue
         primary = max(sources, key=lambda sc: sc.completed_at or sc.started_at)
         closed = closed_fps.get(d.id) or set()
@@ -3989,7 +4006,7 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
             "score": scorecard.get("score"),
             "overall_risk": scorecard.get("overall_risk"),
             "completed_at": primary.completed_at,
-            "findings": findings,
+            "findings": findings + alert_findings.get(d.id, []),
         })
     if host:
         out_domains = [d for d in out_domains if d["findings"]]
@@ -4058,11 +4075,13 @@ def _serialize_finding(rec: Finding) -> dict:
 
 
 async def _company_findings_records(company_id: int) -> tuple[list[Domain], list[Finding]]:
-    domains = _real(await Domain.filter(company_id=company_id).order_by("domain"))
+    domains = list(await Domain.filter(company_id=company_id).order_by("domain"))
     if not domains:
         return [], []
     records = await Finding.filter(domain_id__in=[d.id for d in domains])
-    return domains, records
+    # The holder of loose IPs is listed only once something was found on one of them
+    with_findings = {r.domain_id for r in records}
+    return [d for d in domains if d.origin != HOLDER_ORIGIN or d.id in with_findings], records
 
 
 # ── AI triage of path findings (suggestions only — see modules/triage) ────────
@@ -5572,6 +5591,98 @@ async def company_host_report_pdf(company_id: int, host_value: str):
 
 
 # ── Vulnerability alerts ─────────────────────────────────────────────────────
+VULN_ALERT_MODULE = "vuln_alert"
+_alert_sync_lock = asyncio.Lock()
+
+
+async def _sync_alert_findings() -> dict:
+    """Every host an alert touches becomes a remediation finding (module `vuln_alert`),
+    so a CVE is tracked, closed as a false positive or accepted like any other finding
+    and shows in the company report. One finding per CVE and host. A host that stops
+    being exposed (the alert was dismissed, or the inventory moved on) is auto-resolved;
+    what a person accepted or closed stays as decided."""
+    async with _alert_sync_lock:
+        alerts = await VulnAlert.filter(dismissed=False)
+        inventory = await _technology_inventory() if alerts else []
+        now = datetime.now(timezone.utc)
+        wanted: set[tuple[int, str]] = set()
+        stats = {"created": 0, "updated": 0, "resolved": 0}
+        for alert in alerts:
+            text = vuln_alerts.finding_text(alert.cve_id, alert.title)
+            hosts, _ = vuln_alerts.exposure(alert, inventory)
+            for h in hosts:
+                if h.get("company_id") is None or h.get("domain_id") is None:
+                    continue
+                fp = _finding_fingerprint(h["host"], VULN_ALERT_MODULE, text)
+                wanted.add((h["domain_id"], fp))
+                rec = await Finding.get_or_none(domain_id=h["domain_id"], fingerprint=fp)
+                override = ((rec.evidence or {}).get("state_override") if rec is not None else None)
+                state = "affected" if override == "affected" else h["status"]   # a person's word wins
+                risk = vuln_alerts.finding_risk(alert, state)
+                evidence = {k: v for k, v in {
+                    "cve": alert.cve_id, "state": state, "state_override": override, "technology": h["tech"],
+                    "version": h.get("version"), "cvss": alert.cvss, "epss": alert.epss,
+                    "exploited": bool(alert.kev),
+                }.items() if v is not None}
+                if rec is None:
+                    await Finding.create(
+                        domain_id=h["domain_id"], fingerprint=fp, module=VULN_ALERT_MODULE, text=text,
+                        host=h["host"], risk=risk, category="vulnerability",
+                        frameworks=compliance.frameworks_for(VULN_ALERT_MODULE, text), evidence=evidence,
+                        status="open", first_seen_scan_id=VULN_ALERT_MODULE, last_seen_scan_id=VULN_ALERT_MODULE,
+                        first_seen_at=now, last_seen_at=now)
+                    stats["created"] += 1
+                    continue
+                rec.risk, rec.evidence, rec.host, rec.last_seen_at = risk, evidence, h["host"], now
+                if rec.status == "fixed":
+                    rec.status, rec.fixed_at = "open", None      # exposed again
+                await rec.save()
+                stats["updated"] += 1
+        seen = {(i["host"].lower(), i["tech"]): i.get("version") for i in inventory}
+        live = {a.cve_id for a in alerts}
+        for rec in await Finding.filter(module=VULN_ALERT_MODULE, status="open"):
+            if (rec.domain_id, rec.fingerprint) not in wanted:
+                rec.status, rec.fixed_at = "fixed", now
+                # Say why, unless a person already wrote something of their own
+                if not rec.notes or rec.notes.startswith("Auto:"):
+                    ev = rec.evidence or {}
+                    key = ((rec.host or "").lower(), ev.get("technology"))
+                    if ev.get("cve") not in live:
+                        rec.notes = "Auto: la alerta ya no está activa"
+                    elif key in seen and seen[key]:
+                        rec.notes = f"Auto: la versión {seen[key]} de {key[1]} ya no está afectada por {ev.get('cve')}"
+                    elif key in seen:
+                        rec.notes = f"Auto: {key[1]} ya no cruza con {ev.get('cve')}"
+                    else:
+                        rec.notes = f"Auto: {ev.get('technology') or 'la tecnología'} ya no aparece en el host"
+                await rec.save()
+                stats["resolved"] += 1
+        if any(stats.values()):
+            logger.info(f"Alert findings synced: {stats}")
+        return stats
+
+
+async def _attach_alert_findings(alerts: list[dict]) -> None:
+    """Link every host row of the serialized alerts to its remediation finding, and
+    leave out the hosts a person closed as a false positive: they count as not affected."""
+    recs = {(r.domain_id, r.fingerprint): r for r in await Finding.filter(module=VULN_ALERT_MODULE)}
+    for a in alerts:
+        text = vuln_alerts.finding_text(a["cve_id"], a["title"])
+        kept: list[dict] = []
+        a["closed_hosts"] = []      # kept apart so the alert can still reopen them
+        for h in a["hosts"]:
+            rec = recs.get((h.get("domain_id"), _finding_fingerprint(h["host"], VULN_ALERT_MODULE, text)))
+            h["finding"] = {"id": rec.id, "status": rec.status} if rec else None
+            if rec is not None and (rec.evidence or {}).get("state_override") == "affected":
+                h["status"], h["state_manual"] = "affected", True
+            if rec is not None and rec.status == "false_positive":
+                a["not_affected"] += 1
+                a["closed_hosts"].append(h)
+            else:
+                kept.append(h)
+        a["hosts"] = kept
+
+
 async def _technology_inventory() -> list[dict]:
     """Every current (host, technology, version) of every domain."""
     domains = await Domain.all().prefetch_related("company")
@@ -5587,6 +5698,7 @@ async def _technology_inventory() -> list[dict]:
             "host": a.host or dom.domain,
             "company": dom.company.name if dom.company else "",
             "company_id": dom.company_id,
+            "domain_id": dom.id,
             "tech": a.value,
             "version": (a.metadata or {}).get("version"),
         })
@@ -5614,6 +5726,16 @@ def _waf_verdict(waf: dict, started) -> dict | None:
             "cdn": list(waf.get("cdn_names") or [])[:4],
             "source": source,
             "at": started.isoformat() if started else None}
+
+
+WAF_OVERRIDES_KEY = "waf_overrides"
+_waf_marks_lock = asyncio.Lock()
+
+
+async def _waf_marks() -> dict[str, dict]:
+    """What a person said about a host's WAF: {host.lower(): {status, names, by, at}}."""
+    row = await AppSetting.get_or_none(key=WAF_OVERRIDES_KEY)
+    return row.value if row is not None and isinstance(row.value, dict) else {}
 
 
 async def _waf_states(hosts) -> dict[str, dict]:
@@ -5649,7 +5771,57 @@ async def _waf_states(hosts) -> dict[str, dict]:
             if verdict:
                 out[host] = verdict
                 break
+    # A mark by hand wins over what the scans measured; the measure stays visible beside it
+    for host, mark in (await _waf_marks()).items():
+        if host in out:
+            out[host] = {"status": mark["status"], "names": list(mark.get("names") or []), "cdn": [],
+                         "source": "manual", "manual": True, "by": mark.get("by"), "at": mark.get("at"),
+                         "detected": {"status": out[host]["status"], "names": out[host]["names"]}}
     return out
+
+
+class WafMarkRequest(BaseModel):
+    status: Literal["yes", "no"]
+    names: list[str] = []
+
+    @field_validator("names")
+    @classmethod
+    def clean_names(cls, v: list[str]) -> list[str]:
+        return [n.strip()[:64] for n in v if n and n.strip()][:4]
+
+
+async def _waf_mark_host(host: str) -> str:
+    key = (host or "").strip().lower()
+    if not key or len(key) > 255 or await _resolve_host_domain(key) is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+    return key
+
+
+@app.put("/api/waf/{host}")
+async def mark_waf(host: str, request: WafMarkRequest, user=Depends(require_role("operator", "admin"))):
+    """Say by hand whether a host is behind a WAF, whatever the scans measured. It
+    overrides the measure everywhere the WAF state is shown, until it is cleared."""
+    key = await _waf_mark_host(host)
+    async with _waf_marks_lock:
+        marks = dict(await _waf_marks())
+        marks[key] = {"status": request.status, "names": request.names if request.status == "yes" else [],
+                      "by": _actor(user), "at": datetime.now(timezone.utc).isoformat()}
+        await AppSetting.update_or_create(key=WAF_OVERRIDES_KEY, defaults={"value": marks})
+    await audit_log.record("waf.mark", user, target=f"host:{key}", detail={"status": request.status})
+    return await _waf_state(key)
+
+
+@app.delete("/api/waf/{host}")
+async def clear_waf_mark(host: str, user=Depends(require_role("operator", "admin"))):
+    """Back to what the scans measured."""
+    key = (host or "").strip().lower()
+    async with _waf_marks_lock:
+        marks = dict(await _waf_marks())
+        if marks.pop(key, None) is None:
+            raise HTTPException(status_code=404, detail="No manual WAF mark for this host")
+        await AppSetting.update_or_create(key=WAF_OVERRIDES_KEY, defaults={"value": marks})
+    await audit_log.record("waf.clear", user, target=f"host:{key}")
+    return await _waf_state(key)
 
 
 async def _waf_state(host: str) -> dict:
@@ -5668,6 +5840,10 @@ async def _attach_waf(alerts: list[dict]) -> None:
 async def _auto_verify_after_refresh() -> None:
     """Feed refresh finished: verify the new findings with approved checks and,
     if the setting is on, write and approve checks for alerts that have none."""
+    try:
+        await _sync_alert_findings()
+    except Exception:
+        logger.exception("Syncing the alert findings failed")
     settings = await _load_settings()
     if not settings["vuln_verify_enabled"]:
         return
@@ -5687,6 +5863,7 @@ async def list_vuln_alerts():
     alerts = [vuln_alerts.serialize(a, inventory, results.get(a.id))
               for a in await VulnAlert.filter(dismissed=False)]
     await _attach_waf(alerts)
+    await _attach_alert_findings(alerts)
     alerts.sort(key=lambda a: (not a["kev"], -(a["cvss"] or 0), a["cve_id"]))
     state = await vuln_alerts.state()
     settings = await _load_settings()
@@ -5722,8 +5899,13 @@ async def add_vuln_alert(request: VulnAlertAddRequest, user=Depends(require_role
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="CVE.org could not be reached, try again")
     await audit_log.record("vuln_alerts.add", user, target=alert.cve_id)
+    try:
+        await _sync_alert_findings()
+    except Exception:
+        logger.exception("Syncing the alert findings failed")
     out = vuln_alerts.serialize(alert, await _technology_inventory())
     await _attach_waf([out])
+    await _attach_alert_findings([out])
     return out
 
 
@@ -5732,7 +5914,82 @@ async def dismiss_vuln_alert(cve_id: str, user=Depends(require_role("operator", 
     if not await VulnAlert.filter(cve_id=cve_id.upper()).update(dismissed=True):
         raise HTTPException(status_code=404, detail="Alert not found")
     await audit_log.record("vuln_alerts.dismiss", user, target=cve_id.upper())
+    try:
+        await _sync_alert_findings()
+    except Exception:
+        logger.exception("Syncing the alert findings failed")
     return {"dismissed": True}
+
+
+class AlertStateRequest(BaseModel):
+    state: Literal["affected", "auto"]
+
+
+@app.put("/api/vuln-alert-findings/{finding_id}/state")
+async def set_alert_host_state(finding_id: int, request: AlertStateRequest,
+                               user=Depends(require_role("operator", "admin"))):
+    """Say by hand that a host is affected by the CVE (confirmed), whatever the version
+    cross says, or go back to what it says ("auto"). "Not affected" is the finding's
+    false positive status. Kept in the finding, it survives every sync."""
+    rec = await Finding.get_or_none(id=finding_id, module=VULN_ALERT_MODULE)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Alert finding not found")
+    evidence = dict(rec.evidence or {})
+    if request.state == "affected":
+        evidence["state_override"] = "affected"
+        evidence["state"] = "affected"
+    else:
+        evidence.pop("state_override", None)
+    rec.evidence = evidence
+    await rec.save()
+    await audit_log.record("vuln_alerts.state", user, target=f"finding:{rec.id}",
+                           detail={"state": request.state, "host": rec.host, "cve": evidence.get("cve")})
+    await _sync_alert_findings()       # the risk follows the state; "auto" is recomputed from the versions
+    return {"finding_id": rec.id, "state": request.state}
+
+
+ALERT_RESCAN_MODULES = ["tech", "waf"]   # what an alert shows: the version and the WAF (the cross is recomputed)
+ALERT_RESCAN_MAX = 25
+
+
+class AlertRescanRequest(BaseModel):
+    companies: list[str] = []      # only the hosts of these companies; none = all of them
+
+
+@app.post("/api/vuln-alerts/{cve_id}/rescan")
+async def rescan_vuln_alert(cve_id: str, request: AlertRescanRequest, req: Request,
+                            user=Depends(require_role("operator", "admin"))):
+    """Refresh only what the alert shows, for the hosts it lists: a module scan of
+    `tech` (the version) and `waf` on each, queued like any other scan. The exposure
+    (affected / to verify) is recomputed from the new versions when each one ends,
+    and so are the alert's findings. Nothing else is run."""
+    client_ip = req.client.host if req.client else "unknown"
+    if not _rate_limit_ok(client_ip):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded: max 10 scans per minute")
+    alert = await VulnAlert.get_or_none(cve_id=cve_id.upper(), dismissed=False)
+    if alert is None:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    hosts, _ = vuln_alerts.exposure(alert, await _technology_inventory())
+    wanted = {c for c in request.companies if c}
+    hosts = [h for h in hosts if h.get("domain_id") is not None and (not wanted or h["company"] in wanted)]
+    in_flight = {(s.get("domain") or "").lower() for s in SCANS.values() if s.get("status") in ("queued", "running")}
+    queued, busy = [], 0
+    for h in hosts:
+        if len(queued) >= ALERT_RESCAN_MAX:
+            break
+        if h["host"].lower() in in_flight:
+            busy += 1
+            continue
+        in_flight.add(h["host"].lower())
+        scan_id = _create_scan_entry(h["host"], h["domain_id"], created_by=user_id_of(user),
+                                     kind="module", modules=list(ALERT_RESCAN_MODULES))
+        await _insert_queued_scan(scan_id, h["host"], h["domain_id"])
+        await scan_queue.enqueue(scan_id, h["host"], h["domain_id"])
+        queued.append(h["host"])
+    await audit_log.record("vuln_alerts.rescan", user, target=alert.cve_id,
+                           detail={"queued": len(queued), "already_running": busy}, ip=client_ip)
+    return {"queued": len(queued), "already_running": busy,
+            "not_queued": max(0, len(hosts) - len(queued) - busy)}
 
 
 # Read-only verification of an alert on its hosts (see modules/vuln_verify)
@@ -6846,6 +7103,7 @@ class SettingsUpdateRequest(BaseModel):
     fanout_ips_with_host: bool | None = None
     ai_domain_suggestions: bool | None = None
     mobile_apps_by_name: bool | None = None
+    browser_detect_enabled: bool | None = None
     constellation_enabled: bool | None = None
     user_agent: str | None = None
     audit_retention_days: int | None = None
@@ -6992,6 +7250,7 @@ async def update_settings(request: SettingsUpdateRequest, user=Depends(require_r
         "fanout_ips_with_host": request.fanout_ips_with_host,
         "ai_domain_suggestions": request.ai_domain_suggestions,
         "mobile_apps_by_name": request.mobile_apps_by_name,
+        "browser_detect_enabled": request.browser_detect_enabled,
         "constellation_enabled": request.constellation_enabled,
         "user_agent": request.user_agent,
         "audit_retention_days": request.audit_retention_days,

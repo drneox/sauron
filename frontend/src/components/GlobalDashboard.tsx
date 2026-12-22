@@ -29,7 +29,7 @@ import {
   td,
 } from './assetTable'
 import { HostTable, HostFilter, TaggedHost } from './hostTable'
-import { NewVulnStrip, VulnAlertFocus, VulnAlertPanel, hostsOf, useNewVulns, useVulnAlerts } from './VulnAlerts'
+import { NewVulnStrip, VulnAlertFocus, VulnAlertPanel, hostsFor, hostsOf, useNewVulns, useVulnAlerts } from './VulnAlerts'
 import DashSection, { SectionBadge } from './DashSection'
 import DashNav, { NavItem } from './DashNav'
 import { LinkifyText, RiskBadge } from './ui'
@@ -598,6 +598,8 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   const vulns = useVulnAlerts()
   const newVulns = useNewVulns(vulns.feed?.alerts)
   const [vulnCve, setVulnCve] = useState<string | null>(null)
+  const [panelCompanies, setPanelCompanies] = useState<string[]>([])   // the alert panel's own company filter
+  const [vulnOnly, setVulnOnly] = useState<string | null>(null)         // opened from one company's row
   const isoDay = (d: Date) => d.toISOString().slice(0, 10)
   const daysAgo = (n: number) => isoDay(new Date(Date.now() - n * 86_400_000))
   const [fromDate, setFromDate] = useState(daysAgo(7))
@@ -732,8 +734,10 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   // A node belongs to the scope it was picked in: changing company/domain drops it
   useEffect(() => { setNodeFocus(null) }, [companyFilter, activeDomain])
   const vulnFocus = vulns.feed?.alerts.find((a) => a.cve_id === vulnCve) ?? null
+  // The dashboard's company wins; otherwise the companies the alert panel is filtered to
+  const vulnCompanies = selectedCompany ? [selectedCompany.name] : vulnOnly ? [vulnOnly] : panelCompanies
   const vulnKeys = vulnFocus
-    ? new Set(hostsOf(vulnFocus, selectedCompany?.name ?? null).map((h) => `${h.company}|${h.host.toLowerCase()}`))
+    ? new Set(hostsFor(vulnFocus, vulnCompanies).map((h) => `${h.company}|${h.host.toLowerCase()}`))
     : null
   // The map keeps drawing the scope (not the focused subset), so other nodes stay clickable
   const focusedHosts = nodeFocus
@@ -796,8 +800,9 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
     revealHosts()
   }
   const isHostView = HOST_FILTERS.has(category)
-  const selectVuln = (cveId: string | null) => {
+  const selectVuln = (cveId: string | null, company?: string) => {
     setVulnCve(cveId)
+    setVulnOnly(cveId && company ? company : null)
     if (!cveId) return
     setNodeFocus(null)
     setDomainSel(null)
@@ -807,6 +812,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   }
   // Other asset tables are not filtered by the alert: leaving the host list drops it
   useEffect(() => { if (!HOST_FILTERS.has(category)) setVulnCve(null) }, [category])
+  useEffect(() => { if (!vulnCve) setVulnOnly(null) }, [vulnCve])
   const filteredCompanies = selectedCompany ? [selectedCompany] : companies
 
   const visibleTotal =
@@ -1319,6 +1325,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
               assetCounts={assetCounts}
               onPickCompany={locked ? undefined : (id) => setCompanyFilter(String(id))}
               newIds={newVulns.newIds}
+              onScopeChange={setPanelCompanies}
             />
             {/* MITRE ATT&CK techniques and attack chains — single-company context */}
             {activeCompany && <AttackSection companyId={activeCompany.id} canReview={!readOnly} />}
@@ -1455,7 +1462,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                 )}
               </div>
               {vulnFocus && (
-                <VulnAlertFocus alert={vulnFocus} company={selectedCompany?.name ?? null} onClear={() => setVulnCve(null)} vulns={vulns} readOnly={readOnly} />
+                <VulnAlertFocus alert={vulnFocus} companies={vulnCompanies} onClear={() => setVulnCve(null)} vulns={vulns} readOnly={readOnly} />
               )}
               <div className="overflow-x-auto -mx-4 px-4">
                 {category === 'companies' ? (

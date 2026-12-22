@@ -985,8 +985,16 @@ export interface VulnHost {
   tech: string
   version: string | null
   status: 'affected' | 'verify'
+  /** A person confirmed it as affected, whatever the version cross says */
+  state_manual?: boolean
+  /** The remediation finding that tracks this CVE on this host (a closed false positive no longer lists the host). */
+  finding?: { id: number; status: 'open' | 'accepted' | 'fixed' | 'false_positive' } | null
   /** From the host's latest scan that ran the waf module. "no" = none detected. */
-  waf?: { status: 'yes' | 'no' | 'unchecked'; names: string[]; cdn: string[]; at: string | null }
+  waf?: {
+    status: 'yes' | 'no' | 'unchecked'; names: string[]; cdn: string[]; at: string | null
+    /** Set by a person: it overrides `detected`, what the scans measured */
+    manual?: boolean; by?: string | null; detected?: { status: 'yes' | 'no' | 'unchecked'; names: string[] }
+  }
   check?: {
     status: 'confirmed' | 'not_confirmed' | 'inconclusive'
     detail: string
@@ -1020,6 +1028,8 @@ export interface VulnAlert {
   manual: boolean
   products: string[]
   hosts: VulnHost[]
+  /** Hosts closed as a false positive: out of `hosts` and the counts, kept so they can be reopened */
+  closed_hosts?: VulnHost[]
   not_affected: number
   check: VulnCheck
 }
@@ -1057,6 +1067,7 @@ export interface AppSettings {
   fanout_ips_with_host?: boolean
   ai_domain_suggestions?: boolean
   mobile_apps_by_name?: boolean
+  browser_detect_enabled?: boolean
   constellation_enabled?: boolean
   triage_enabled?: boolean
   learned_auto_approve?: boolean

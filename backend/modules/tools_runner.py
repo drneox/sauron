@@ -55,11 +55,18 @@ def set_tool_flags(settings: dict[str, Any] | None) -> None:
     for name in TOOLS:
         value = (settings or {}).get(f"tools_{name}")
         flags[name] = value if isinstance(value, bool) else True
+    # The browser detector is the one opt-in: it opens third-party pages in Chromium
+    flags["browser"] = (settings or {}).get("browser_detect_enabled") is True
     _tool_flags.set(flags)
 
 
 def tool_enabled(name: str) -> bool:
     return _tool_flags.get().get(name, True)
+
+
+def browser_detect_enabled() -> bool:
+    """Off unless the setting says so (every other tool defaults to on)."""
+    return _tool_flags.get().get("browser", False)
 
 
 _PD_HTTPX_CACHE: dict[str, bool] = {}

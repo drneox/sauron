@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any
 
-from modules import tools_runner
+from modules import browser_detect, tools_runner
 from modules.common import SSRFBlocked, fetch, user_agent
 
 logger = logging.getLogger(__name__)
@@ -302,6 +302,15 @@ def _detect(domain: str) -> dict[str, Any]:
             enriched, httpx_status = _httpx_enrich(domain)
             result["httpx"] = httpx_status
             for name, ver in enriched.items():
+                detected.add(name)
+                if ver and name not in versions:
+                    versions[name] = ver
+
+            # What only a browser sees (window.next.version...): fills in, never overrides
+            browser, browser_status = browser_detect.detect(url)
+            if browser_status != "skipped":
+                result["browser"] = browser_status
+            for name, ver in browser.items():
                 detected.add(name)
                 if ver and name not in versions:
                     versions[name] = ver
