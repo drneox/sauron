@@ -242,6 +242,10 @@ async def lifespan(app: FastAPI):
         await _apply_scoring_model()
     except Exception:
         logger.exception("Applying the scoring model failed (will retry on next start)")
+    try:
+        await _rescore_alert_scores(force=True)     # grades follow the confirmed CVE findings
+    except Exception:
+        logger.exception("Re-scoring with the alert findings failed (will retry on next start)")
     to_requeue = await _recover_interrupted_scans()
     await scan_queue.start(_run_and_persist_scan)
     for new_id, target, domain_id in to_requeue:
@@ -1616,7 +1620,17 @@ async def _rescore_scan(scan: Scan) -> bool:
     if old.get("score") is None and old.get("error"):
         return False
     dismissed = await _dismissed_lines(scan.domain_id, modules, result.get("domain"))
-    new = _overall_score(modules, dismissed)
+    # The domain's latest evaluation also carries its confirmed CVE findings
+    alert_mod = None
+    if scan.kind in ("full", "discover"):
+        latest = await Scan.filter(domain_id=scan.domain_id, status="completed", kind__in=["full", "discover"]) \
+            .order_by("-completed_at", "-started_at").first()
+        if latest is not None and latest.id == scan.id:
+            alert_mod = await _alert_score_module(scan.domain_id)
+    new = _overall_score({**modules, VULN_ALERT_MODULE: alert_mod} if alert_mod else modules, dismissed)
+    if alert_mod:
+        # overall_score reads the risk of its fixed module list only; the cap on the letter already saw this one
+        new["overall_risk"] = _max_risk(new["overall_risk"], alert_mod["risk"])
     # Agent findings are appended after the deterministic score and only ever
     # raise overall_risk / the category tally (never the number): keep that.
     agent_lines = [f for f in result.get("findings") or [] if isinstance(f, dict) and f.get("module") == "agent"]
@@ -2396,6 +2410,11 @@ async def _persist_completed_scan(scan_id: str, domain: str, domain_id: int | No
         values["created_by"] = entry.get("created_by")
         await Scan.create(id=scan_id, **values)
     logger.info(f"[{scan_id}] Scan persisted (domain_id={dom.id})")
+    if kind in ("full", "discover"):
+        try:        # its grade was computed from the scan alone: add the domain's CVE findings
+            await _rescore_alert_scores([dom.id], force=True)
+        except Exception:
+            logger.exception(f"[{scan_id}] Re-scoring with the alert findings failed")
 
     # Delta notifications — best-effort, must never break the pipeline.
     try:
@@ -4053,6 +4072,22 @@ async def company_findings(company_id: int, host: str | None = None):
 FINDING_STATUSES = {"open", "accepted", "fixed", "false_positive"}
 
 
+_FRONTEND_CVE_LINE = re.compile(r"^\[[A-Z]+\]\s+(\S+)\s+(\S+):\s+(.*)$", re.S)
+
+
+def _frontend_cve_info(text: str) -> dict | None:
+    """Library, detected version, CVE id and fixed version of a `frontend_cve` line
+    ("[HIGH] nextjs 12.2.2: CVE-2024-1 — summary (fix: 14.2.15)"). The finding keeps only the text."""
+    m = _FRONTEND_CVE_LINE.match((text or "").strip())
+    if not m:
+        return None
+    rest = m.group(3)
+    cve = re.search(r"CVE-\d{4}-\d{4,}", rest)
+    fix = re.search(r"\(fix(?:ed)?:\s*([^)]+)\)\s*$", rest)
+    return {"cve": cve.group(0) if cve else None, "technology": m.group(1), "version": m.group(2),
+            "fix": fix.group(1).strip() if fix else None}
+
+
 def _serialize_finding(rec: Finding) -> dict:
     return {
         "id": rec.id,
@@ -4196,8 +4231,23 @@ async def company_remediations(company_id: int, host: str | None = None):
         "auto_fixed_week": 0,
     }
     week_ago = datetime.now(timezone.utc) - timedelta(days=7)
+    # A CVE finding also shows the WAF of its host (as the CVE panel does): scan verdict or manual mark
+    cve_modules = (VULN_ALERT_MODULE, "frontend_cve")
+    cve_hosts = {(r.host or "").lower() for r in records if r.module in cve_modules and r.host}
+    wafs = await _waf_states(cve_hosts) if cve_hosts else {}
+    infos = {r.id: _frontend_cve_info(r.text) for r in records if r.module == "frontend_cve"}
+    known = {a.cve_id: a for a in await VulnAlert.filter(
+        cve_id__in=sorted({i["cve"] for i in infos.values() if i and i["cve"]}))} if infos else {}
     for rec in records:
         serialized = _serialize_finding(rec)
+        if rec.module in cve_modules and rec.host:
+            serialized["waf"] = wafs.get(rec.host.lower())
+        if rec.module == "frontend_cve" and infos.get(rec.id):
+            info = dict(infos[rec.id])
+            alert = known.get(info["cve"] or "")
+            if alert is not None:       # the CVE is also a monitored alert: its scores are known
+                info.update(cvss=alert.cvss, epss=alert.epss, kev=bool(alert.kev), kev_added=alert.kev_added)
+            serialized["cve_info"] = info
         if rec.domain_id in by_domain:
             by_domain[rec.domain_id].append(serialized)
         if rec.status in ("open", "accepted", "fixed", "false_positive"):
@@ -4260,6 +4310,11 @@ async def update_finding_status(
         rec.notes = request.notes
     await rec.save()
     logger.info(f"Finding #{rec.id} status -> {status} by {getattr(user, 'email', user)}")
+    if old_status != status and rec.module == VULN_ALERT_MODULE:
+        try:
+            await _rescore_alert_scores([rec.domain_id])
+        except Exception:
+            logger.exception(f"Re-scoring after alert finding #{rec.id} status change failed")
     if old_status != status and (old_status in DISMISSED_STATUSES or status in DISMISSED_STATUSES):
         try:
             await _rescore_after_status_change(rec)
@@ -5593,6 +5648,43 @@ async def company_host_report_pdf(company_id: int, host_value: str):
 # ── Vulnerability alerts ─────────────────────────────────────────────────────
 VULN_ALERT_MODULE = "vuln_alert"
 _alert_sync_lock = asyncio.Lock()
+_alert_score_sig: dict[int, tuple] = {}     # what each domain's stored grade last saw of its CVE findings
+
+
+async def _alert_score_module(domain_id: int | None) -> dict | None:
+    """What a domain's open CVE findings add to its score, as one more module. Only the hosts
+    confirmed affected count (by version or by a person); "to verify" says nothing yet, the
+    same rule the attack chains follow. None when nothing counts."""
+    if domain_id is None:
+        return None
+    lines, risks = [], []
+    for rec in await Finding.filter(domain_id=domain_id, module=VULN_ALERT_MODULE, status="open").order_by("id"):
+        if (rec.evidence or {}).get("state") != "affected" or rec.risk not in ("critical", "high", "medium"):
+            continue
+        lines.append({"finding": f"[{rec.risk.upper()}] {rec.text} ({rec.host})", "category": "vulnerability"})
+        risks.append(rec.risk)
+    return {"risk": _max_risk(*risks), "findings": lines} if lines else None
+
+
+async def _rescore_alert_scores(domain_ids: list[int] | None = None, *, force: bool = False) -> int:
+    """Bring the stored grade of each domain's latest evaluation in line with its CVE findings.
+    Cheap when nothing changed (it compares what the grade last saw); returns how many changed."""
+    ids = domain_ids if domain_ids is not None else sorted(
+        set(await Finding.filter(module=VULN_ALERT_MODULE).values_list("domain_id", flat=True)))
+    changed = 0
+    for did in ids:
+        mod = await _alert_score_module(did)
+        sig = tuple(sorted(f["finding"] for f in mod["findings"])) if mod else ()
+        if not force and _alert_score_sig.get(did) == sig:
+            continue
+        _alert_score_sig[did] = sig
+        latest = await Scan.filter(domain_id=did, status="completed", kind__in=["full", "discover"]) \
+            .order_by("-completed_at", "-started_at").first()
+        if latest is not None and await _rescore_scan(latest):
+            changed += 1
+    if changed:
+        logger.info(f"Alert findings re-scored {changed} domain grade(s)")
+    return changed
 
 
 async def _sync_alert_findings() -> dict:
@@ -5622,7 +5714,7 @@ async def _sync_alert_findings() -> dict:
                 evidence = {k: v for k, v in {
                     "cve": alert.cve_id, "state": state, "state_override": override, "technology": h["tech"],
                     "version": h.get("version"), "cvss": alert.cvss, "epss": alert.epss,
-                    "exploited": bool(alert.kev),
+                    "exploited": bool(alert.kev), "kev_added": alert.kev_added if alert.kev else None,
                 }.items() if v is not None}
                 if rec is None:
                     await Finding.create(
@@ -5659,7 +5751,11 @@ async def _sync_alert_findings() -> dict:
                 stats["resolved"] += 1
         if any(stats.values()):
             logger.info(f"Alert findings synced: {stats}")
-        return stats
+    try:
+        await _rescore_alert_scores()
+    except Exception:
+        logger.exception("Re-scoring with the alert findings failed")
+    return stats
 
 
 async def _attach_alert_findings(alerts: list[dict]) -> None:
@@ -5952,8 +6048,18 @@ ALERT_RESCAN_MODULES = ["tech", "waf"]   # what an alert shows: the version and 
 ALERT_RESCAN_MAX = 25
 
 
+async def _queue_alert_rescan(host: str, domain_id: int, user, extra: tuple[str, ...] = ()) -> None:
+    """The scan behind every rescan of what a CVE shows: the version (tech) and the WAF of one host
+    (plus the page's libraries when the finding comes from them)."""
+    scan_id = _create_scan_entry(host, domain_id, created_by=user_id_of(user), kind="module",
+                                 modules=[*ALERT_RESCAN_MODULES, *extra])
+    await _insert_queued_scan(scan_id, host, domain_id)
+    await scan_queue.enqueue(scan_id, host, domain_id)
+
+
 class AlertRescanRequest(BaseModel):
     companies: list[str] = []      # only the hosts of these companies; none = all of them
+    hosts: list[str] = []          # only these hosts (one finding of the alert); none = all of them
 
 
 @app.post("/api/vuln-alerts/{cve_id}/rescan")
@@ -5971,7 +6077,9 @@ async def rescan_vuln_alert(cve_id: str, request: AlertRescanRequest, req: Reque
         raise HTTPException(status_code=404, detail="Alert not found")
     hosts, _ = vuln_alerts.exposure(alert, await _technology_inventory())
     wanted = {c for c in request.companies if c}
-    hosts = [h for h in hosts if h.get("domain_id") is not None and (not wanted or h["company"] in wanted)]
+    only = {h.strip().lower() for h in request.hosts if h and h.strip()}
+    hosts = [h for h in hosts if h.get("domain_id") is not None and (not wanted or h["company"] in wanted)
+             and (not only or h["host"].lower() in only)]
     in_flight = {(s.get("domain") or "").lower() for s in SCANS.values() if s.get("status") in ("queued", "running")}
     queued, busy = [], 0
     for h in hosts:
@@ -5981,15 +6089,40 @@ async def rescan_vuln_alert(cve_id: str, request: AlertRescanRequest, req: Reque
             busy += 1
             continue
         in_flight.add(h["host"].lower())
-        scan_id = _create_scan_entry(h["host"], h["domain_id"], created_by=user_id_of(user),
-                                     kind="module", modules=list(ALERT_RESCAN_MODULES))
-        await _insert_queued_scan(scan_id, h["host"], h["domain_id"])
-        await scan_queue.enqueue(scan_id, h["host"], h["domain_id"])
+        await _queue_alert_rescan(h["host"], h["domain_id"], user)
         queued.append(h["host"])
     await audit_log.record("vuln_alerts.rescan", user, target=alert.cve_id,
                            detail={"queued": len(queued), "already_running": busy}, ip=client_ip)
     return {"queued": len(queued), "already_running": busy,
             "not_queued": max(0, len(hosts) - len(queued) - busy)}
+
+
+class HostCveRescanRequest(BaseModel):
+    frontend: bool = False      # also re-read the libraries the page loads (findings of `frontend_cve`)
+
+
+@app.post("/api/hosts/{host}/rescan-cves")
+async def rescan_host_for_cves(host: str, req: Request, user=Depends(require_role("operator", "admin")),
+                               body: HostCveRescanRequest | None = None):
+    """Per asset: re-read the version and the WAF of one host. Every CVE crossing it is recomputed
+    when the scan ends (and its findings resolve themselves if the version is no longer affected)."""
+    client_ip = req.client.host if req.client else "unknown"
+    if not _rate_limit_ok(client_ip):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded: max 10 scans per minute")
+    key = (host or "").strip().lower()
+    dom = await _resolve_host_domain(key) if key and len(key) <= 255 else None
+    if dom is None and key and len(key) <= 255:      # a host known only by the technology read on it
+        tech = await Asset.filter(type="technology", host=key).prefetch_related("domain").first()
+        dom = tech.domain if tech is not None else None
+    if dom is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+    if any((s.get("domain") or "").lower() == key and s.get("status") in ("queued", "running")
+           for s in SCANS.values()):
+        return {"queued": 0, "already_running": 1}
+    frontend = bool(body and body.frontend)
+    await _queue_alert_rescan(key, dom.id, user, ("frontend_cve",) if frontend else ())
+    await audit_log.record("hosts.rescan_cves", user, target=key, detail={"frontend": frontend}, ip=client_ip)
+    return {"queued": 1, "already_running": 0}
 
 
 # Read-only verification of an alert on its hosts (see modules/vuln_verify)

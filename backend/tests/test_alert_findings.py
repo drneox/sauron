@@ -40,6 +40,7 @@ class RiskTests(unittest.TestCase):
 class AlertFindingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         main.SCANS.clear()
+        main._rate_hits.clear()
         await Tortoise.init(db_url="sqlite://:memory:", modules={"models": ["db"]})
         await Tortoise.generate_schemas()
         self.company = await Company.create(name="Acme")
@@ -67,6 +68,17 @@ class AlertFindingTests(unittest.IsolatedAsyncioTestCase):
                          ("www.acme.com", "critical", "vulnerability", "open", self.dom.id))
         self.assertEqual(rec.text, f"{CVE} — RCE")
         self.assertEqual((rec.evidence["state"], rec.evidence["version"]), ("affected", "10.0.1"))
+
+    async def test_remediation_rows_carry_the_hosts_waf(self):
+        await main._sync_alert_findings()
+        out = await main.company_remediations(self.company.id)
+        (row,) = [f for d in out["domains"] for f in d["findings"]]
+        self.assertEqual(row["waf"]["status"], "unchecked")
+        await main.AppSetting.update_or_create(key=main.WAF_OVERRIDES_KEY, defaults={"value": {
+            "www.acme.com": {"status": "yes", "names": ["Cloudflare"], "by": "x", "at": "2026-01-01"}}})
+        out = await main.company_remediations(self.company.id)
+        (row,) = [f for d in out["domains"] for f in d["findings"]]
+        self.assertEqual((row["waf"]["status"], row["waf"]["names"], row["waf"]["manual"]), ("yes", ["Cloudflare"], True))
 
     async def test_a_second_sync_changes_nothing_but_the_sighting(self):
         await main._sync_alert_findings()
@@ -222,7 +234,7 @@ class AlertStateAndRescanTests(AlertFindingTests):
             await main.set_alert_host_state(other.id, main.AlertStateRequest(state="affected"), USER)
         self.assertEqual(cm.exception.status_code, 404)
 
-    async def rescan(self, companies=(), in_flight=()):
+    async def rescan(self, companies=(), in_flight=(), hosts=()):
         queued = []
 
         async def enqueue(scan_id, target, domain_id):
@@ -230,7 +242,7 @@ class AlertStateAndRescanTests(AlertFindingTests):
         for host in in_flight:
             main.SCANS[f"x-{host}"] = {"status": "running", "domain": host}
         with mock.patch.object(main.scan_queue, "enqueue", enqueue):
-            out = await main.rescan_vuln_alert(CVE, main.AlertRescanRequest(companies=list(companies)), REQ, USER)
+            out = await main.rescan_vuln_alert(CVE, main.AlertRescanRequest(companies=list(companies), hosts=list(hosts)), REQ, USER)
         return out, queued
 
     async def test_rescan_queues_tech_and_waf_for_each_listed_host_only(self):
@@ -241,6 +253,56 @@ class AlertStateAndRescanTests(AlertFindingTests):
         self.assertEqual({q[0] for q in queued}, {"www.acme.com", "api.acme.com"})
         self.assertEqual({(q[1], tuple(q[2])) for q in queued}, {("module", ("tech", "waf"))})
         self.assertEqual(await Scan.filter(status="queued").count(), 2)
+
+    async def test_rescan_can_be_limited_to_one_host(self):
+        await self.add_tech("api.acme.com", "10.0.2")
+        out, queued = await self.rescan(hosts=["API.acme.com"])
+        self.assertEqual((out["queued"], [q[0] for q in queued]), (1, ["api.acme.com"]))
+        out, _ = await self.rescan(hosts=["unknown.acme.com"])
+        self.assertEqual(out["queued"], 0)
+
+    async def test_an_asset_can_be_rescanned_by_itself(self):
+        queued = []
+
+        async def enqueue(scan_id, target, domain_id):
+            queued.append((target, main.SCANS[scan_id]["kind"], tuple(main.SCANS[scan_id]["modules_allowlist"])))
+        with mock.patch.object(main.scan_queue, "enqueue", enqueue):
+            out = await main.rescan_host_for_cves("WWW.acme.com", REQ, USER)
+            again = await main.rescan_host_for_cves("www.acme.com", REQ, USER)      # now in flight
+            with self.assertRaises(HTTPException) as cm:
+                await main.rescan_host_for_cves("nowhere.example.org", REQ, USER)
+        self.assertEqual(out, {"queued": 1, "already_running": 0})
+        self.assertEqual(again, {"queued": 0, "already_running": 1})
+        self.assertEqual(queued, [("www.acme.com", "module", ("tech", "waf"))])
+        self.assertEqual(cm.exception.status_code, 404)
+
+    async def test_an_asset_rescan_can_also_reread_the_page_libraries(self):
+        queued = []
+
+        async def enqueue(scan_id, target, domain_id):
+            queued.append(tuple(main.SCANS[scan_id]["modules_allowlist"]))
+        with mock.patch.object(main.scan_queue, "enqueue", enqueue):
+            await main.rescan_host_for_cves("www.acme.com", REQ, USER, main.HostCveRescanRequest(frontend=True))
+        self.assertEqual(queued, [("tech", "waf", "frontend_cve")])
+
+    async def test_library_findings_carry_their_parsed_facts_scores_and_waf(self):
+        text = "[HIGH] nextjs 12.2.2: CVE-2025-1111 — Next.js bypass (fix: 14.2.15)"
+        await Finding.create(company_id=self.company.id, domain_id=self.dom.id, fingerprint="fp", module="frontend_cve",
+                             text=text, host="www.acme.com", risk="high", category="vulnerability", status="open",
+                             first_seen_scan_id="s", last_seen_scan_id="s", first_seen_at=NOW, last_seen_at=NOW)
+        await VulnAlert.create(cve_id="CVE-2025-1111", title="x", cvss=8.1, epss=0.5, kev=True, kev_added="2026-01-02",
+                               affected=[])
+        out = await main.company_remediations(self.company.id)
+        (row,) = [f for d in out["domains"] for f in d["findings"] if f["module"] == "frontend_cve"]
+        self.assertEqual((row["cve_info"]["technology"], row["cve_info"]["version"], row["cve_info"]["cve"],
+                          row["cve_info"]["fix"]), ("nextjs", "12.2.2", "CVE-2025-1111", "14.2.15"))
+        self.assertEqual((row["cve_info"]["cvss"], row["cve_info"]["kev"]), (8.1, True))
+        self.assertEqual(row["waf"]["status"], "unchecked")
+
+    def test_a_library_line_without_a_cve_id_still_parses(self):
+        info = main._frontend_cve_info("[MEDIUM] jquery 1.8.3: Prototype pollution in extend")
+        self.assertEqual((info["technology"], info["version"], info["cve"], info["fix"]), ("jquery", "1.8.3", None, None))
+        self.assertIsNone(main._frontend_cve_info("something else"))
 
     async def test_rescan_can_be_limited_to_some_companies(self):
         out, _ = await self.rescan(companies=["Nobody"])

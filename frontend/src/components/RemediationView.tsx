@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardCheck,
+  Download,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -18,7 +19,7 @@ import {
   Undo2,
 } from 'lucide-react'
 import { Company } from '../types/report'
-import { LinkifyText, PAGE_SIZE, Pager, RiskBadge } from './ui'
+import { LinkifyText, PAGE_SIZE, Pager, RiskBadge, downloadCsv } from './ui'
 
 /** AI triage suggestion stored beside a finding. Only a suggestion: it never
  * changes the status or the score; a person accepts it or ignores it. */
@@ -40,8 +41,13 @@ export interface RemediationFinding {
   /** Extra structured context the module's own result had (e.g. a leak
    * source, an HTTP status/size, a response snippet) — plain key/value,
    * shown in the expanded row when the one-line text isn't enough. */
-  evidence: Record<string, string | number | string[]> | null
+  evidence: Record<string, string | number | boolean | string[]> | null
   triage?: Triage | null
+  /** `frontend_cve` findings only: what the line says (library, version, CVE, fix) plus the scores when the CVE is also an alert */
+  cve_info?: { cve: string | null; technology: string; version: string; fix: string | null
+    cvss?: number | null; epss?: number | null; kev?: boolean; kev_added?: string | null } | null
+  /** CVE findings only: the WAF verdict of the host (scan or manual mark) */
+  waf?: { status: 'yes' | 'no' | 'unchecked'; names: string[]; manual?: boolean; at?: string | null } | null
   risk: 'low' | 'medium' | 'high' | 'critical' | 'info'
   category: string
   frameworks: string[]
@@ -76,6 +82,22 @@ interface RemediationsResponse {
   triage?: { running: boolean; pending: number; done: number } | null
 }
 
+type AiVerdict = 'confirmed' | 'public_by_design' | 'noise'
+const AI_VERDICTS: AiVerdict[] = ['confirmed', 'public_by_design', 'noise']
+// Every filter starts with all its boxes ticked (= show everything); "none" is a finding the AI has not judged
+const AI_KEYS: string[] = [...AI_VERDICTS, 'none']
+const STATUS_KEYS: string[] = ['open', 'accepted', 'false_positive', 'fixed']
+const CATEGORY_KEYS: string[] = ['vulnerability', 'misconfiguration', 'exposure', 'info']
+const SORT_DEFAULT: string[] = ['risk']
+const AI_STYLE: Record<AiVerdict, string> = {
+  confirmed: 'bg-rose-50 text-rose-700 border-rose-200',
+  public_by_design: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200',
+  noise: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200',
+}
+const aiVerdictOf = (r: { status: string; triage?: Triage | null }): AiVerdict | null =>
+  r.status === 'open' && r.triage && (AI_VERDICTS as string[]).includes(r.triage.verdict) ? (r.triage.verdict as AiVerdict) : null
+const confirmedByAi = (r: { status: string; triage?: Triage | null }) => aiVerdictOf(r) === 'confirmed'
+const aiKeyOf = (r: { status: string; triage?: Triage | null }): string => aiVerdictOf(r) ?? 'none'
 const suggestsDismissal = (r: { status: string; triage?: Triage | null }) =>
   r.status === 'open' && !!r.triage && (r.triage.verdict === 'public_by_design' || r.triage.verdict === 'noise')
 
@@ -172,8 +194,138 @@ function LeakcheckLookup({ available }: { available: boolean }) {
   )
 }
 
-type StatusFilter = 'all' | 'open' | 'accepted' | 'false_positive' | 'fixed'
-type CategoryFilter = 'all' | 'vulnerability' | 'misconfiguration' | 'exposure' | 'info'
+/** Both kinds of CVE finding (the monitored alerts and the libraries the page loads) read the same way */
+const CVE_MODULES = ['vuln_alert', 'frontend_cve']
+interface CveFacts {
+  cve: string; technology: string; version: string; fix: string | null
+  cvss: number | null; epss: number | null; kev: boolean; kevAdded: string | null
+}
+function cveFacts(r: RemediationFinding): CveFacts | null {
+  if (r.module === 'frontend_cve' && r.cve_info) {
+    const i = r.cve_info
+    return { cve: i.cve ?? '', technology: i.technology, version: i.version, fix: i.fix,
+      cvss: i.cvss ?? null, epss: i.epss ?? null, kev: i.kev === true, kevAdded: i.kev_added ?? null }
+  }
+  const ev = r.evidence
+  if (r.module === 'vuln_alert' && ev && typeof ev.technology === 'string') {
+    return { cve: typeof ev.cve === 'string' ? ev.cve : '', technology: ev.technology,
+      version: ev.version != null ? String(ev.version) : '', fix: null,
+      cvss: typeof ev.cvss === 'number' ? ev.cvss : null, epss: typeof ev.epss === 'number' ? ev.epss : null,
+      kev: ev.exploited === true, kevAdded: typeof ev.kev_added === 'string' ? ev.kev_added : null }
+  }
+  return null
+}
+/** The detail rows of a finding: its stored evidence, or for a library finding what its line says */
+function evidenceOf(r: RemediationFinding): Record<string, string | number | boolean | string[]> | null {
+  if (r.evidence && Object.keys(r.evidence).length) return r.evidence
+  const f = r.module === 'frontend_cve' ? cveFacts(r) : null
+  if (!f) return null
+  const out: Record<string, string | number | boolean | string[]> = { technology: f.technology, version: f.version }
+  if (f.cve) out.cve = f.cve
+  if (f.fix) out.fixed_in = f.fix
+  if (f.cvss != null) out.cvss = f.cvss
+  if (f.epss != null) out.epss = f.epss
+  if (f.cvss != null || f.kev) out.exploited = f.kev
+  if (f.kevAdded) out.kev_added = f.kevAdded
+  return out
+}
+
+type WafInfo = NonNullable<RemediationFinding['waf']>
+/** The WAF of a host as text: its name(s) when there is one, "(manual)" when set by hand */
+function wafText(waf: WafInfo, t: (key: string) => string): string {
+  const base = waf.status === 'yes' ? (waf.names.join(', ') || t('vulnAlerts.waf.yes'))
+    : waf.status === 'no' ? t('vulnAlerts.waf.no') : t('vulnAlerts.waf.unchecked')
+  return waf.manual ? `${base} · ${t('vulnAlerts.waf.manual')}` : base
+}
+
+interface FilterOption { key: string; label: string; count?: number; help?: string }
+
+/** One filter button with a menu of checkboxes. All boxes ticked (the default) shows everything;
+ * unticking narrows it. The same control serves status, type, AI verdict and sorting. */
+function MultiFilter({ label, title, options, value, onChange, tone, clearLabel, ordered, defaults }: {
+  label: string
+  title?: string
+  options: FilterOption[]
+  value: string[]
+  onChange: (next: string[]) => void
+  tone: string
+  clearLabel: string
+  /** The order the boxes were ticked matters (sorting): show it as 1, 2, 3… */
+  ordered?: boolean
+  /** What the boxes go back to (everything ticked, unless said otherwise) */
+  defaults?: string[]
+}) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false) }
+    document.addEventListener('mousedown', close)
+    return () => document.removeEventListener('mousedown', close)
+  }, [open])
+  const counted = options.some((o) => o.count !== undefined)
+  const reset = defaults ?? options.map((o) => o.key)
+  const changed = ordered
+    ? value.join('|') !== reset.join('|')
+    : value.length !== reset.length || reset.some((k) => !value.includes(k))
+  const picked = ordered
+    ? value.map((k) => options.find((o) => o.key === k)).filter((o): o is FilterOption => !!o)
+    : options.filter((o) => value.includes(o.key))
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        onClick={() => setOpen((v) => !v)}
+        title={title}
+        className={clsx(
+          'inline-flex items-center gap-1.5 text-xs px-3 py-1.5 border rounded-lg transition-colors duration-150',
+          changed ? `${tone} font-medium` : 'bg-white hover:bg-dark-900 border-dark-700 text-dark-200',
+        )}
+      >
+        {label}
+        {changed && picked.length > 0 && (
+          <span className="max-w-[12rem] truncate">: {picked.map((o) => o.label).join(', ')}</span>
+        )}
+        {counted && (
+          <span className="font-mono text-[10px] text-dark-500">
+            {picked.reduce((n, o) => n + (o.count ?? 0), 0)}
+          </span>
+        )}
+        <ChevronDown className="w-3 h-3" />
+      </button>
+      {open && (
+        <div className="absolute z-20 mt-1 min-w-[15rem] rounded-lg border border-dark-700 bg-white shadow-lg py-1">
+          {options.map((o) => (
+            <label
+              key={o.key}
+              title={o.help || undefined}
+              className="flex items-center gap-2 px-3 py-1.5 text-xs text-dark-200 hover:bg-dark-900 cursor-pointer"
+            >
+              <input
+                type="checkbox"
+                checked={value.includes(o.key)}
+                onChange={() => onChange(value.includes(o.key) ? value.filter((x) => x !== o.key) : [...value, o.key])}
+              />
+              <span className="flex-1">{o.label}</span>
+              {ordered && value.includes(o.key) && (
+                <span className="font-mono text-[10px] text-dark-500">{value.indexOf(o.key) + 1}</span>
+              )}
+              {o.count !== undefined && <span className="font-mono text-[10px] text-dark-500">{o.count}</span>}
+            </label>
+          ))}
+          {changed && (
+            <button
+              onClick={() => onChange(reset)}
+              className="w-full text-left px-3 py-1.5 text-xs text-dark-500 hover:bg-dark-900 border-t border-dark-800"
+            >
+              {clearLabel}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 
 type Row = RemediationFinding & { domain: string }
 
@@ -189,9 +341,15 @@ function splitAgentTool(module: string, text: string): { tool: string | null; te
 
 /** One evidence value: a short list inlines, a longer one collapses behind
  * "+N more"; a plain scalar just renders as text. */
-function EvidenceValue({ value }: { value: string | number | string[] }) {
+function EvidenceValue({ name, value }: { name?: string; value: string | number | boolean | string[] }) {
   const { t } = useTranslation()
   const [expanded, setExpanded] = useState(false)
+  // A boolean renders as nothing in React; the CVE probability and score read better formatted
+  if (typeof value === 'boolean') return <>{value ? t('remediation.evidenceYes') : t('remediation.evidenceNo')}</>
+  if (name === 'epss' && typeof value === 'number') return <>{`${(value * 100).toFixed(1)}%`}</>
+  if (name === 'cvss' && typeof value === 'number') return <>{value.toFixed(1)}</>
+  if ((name === 'state' || name === 'state_override') && typeof value === 'string')
+    return <>{t(`remediation.cve.state.${value}`, { defaultValue: value })}</>
   if (!Array.isArray(value)) return <>{value}</>
   const shown = expanded ? value : value.slice(0, 8)
   const hidden = value.length - shown.length
@@ -245,10 +403,10 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
   const [error, setError] = useState('')
   const [leakcheckAvailable, setLeakcheckAvailable] = useState(false)
   const [aiConfigured, setAiConfigured] = useState(false)
-  const [suggestedOnly, setSuggestedOnly] = useState(false)
+  const [aiFilter, setAiFilter] = useState<string[]>(AI_KEYS)
   const [triageNotice, setTriageNotice] = useState('')
-  const [filter, setFilter] = useState<StatusFilter>('open')
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all')
+  const [statusFilter, setStatusFilter] = useState<string[]>(STATUS_KEYS)
+  const [categoryFilter, setCategoryFilter] = useState<string[]>(CATEGORY_KEYS)
   const [page, setPage] = useState(1)
   const [expanded, setExpanded] = useState<number | null>(null)
   const [busy, setBusy] = useState<number | null>(null)
@@ -284,6 +442,50 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     return () => clearInterval(timer)
   }, [triageRunning, company.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // "Refresh" also asks for the CVE feed (CISA KEV, NVD, EPSS). It runs in the background and
+  // ends by syncing the CVE findings, so follow it and reload the list when it is done.
+  const [feedBusy, setFeedBusy] = useState(false)
+  const refreshAll = async () => {
+    load()
+    if (readOnly) return
+    try {
+      await axios.post('/api/vuln-alerts/refresh')
+      setFeedBusy(true)
+    } catch { /* the list reloaded anyway; a role that cannot start the feed just skips it */ }
+  }
+  useEffect(() => {
+    if (!feedBusy) return
+    const timer = setInterval(async () => {
+      try {
+        const { data: feed } = await axios.get<{ running?: boolean; queued?: boolean; verifying?: boolean }>('/api/vuln-alerts')
+        if (feed.running || feed.queued || feed.verifying) return
+      } catch { /* give up following it */ }
+      setFeedBusy(false)
+      load(true)
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [feedBusy, company.id]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Per asset: re-read the version and the WAF of the host (queued like any scan). When it ends every CVE
+  // crossing that host is recomputed, and a finding resolves itself if the version is no longer affected.
+  const [rescanNotice, setRescanNotice] = useState('')
+  const rescanHost = async (row: Row) => {
+    if (!row.host) return
+    const same = rows.filter((r) => CVE_MODULES.includes(r.module) && r.status === 'open' && r.host === row.host).length
+    if (!window.confirm(t('remediation.rescan.confirm', { host: row.host, count: same }))) return
+    setBusy(row.id)
+    try {
+      const { data: out } = await axios.post<{ queued: number; already_running: number }>(
+        `/api/hosts/${encodeURIComponent(row.host)}/rescan-cves`, { frontend: row.module === 'frontend_cve' })
+      setRescanNotice(out.queued ? t('remediation.rescan.queued', { host: row.host })
+        : t('remediation.rescan.running', { host: row.host }))
+      setTimeout(() => load(true), 45000)
+    } catch (err) {
+      alert(axios.isAxiosError(err) ? err.response?.data?.detail || err.message : t('remediation.rescan.error'))
+    }
+    setBusy(null)
+  }
+
   const startTriage = async () => {
     try {
       setTriageNotice('')
@@ -295,31 +497,59 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     }
   }
 
+  const [sortBy, setSortBy] = useState<string[]>(SORT_DEFAULT)   // criteria in the order they were ticked; risk is always the last tie-break
   const rows = useMemo<Row[]>(() => {
     if (!data) return []
-    return data.domains.flatMap((d) => d.findings.map((f) => ({ ...f, domain: d.domain })))
-  }, [data])
+    // One list ordered by risk across all domains: grouped by domain, the first page showed
+    // only what the first domain had (no "high" at all if it had none) while the rest sat on later pages
+    const rank: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
+    // CVE scores live in the evidence; a finding without one goes last (-1)
+    const num = (r: RemediationFinding, k: string) => (typeof r.evidence?.[k] === 'number' ? (r.evidence[k] as number) : -1)
+    const exploited = (r: RemediationFinding) => Number(r.evidence?.exploited === true)
+    const by: Record<string, (a: RemediationFinding, b: RemediationFinding) => number> = {
+      risk: (a, b) => (rank[a.risk] ?? 9) - (rank[b.risk] ?? 9),
+      cvss: (a, b) => num(b, 'cvss') - num(a, 'cvss'),
+      epss: (a, b) => num(b, 'epss') - num(a, 'epss'),
+      kev: (a, b) => exploited(b) - exploited(a),
+      recent: (a, b) => (b.last_seen_at ?? '').localeCompare(a.last_seen_at ?? ''),
+    }
+    const byChosen = (a: RemediationFinding, b: RemediationFinding) => {
+      for (const k of sortBy) { const d = by[k]?.(a, b); if (d) return d }
+      return 0
+    }
+    return data.domains
+      .flatMap((d) => d.findings.map((f) => ({ ...f, domain: d.domain })))
+      .sort((a, b) => byChosen(a, b)
+        || (rank[a.risk] ?? 9) - (rank[b.risk] ?? 9)
+        || Number(a.status !== 'open') - Number(b.status !== 'open')
+        || a.domain.localeCompare(b.domain) || a.text.localeCompare(b.text))
+  }, [data, sortBy])
 
-  const suggestedRows = rows.filter(suggestsDismissal)
-  const filtered = rows.filter((r) => (filter === 'all' || r.status === filter)
-    && (categoryFilter === 'all' || r.category === categoryFilter)
-    && (!suggestedOnly || suggestsDismissal(r)))
+  const aiCounts = rows.reduce<Record<string, number>>((acc, r) => {
+    acc[aiKeyOf(r)] += 1
+    return acc
+  }, { confirmed: 0, public_by_design: 0, noise: 0, none: 0 })
+  const aiTotal = aiCounts.confirmed + aiCounts.public_by_design + aiCounts.noise
+  const filtered = rows.filter((r) => statusFilter.includes(r.status)
+    && categoryFilter.includes(r.category)
+    && aiFilter.includes(aiKeyOf(r)))
 
   // Accepts every AI-suggested dismissal at once, keeping the AI's reason as
   // the note so the decision stays explainable.
   const acceptSuggested = async () => {
-    if (!suggestedRows.length || !window.confirm(t('remediation.triage.confirmAcceptAll', { count: suggestedRows.length }))) return
+    const toAccept = filtered.filter(suggestsDismissal)
+    if (!toAccept.length || !window.confirm(t('remediation.triage.confirmAcceptAll', { count: toAccept.length }))) return
     setBusy(-1)
-    const results = await Promise.allSettled(suggestedRows.map((r) =>
+    const results = await Promise.allSettled(toAccept.map((r) =>
       axios.put(`/api/findings/${r.id}/status`, { status: 'false_positive', notes: `IA: ${r.triage?.reason ?? ''}`.trim() })))
     const failed = results.filter((x) => x.status === 'rejected').length
     if (failed) alert(t('remediation.triage.acceptAllPartial', { failed }))
-    setSuggestedOnly(false)
+    setAiFilter(AI_KEYS)
     await load(true)
     setBusy(null)
   }
   const categoryCounts = rows.reduce<Record<string, number>>((acc, r) => {
-    if (filter === 'all' || r.status === filter) acc[r.category] = (acc[r.category] ?? 0) + 1
+    if (statusFilter.includes(r.status)) acc[r.category] = (acc[r.category] ?? 0) + 1
     return acc
   }, {})
   const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
@@ -330,7 +560,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     if (index < 0) return
     focusedRef.current = focusId
     // Clear every filter so the finding is in the list, then land on its page.
-    setFilter('all'); setCategoryFilter('all'); setSuggestedOnly(false)
+    setStatusFilter(STATUS_KEYS); setCategoryFilter(CATEGORY_KEYS); setAiFilter(AI_KEYS)
     setPage(Math.floor(index / PAGE_SIZE) + 1)
     setExpanded(focusId)
     window.setTimeout(() => document.getElementById(`finding-${focusId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 150)
@@ -374,21 +604,48 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     setBusy(null)
   }
 
-  const FILTERS: { key: StatusFilter; label: string }[] = [
-    { key: 'all', label: t('remediation.filterAll') },
-    { key: 'open', label: t('remediation.status.open') },
-    { key: 'accepted', label: t('remediation.status.accepted') },
-    { key: 'false_positive', label: t('remediation.status.false_positive') },
-    { key: 'fixed', label: t('remediation.status.fixed') },
-  ]
+  const statusOptions: FilterOption[] = STATUS_KEYS.map((k) => ({
+    key: k,
+    label: t(`remediation.status.${k}`),
+    count: data ? ((data.totals as unknown as Record<string, number>)[k] ?? 0) : undefined,
+  }))
+  const categoryOptions: FilterOption[] = CATEGORY_KEYS.map((k) => ({
+    key: k,
+    label: t(`remediation.category.${k}`),
+    count: categoryCounts[k] ?? 0,
+    help: t(`categoryHelp.${k}`, { defaultValue: '' }),
+  }))
+  const aiOptions: FilterOption[] = AI_KEYS.map((v) => ({
+    key: v, label: v === 'none' ? t('remediation.triage.none') : t(`remediation.triage.verdict.${v}`), count: aiCounts[v],
+  }))
 
-  const CATEGORY_FILTERS: { key: CategoryFilter; label: string }[] = [
-    { key: 'all', label: t('remediation.filterAll') },
-    { key: 'vulnerability', label: t('remediation.category.vulnerability') },
-    { key: 'misconfiguration', label: t('remediation.category.misconfiguration') },
-    { key: 'exposure', label: t('remediation.category.exposure') },
-    { key: 'info', label: t('remediation.category.info') },
-  ]
+  // Exports exactly what the filters leave (every page, not just the one on screen)
+  const exportCsv = () => {
+    const day = new Date().toISOString().slice(0, 10)
+    // CVE findings: what the row shows (technology, version, WAF, CVSS, KEV, EPSS); other rows leave them empty
+    const cveCols = (r: RemediationFinding): (string | number)[] => {
+      const f = cveFacts(r)
+      if (!f) return Array(8).fill('')
+      return [
+        f.cve, f.technology, f.version, r.waf ? wafText(r.waf, t) : '', f.cvss ?? '',
+        f.kev ? t('remediation.evidenceYes') : t('remediation.evidenceNo'), f.kevAdded ?? '',
+        f.epss != null ? `${(f.epss * 100).toFixed(1)}%` : '',
+      ]
+    }
+    const ai = (r: RemediationFinding) => (r.triage ? t(`remediation.triage.verdict.${r.triage.verdict}`) : '')
+    downloadCsv(
+      `${t('remediation.csv.file')}-${company.name}-${day}.csv`.replace(/[^\w.-]+/g, '_'),
+      ['domain', 'host', 'risk', 'category', 'status', 'module', 'finding', 'cve', 'technology', 'version', 'waf', 'cvss', 'kev', 'kevSince', 'epss',
+        'ai', 'aiReason', 'notes', 'firstSeen', 'lastSeen', 'fixedAt']
+        .map((k) => t(`remediation.csv.${k}`)),
+      filtered.map((r) => [
+        r.domain, r.host ?? '', r.risk, t(`remediation.category.${r.category}`, { defaultValue: r.category }),
+        t(`remediation.status.${r.status}`), r.module, r.text, ...cveCols(r),
+        ai(r), r.triage?.reason ?? '', r.notes,
+        r.first_seen_at ?? '', r.last_seen_at ?? '', r.fixed_at ?? '',
+      ]),
+    )
+  }
 
   const th = 'text-left text-[10px] font-semibold text-dark-500 uppercase tracking-wider px-3 py-2'
 
@@ -446,13 +703,24 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
               : t('remediation.triage.button')}
           </button>
         )}
-        <button onClick={() => load()} disabled={loading} className="btn-secondary disabled:cursor-wait">
-          <RefreshCw className={clsx('w-3.5 h-3.5', loading && 'animate-spin')} />
+        <button
+          onClick={refreshAll}
+          disabled={loading || feedBusy}
+          title={readOnly ? undefined : t('remediation.refreshTitle')}
+          className="btn-secondary disabled:cursor-wait"
+        >
+          <RefreshCw className={clsx('w-3.5 h-3.5', (loading || feedBusy) && 'animate-spin')} />
           {t('dashboard.refresh')}
         </button>
       </div>
 
       {error && <div className="card border-red-200 bg-red-50 text-red-700 text-sm">{error}</div>}
+      {rescanNotice && (
+        <div className="card border-cyber-200 bg-cyber-50 text-cyber-800 text-sm flex items-start justify-between gap-3">
+          <span>{rescanNotice}</span>
+          <button onClick={() => setRescanNotice('')} className="text-cyber-600 hover:text-cyber-800" aria-label="close">✕</button>
+        </div>
+      )}
       {triageNotice && (
         <div className="card border-violet-200 bg-violet-50 text-violet-800 text-sm flex items-start justify-between gap-3">
           <span>{triageNotice}</span>
@@ -460,74 +728,73 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
         </div>
       )}
 
-      {/* Status filter */}
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-        <div className="flex items-center gap-1.5">
-          {FILTERS.map((f) => (
-            <button
-              key={f.key}
-              onClick={() => { setFilter(f.key); setPage(1) }}
-              className={clsx(
-                'text-xs px-3 py-1.5 border rounded-lg transition-colors duration-150',
-                filter === f.key
-                  ? 'bg-cyber-50 border-cyber-400 text-cyber-700 font-medium'
-                  : 'bg-white hover:bg-dark-900 border-dark-700 text-dark-200',
-              )}
-            >
-              {f.label}
-              {data && f.key !== 'all' && (
-                <span className="ml-1.5 font-mono text-[10px] text-dark-500">
-                  {f.key === 'open' ? data.totals.open : f.key === 'accepted' ? data.totals.accepted : f.key === 'false_positive' ? (data.totals.false_positive ?? 0) : data.totals.fixed}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
-        <div className="flex items-center gap-1.5">
-          {CATEGORY_FILTERS.map((f) => (
-            <button
-              key={f.key}
-              title={f.key === 'all' ? undefined : t(`categoryHelp.${f.key}`, { defaultValue: '' })}
-              onClick={() => { setCategoryFilter(f.key); setPage(1) }}
-              className={clsx(
-                'text-xs px-3 py-1.5 border rounded-lg transition-colors duration-150',
-                categoryFilter === f.key
-                  ? 'bg-violet-50 border-violet-400 text-violet-700 font-medium'
-                  : 'bg-white hover:bg-dark-900 border-dark-700 text-dark-200',
-              )}
-            >
-              {f.label}
-              {f.key !== 'all' && (
-                <span className="ml-1.5 font-mono text-[10px] text-dark-500">{categoryCounts[f.key] ?? 0}</span>
-              )}
-            </button>
-          ))}
-        </div>
-        {suggestedRows.length > 0 && (
+      {/* Filters: every one is the same checkbox menu (nothing ticked = all) */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <MultiFilter
+          label={t('remediation.filterStatus')}
+          options={statusOptions}
+          value={statusFilter}
+          onChange={(v) => { setStatusFilter(v); setPage(1) }}
+          tone="bg-cyber-50 border-cyber-400 text-cyber-700"
+          clearLabel={t('remediation.filterClear')}
+        />
+        <MultiFilter
+          label={t('remediation.filterType')}
+          options={categoryOptions}
+          value={categoryFilter}
+          onChange={(v) => { setCategoryFilter(v); setPage(1) }}
+          tone="bg-violet-50 border-violet-400 text-violet-700"
+          clearLabel={t('remediation.filterClear')}
+        />
+        {aiTotal > 0 && (
           <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => { setSuggestedOnly((v) => !v); setPage(1); setFilter('open') }}
-              title={t('remediation.triage.chipTitle')}
-              className={clsx(
-                'inline-flex items-center gap-1.5 text-xs px-3 py-1.5 border rounded-lg transition-colors duration-150',
-                suggestedOnly
-                  ? 'bg-fuchsia-50 border-fuchsia-400 text-fuchsia-700 font-medium'
-                  : 'bg-white hover:bg-dark-900 border-dark-700 text-dark-200',
-              )}
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              {t('remediation.triage.chip')}
-              <span className="font-mono text-[10px] text-dark-500">{suggestedRows.length}</span>
-            </button>
-            {!readOnly && suggestedOnly && (
+            <MultiFilter
+              label={t('remediation.triage.filter')}
+              title={t('remediation.triage.filterTitle')}
+              options={aiOptions}
+              value={aiFilter}
+              onChange={(v) => { setAiFilter(v); setPage(1) }}
+              tone="bg-fuchsia-50 border-fuchsia-400 text-fuchsia-700"
+              clearLabel={t('remediation.triage.clearFilter')}
+            />
+            {!readOnly && !aiFilter.includes('confirmed') && !aiFilter.includes('none') && filtered.some(suggestsDismissal) && (
               <button
                 onClick={acceptSuggested}
                 disabled={busy === -1}
                 className="text-xs px-3 py-1.5 border rounded-lg border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 disabled:opacity-50"
               >
-                {t('remediation.triage.acceptAll', { count: suggestedRows.length })}
+                {t('remediation.triage.acceptAll', { count: filtered.filter(suggestsDismissal).length })}
               </button>
             )}
+          </div>
+        )}
+        {data && (
+          <MultiFilter
+            ordered
+            label={t('remediation.sort.label')}
+            title={t('remediation.sort.title')}
+            options={(['risk', 'cvss', 'epss', 'kev', 'recent'] as const).map((k) => ({ key: k, label: t(`remediation.sort.${k}`) }))}
+            value={sortBy}
+            defaults={SORT_DEFAULT}
+            onChange={(v) => { setSortBy(v); setPage(1) }}
+            tone="bg-amber-50 border-amber-400 text-amber-700"
+            clearLabel={t('remediation.sort.clear')}
+          />
+        )}
+        {data && (
+          <div className="ml-auto flex items-center gap-3">
+            <span className="text-xs text-dark-400" data-testid="remediation-count">
+              {t('remediation.resultCount', { count: filtered.length, total: rows.length })}
+            </span>
+            <button
+              onClick={exportCsv}
+              disabled={filtered.length === 0}
+              title={t('remediation.exportCsvTitle')}
+              className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 border rounded-lg bg-white hover:bg-dark-900 border-dark-700 text-dark-200 disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {t('remediation.exportCsv')}
+            </button>
           </div>
         )}
       </div>
@@ -579,7 +846,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                       <td className="px-3 py-2">
                         <button
                           type="button"
-                          onClick={(e) => { e.stopPropagation(); setCategoryFilter(row.category as CategoryFilter); setPage(1) }}
+                          onClick={(e) => { e.stopPropagation(); setCategoryFilter([row.category]); setPage(1) }}
                           title={t(`categoryHelp.${row.category}`, { defaultValue: '' })}
                           className="text-[10px] px-1.5 py-0.5 rounded-full border bg-dark-900 text-dark-500 border-dark-700 whitespace-nowrap cursor-help hover:bg-violet-50 hover:text-violet-700 hover:border-violet-300"
                         >
@@ -590,10 +857,76 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                         <span className="line-clamp-2">
                           <LinkifyText text={agentTag.text} baseUrl={`https://${row.host ?? row.domain}`} />
                         </span>
-                        {suggestsDismissal(row) && (
+                        {(() => {
+                          const f = cveFacts(row)
+                          if (!f) return null
+                          return (
+                          <span className="mt-1 mr-1 inline-flex flex-wrap items-center gap-1 align-middle">
+                            <span className="inline-flex flex-col rounded-md border border-dark-700 bg-dark-900 px-1.5 py-0.5 leading-tight">
+                              <span className="flex items-center justify-between gap-3">
+                                <span className="text-[10px] font-semibold text-dark-200">{f.technology}</span>
+                                {!readOnly && row.host && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => { e.stopPropagation(); rescanHost(row) }}
+                                    disabled={busy === row.id}
+                                    title={t('remediation.rescan.title')}
+                                    className="inline-flex items-center gap-1 whitespace-nowrap text-[10px] text-cyber-700 hover:underline disabled:opacity-40"
+                                  >
+                                    <RefreshCw className={clsx('w-3 h-3', busy === row.id && 'animate-spin')} />
+                                    {t('remediation.rescan.button')}
+                                  </button>
+                                )}
+                              </span>
+                              <span
+                                title={f.version ? undefined : t('remediation.cve.versionUnknownHint')}
+                                className={clsx('text-[10px] font-mono', f.version ? 'text-dark-400' : 'text-amber-700')}
+                              >
+                                {t('remediation.cve.version')}: {f.version || t('remediation.cve.versionUnknown')}
+                              </span>
+                              {f.fix && (
+                                <span className="text-[10px] font-mono text-emerald-700">{t('remediation.cve.fixedIn')}: {f.fix}</span>
+                              )}
+                              {row.waf && (
+                                <span
+                                  title={row.waf.status === 'unchecked' ? t('vulnAlerts.waf.hintUnchecked') : row.waf.at?.slice(0, 10)}
+                                  className={clsx(
+                                    'text-[10px]',
+                                    row.waf.status === 'yes' ? 'text-emerald-700' : row.waf.status === 'no' ? 'text-amber-700' : 'text-dark-400',
+                                  )}
+                                >
+                                  WAF: {wafText(row.waf, t)}
+                                </span>
+                              )}
+                            </span>
+                            {f.cvss != null && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-full border font-semibold bg-orange-50 text-orange-700 border-orange-200">
+                                CVSS {f.cvss.toFixed(1)}
+                              </span>
+                            )}
+                            {f.kev && (
+                              <span
+                                title={f.kevAdded ? t('vulnAlerts.metrics.kevSince', { date: f.kevAdded }) : t('vulnAlerts.metrics.kevHint')}
+                                className="text-[10px] px-1.5 py-0.5 rounded-full border font-semibold bg-red-600 text-white border-red-600"
+                              >
+                                KEV
+                              </span>
+                            )}
+                            {f.epss != null && (
+                              <span title={t('vulnAlerts.metrics.epssHint')} className="text-[10px] px-1.5 py-0.5 rounded-full border bg-dark-900 text-dark-300 border-dark-700">
+                                EPSS {(f.epss * 100).toFixed(1)}%
+                              </span>
+                            )}
+                          </span>
+                          )
+                        })()}
+                        {aiVerdictOf(row) && (
                           <span
                             title={row.triage?.reason}
-                            className="mt-1 inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full border bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200 whitespace-nowrap"
+                            className={clsx(
+                              'mt-1 inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full border whitespace-nowrap',
+                              AI_STYLE[aiVerdictOf(row) as AiVerdict],
+                            )}
                           >
                             <Sparkles className="w-3 h-3" /> {t(`remediation.triage.verdict.${row.triage?.verdict}`)}
                           </span>
@@ -719,12 +1052,12 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                                 ))}
                               </div>
                             )}
-                            {row.evidence && Object.keys(row.evidence).length > 0 && (
+                            {evidenceOf(row) && (
                               <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5 rounded-md bg-dark-900/50 border border-dark-800 px-3 py-2 mt-1">
-                                {Object.entries(row.evidence).map(([key, value]) => (
+                                {Object.entries(evidenceOf(row) ?? {}).map(([key, value]) => (
                                   <Fragment key={key}>
                                     <dt className="text-dark-500 whitespace-nowrap">{t(`remediation.evidence.${key}`, { defaultValue: key })}</dt>
-                                    <dd className="text-dark-200 font-mono break-all"><EvidenceValue value={value} /></dd>
+                                    <dd className="text-dark-200 font-mono break-all"><EvidenceValue name={key} value={value} /></dd>
                                   </Fragment>
                                 ))}
                               </dl>
