@@ -94,6 +94,29 @@ class HostReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pdf_report._fmt_day("2026-02-03T10:00:00"), "2026-02-03")
         self.assertEqual(pdf_report._fmt_day(None), "—")
 
+    async def test_report_says_whether_the_host_is_up_and_the_pdf_renders_it(self):
+        data = await self.report()
+        self.assertEqual(data["alive"]["status"], "unchecked")
+        await Scan.create(id="s3", domain=self.dom, kind="module", scan_target=HOST, status="completed",
+                          started_at=datetime(2026, 2, 1, tzinfo=timezone.utc), completed_at=T0,
+                          result={"modules": {"alive": {"status": "ok", "alive": False, "dns": False,
+                                                        "reason": "no_dns", "checked_at": "2026-02-01T10:00:00+00:00"}}})
+        data = await self.report()
+        self.assertEqual((data["alive"]["status"], data["alive"]["reason"]), ("down", "no_dns"))
+        self.assertTrue(pdf_report.generate_host_pdf(data).startswith(b"%PDF"))
+        data["alive"] = {"status": "up", "http_status": 200, "at": "2026-02-01T10:00:00+00:00"}
+        self.assertTrue(pdf_report.generate_host_pdf(data).startswith(b"%PDF"))
+
+    async def test_hosts_csv_carries_the_host_status(self):
+        await Scan.create(id="s3", domain=self.dom, kind="module", scan_target=HOST, status="completed",
+                          started_at=datetime(2026, 2, 1, tzinfo=timezone.utc), completed_at=T0,
+                          result={"modules": {"alive": {"status": "ok", "alive": True, "http_status": 200,
+                                                        "reason": "ok", "checked_at": "2026-02-01T10:00:00+00:00"}}})
+        rows = [r for r in await main._hosts_export_rows([self.company]) if r["host"] == HOST]
+        self.assertTrue(rows)
+        self.assertEqual({(r["alive"], r["alive_checked_at"]) for r in rows}, {("up", "2026-02-01")})
+        self.assertIn("alive", main.HOSTS_CSV_COLUMNS)
+
     async def test_unknown_host_is_a_404(self):
         with self.assertRaises(HTTPException) as ctx:
             await self.report("ghost.acme.com")

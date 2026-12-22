@@ -7,6 +7,7 @@ import { Company, HostDetail, ScanListItem } from '../types/report'
 import { ExpandedHost, KindChip } from './hostTable'
 import { AttackBody } from './AttackSection'
 import { fmtShort, gradeChipColor, td, th } from './assetTable'
+import { aliveText } from './RemediationView'
 import { downloadFromApi, KeyValue, LinkifyText, RiskBadge, SectionCard } from './ui'
 import {
   ArrowLeft,
@@ -164,6 +165,10 @@ export default function AssetDetailView({ company, hostValue, readOnly = false, 
             <KeyValue label={t('hosts.detail.domain')} value={host.domain} />
             <KeyValue label={t('hosts.detail.ips')} value={(host.ips ?? []).join(', ') || null} />
             <KeyValue label={t('hosts.detail.http')} value={host.http_status != null ? String(host.http_status) : null} />
+            <KeyValue
+              label={t('hosts.detail.hostStatus')}
+              value={detail.alive ? `${aliveText(detail.alive, t)}${detail.alive.at && detail.alive.status !== 'unchecked' ? ` · ${fmtShort(detail.alive.at)}` : ''}` : null}
+            />
             <KeyValue
               label={t('hosts.detail.firstSeen')}
               value={host.first_seen ? fmtShort(host.first_seen) : null}
