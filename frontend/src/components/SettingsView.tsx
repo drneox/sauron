@@ -36,7 +36,7 @@ const errorMessage = (err: unknown, fallback: string) =>
 
 const MODULE_GROUPS: { key: string; icon: LucideIcon; modules: string[] }[] = [
   { key: 'recon', icon: Radar, modules: ['whois', 'dns', 'subdomains', 'dnssec', 'robots', 'blacklist'] },
-  { key: 'network', icon: Network, modules: ['ports', 'ssl', 'tls', 'waf'] },
+  { key: 'network', icon: Network, modules: ['alive', 'ports', 'ssl', 'tls', 'waf'] },
   { key: 'web', icon: Globe, modules: ['headers', 'cors', 'cookies', 'tech', 'frontend_cve', 'api_exposure', 'admin'] },
   { key: 'secrets', icon: KeyRound, modules: ['exposed', 'js_secrets', 'secret_verification', 'wayback'] },
   { key: 'cloud', icon: Cloud, modules: ['cloud_storage', 'breach', 'nuclei', 'kev'] },
@@ -57,6 +57,7 @@ const MODULE_LABELS: Record<string, string> = {
   headers: 'Security Headers',
   cors: 'CORS',
   cookies: 'Cookie Security',
+  alive: 'Host Up / Down',
   tech: 'Tech Fingerprint',
   frontend_cve: 'Frontend CVEs',
   api_exposure: 'API Exposure',

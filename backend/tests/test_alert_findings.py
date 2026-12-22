@@ -251,7 +251,7 @@ class AlertStateAndRescanTests(AlertFindingTests):
         out, queued = await self.rescan()
         self.assertEqual(out["queued"], 2)
         self.assertEqual({q[0] for q in queued}, {"www.acme.com", "api.acme.com"})
-        self.assertEqual({(q[1], tuple(q[2])) for q in queued}, {("module", ("tech", "waf"))})
+        self.assertEqual({(q[1], tuple(q[2])) for q in queued}, {("module", ("alive", "tech", "waf"))})
         self.assertEqual(await Scan.filter(status="queued").count(), 2)
 
     async def test_rescan_can_be_limited_to_one_host(self):
@@ -273,7 +273,7 @@ class AlertStateAndRescanTests(AlertFindingTests):
                 await main.rescan_host_for_cves("nowhere.example.org", REQ, USER)
         self.assertEqual(out, {"queued": 1, "already_running": 0})
         self.assertEqual(again, {"queued": 0, "already_running": 1})
-        self.assertEqual(queued, [("www.acme.com", "module", ("tech", "waf"))])
+        self.assertEqual(queued, [("www.acme.com", "module", ("alive", "tech", "waf"))])
         self.assertEqual(cm.exception.status_code, 404)
 
     async def test_an_asset_rescan_can_also_reread_the_page_libraries(self):
@@ -283,7 +283,7 @@ class AlertStateAndRescanTests(AlertFindingTests):
             queued.append(tuple(main.SCANS[scan_id]["modules_allowlist"]))
         with mock.patch.object(main.scan_queue, "enqueue", enqueue):
             await main.rescan_host_for_cves("www.acme.com", REQ, USER, main.HostCveRescanRequest(frontend=True))
-        self.assertEqual(queued, [("tech", "waf", "frontend_cve")])
+        self.assertEqual(queued, [("alive", "tech", "waf", "frontend_cve")])
 
     async def test_library_findings_carry_their_parsed_facts_scores_and_waf(self):
         text = "[HIGH] nextjs 12.2.2: CVE-2025-1111 — Next.js bypass (fix: 14.2.15)"
@@ -298,6 +298,25 @@ class AlertStateAndRescanTests(AlertFindingTests):
                           row["cve_info"]["fix"]), ("nextjs", "12.2.2", "CVE-2025-1111", "14.2.15"))
         self.assertEqual((row["cve_info"]["cvss"], row["cve_info"]["kev"]), (8.1, True))
         self.assertEqual(row["waf"]["status"], "unchecked")
+
+    async def test_a_down_host_is_only_marked_nothing_is_resolved(self):
+        await main._sync_alert_findings()
+        result = {"modules": {"alive": {"status": "ok", "alive": False, "dns": True, "reason": "no_response",
+                                        "checked_at": "2026-12-22T10:00:00+00:00"}}}
+        await Scan.create(id="alive1", domain_id=self.dom.id, kind="module", scan_target="www.acme.com",
+                          status="completed", started_at=NOW, completed_at=NOW, result=result)
+        out = await main.company_remediations(self.company.id)
+        (row,) = [f for d in out["domains"] for f in d["findings"]]
+        self.assertEqual((row["alive"]["status"], row["alive"]["reason"]), ("down", "no_response"))
+        await main._sync_alert_findings()
+        (rec,) = await self.findings()
+        self.assertEqual((rec.status, rec.risk), ("open", "critical"))      # still open, still critical
+
+    async def test_a_host_never_probed_reads_unchecked(self):
+        await main._sync_alert_findings()
+        out = await main.company_remediations(self.company.id)
+        (row,) = [f for d in out["domains"] for f in d["findings"]]
+        self.assertEqual(row["alive"]["status"], "unchecked")
 
     def test_a_library_line_without_a_cve_id_still_parses(self):
         info = main._frontend_cve_info("[MEDIUM] jquery 1.8.3: Prototype pollution in extend")

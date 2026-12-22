@@ -46,6 +46,8 @@ export interface RemediationFinding {
   /** `frontend_cve` findings only: what the line says (library, version, CVE, fix) plus the scores when the CVE is also an alert */
   cve_info?: { cve: string | null; technology: string; version: string; fix: string | null
     cvss?: number | null; epss?: number | null; kev?: boolean; kev_added?: string | null } | null
+  /** CVE findings only: is the host up, from its latest `alive` probe. Down is only a mark */
+  alive?: { status: 'up' | 'down' | 'unchecked'; reason?: string | null; http_status?: number | null; at?: string | null } | null
   /** CVE findings only: the WAF verdict of the host (scan or manual mark) */
   waf?: { status: 'yes' | 'no' | 'unchecked'; names: string[]; manual?: boolean; at?: string | null } | null
   risk: 'low' | 'medium' | 'high' | 'critical' | 'info'
@@ -228,6 +230,14 @@ function evidenceOf(r: RemediationFinding): Record<string, string | number | boo
   if (f.cvss != null || f.kev) out.exploited = f.kev
   if (f.kevAdded) out.kev_added = f.kevAdded
   return out
+}
+
+type AliveInfo = NonNullable<RemediationFinding['alive']>
+/** "Active · 200", "Down (no DNS)", "Not checked" */
+function aliveText(a: AliveInfo, t: (key: string) => string): string {
+  if (a.status === 'up') return `${t('remediation.alive.up')}${a.http_status ? ` · ${a.http_status}` : ''}`
+  if (a.status === 'down') return `${t('remediation.alive.down')} (${t(`remediation.alive.reason.${a.reason || 'no_response'}`)})`
+  return t('remediation.alive.unchecked')
 }
 
 type WafInfo = NonNullable<RemediationFinding['waf']>
@@ -633,9 +643,9 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     // CVE findings: what the row shows (technology, version, WAF, CVSS, KEV, EPSS); other rows leave them empty
     const cveCols = (r: RemediationFinding): (string | number)[] => {
       const f = cveFacts(r)
-      if (!f) return Array(8).fill('')
+      if (!f) return Array(9).fill('')
       return [
-        f.cve, f.technology, f.version, r.waf ? wafText(r.waf, t) : '', f.cvss ?? '',
+        f.cve, f.technology, f.version, r.alive ? aliveText(r.alive, t) : '', r.waf ? wafText(r.waf, t) : '', f.cvss ?? '',
         f.kev ? t('remediation.evidenceYes') : t('remediation.evidenceNo'), f.kevAdded ?? '',
         f.epss != null ? `${(f.epss * 100).toFixed(1)}%` : '',
       ]
@@ -643,7 +653,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     const ai = (r: RemediationFinding) => (r.triage ? t(`remediation.triage.verdict.${r.triage.verdict}`) : '')
     downloadCsv(
       `${t('remediation.csv.file')}-${company.name}-${day}.csv`.replace(/[^\w.-]+/g, '_'),
-      ['domain', 'host', 'risk', 'category', 'status', 'module', 'finding', 'cve', 'technology', 'version', 'waf', 'cvss', 'kev', 'kevSince', 'epss',
+      ['domain', 'host', 'risk', 'category', 'status', 'module', 'finding', 'cve', 'technology', 'version', 'alive', 'waf', 'cvss', 'kev', 'kevSince', 'epss',
         'ai', 'aiReason', 'notes', 'firstSeen', 'lastSeen', 'fixedAt']
         .map((k) => t(`remediation.csv.${k}`)),
       filtered.map((r) => [
@@ -907,6 +917,19 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                               >
                                 {t('remediation.cve.version')}: {f.version || t('remediation.cve.versionUnknown')}
                               </span>
+                              {row.alive && (
+                                <span
+                                  title={row.alive.status === 'unchecked' ? t('remediation.alive.hintUnchecked')
+                                    : `${t('remediation.alive.checkedAt')} ${row.alive.at?.slice(0, 10) ?? ''}`}
+                                  className={clsx(
+                                    'text-[10px]',
+                                    row.alive.status === 'up' ? 'text-emerald-700'
+                                      : row.alive.status === 'down' ? 'font-semibold text-slate-500' : 'text-dark-400',
+                                  )}
+                                >
+                                  {t('remediation.alive.label')}: {aliveText(row.alive, t)}
+                                </span>
+                              )}
                               {f.fix && (
                                 <span className="text-[10px] font-mono text-emerald-700">{t('remediation.cve.fixedIn')}: {f.fix}</span>
                               )}

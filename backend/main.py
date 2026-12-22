@@ -68,6 +68,7 @@ from modules import (
     headers_check,
     email_security,
     tech_fingerprint,
+    alive as alive_probe,
     breach_check,
     intelx,
     exposed_files,
@@ -562,7 +563,7 @@ def _run_on_web_targets(func, targets: list[str]) -> dict:
 
 HOST_SCAN_MODULES = {
     "dns", "ssl", "tls", "headers", "cors", "cookies",
-    "tech", "waf", "robots", "admin", "frontend_cve",
+    "alive", "tech", "waf", "robots", "admin", "frontend_cve",
     "js_secrets", "secret_verification", "smart_fuzz", "blacklist",
     "exposed", "api_exposure", "ports", "reverse_ip", "nuclei", "kev",
 }
@@ -571,7 +572,7 @@ HOST_SCAN_MODULES = {
 # settings API (enabled_modules map) and its validation.
 SCAN_MODULE_NAMES = [
     "whois", "dns", "dnssec", "subdomains", "ssl", "tls", "headers", "cors",
-    "cookies", "email", "tech", "mobile_apps", "waf", "robots", "admin",
+    "cookies", "email", "alive", "tech", "mobile_apps", "waf", "robots", "admin",
     "frontend_cve", "js_secrets", "secret_verification", "smart_fuzz", "blacklist",
     "exposed", "breach", "cloud_storage", "api_exposure", "wayback", "ports",
     "reverse_ip", "nuclei", "kev", "subdomain_eval",
@@ -872,6 +873,7 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
         ("cors",       cors_check.run),
         ("cookies",    cookie_security.run),
         ("email",      email_security.run),
+        ("alive",      alive_probe.run),
         ("tech",       tech_fingerprint.run),
         ("mobile_apps", _mobile_apps_run),
         ("waf",        waf_detect.run),
@@ -4235,6 +4237,7 @@ async def company_remediations(company_id: int, host: str | None = None):
     cve_modules = (VULN_ALERT_MODULE, "frontend_cve")
     cve_hosts = {(r.host or "").lower() for r in records if r.module in cve_modules and r.host}
     wafs = await _waf_states(cve_hosts) if cve_hosts else {}
+    alives = await _alive_states(cve_hosts) if cve_hosts else {}
     infos = {r.id: _frontend_cve_info(r.text) for r in records if r.module == "frontend_cve"}
     known = {a.cve_id: a for a in await VulnAlert.filter(
         cve_id__in=sorted({i["cve"] for i in infos.values() if i and i["cve"]}))} if infos else {}
@@ -4242,6 +4245,7 @@ async def company_remediations(company_id: int, host: str | None = None):
         serialized = _serialize_finding(rec)
         if rec.module in cve_modules and rec.host:
             serialized["waf"] = wafs.get(rec.host.lower())
+            serialized["alive"] = alives.get(rec.host.lower())
         if rec.module == "frontend_cve" and infos.get(rec.id):
             info = dict(infos[rec.id])
             alert = known.get(info["cve"] or "")
@@ -5834,17 +5838,13 @@ async def _waf_marks() -> dict[str, dict]:
     return row.value if row is not None and isinstance(row.value, dict) else {}
 
 
-async def _waf_states(hosts) -> dict[str, dict]:
-    """WAF verdict per host ({host.lower(): state}) from each host's latest scan
-    that ran the waf module: {"status": "yes"|"no"|"unchecked", "names", "cdn", "at"}.
-    "no" only means no WAF was detected by fingerprinting; "unchecked" means no
-    scan of that host (or of the domain, for the apex) got a verdict.
-
-    A host's own scans are those with scan_target = host; the apex's are the
-    domain scans without a target. Scan results are large, so the scans are
-    picked from light columns first and only the chosen ones are read, in chunks."""
+async def _latest_module_verdicts(hosts, module: str, verdict_fn, per_host: int, empty: dict) -> dict[str, dict]:
+    """{host.lower(): verdict} of one module, from each host's latest scans that ran it (up to `per_host`
+    are looked at; the newest with a verdict wins). A host's own scans are those with scan_target = host;
+    the apex's are the domain scans without a target. Scan results are large, so the scans are picked
+    from light columns first and only the chosen ones are read, in chunks."""
     wanted = {h.strip().lower() for h in hosts if h}
-    out = {h: {"status": "unchecked", "names": [], "cdn": [], "source": None, "at": None} for h in wanted}
+    out = {h: dict(empty) for h in wanted}
     if not wanted:
         return out
     by_host: dict[str, list[tuple[Any, str]]] = {}
@@ -5855,18 +5855,44 @@ async def _waf_states(hosts) -> dict[str, dict]:
             by_host.setdefault(key, []).append((started, sid))
     picked: dict[str, list[tuple[Any, str]]] = {}
     for host, scans in by_host.items():
-        picked[host] = sorted(scans, key=lambda x: x[0], reverse=True)[:WAF_SCANS_PER_HOST]
+        picked[host] = sorted(scans, key=lambda x: x[0], reverse=True)[:per_host]
     ids = sorted({sid for scans in picked.values() for _, sid in scans})
-    waf_of: dict[str, dict] = {}
+    result_of: dict[str, dict] = {}
     for i in range(0, len(ids), WAF_RESULT_CHUNK):
         for sid, result in await Scan.filter(id__in=ids[i:i + WAF_RESULT_CHUNK]).values_list("id", "result"):
-            waf_of[sid] = ((result or {}).get("modules") or {}).get("waf") or {}
+            result_of[sid] = ((result or {}).get("modules") or {}).get(module) or {}
     for host, scans in picked.items():
         for started, sid in scans:
-            verdict = _waf_verdict(waf_of.get(sid) or {}, started)
+            verdict = verdict_fn(result_of.get(sid) or {}, started)
             if verdict:
                 out[host] = verdict
                 break
+    return out
+
+
+def _alive_verdict(mod: dict, started) -> dict | None:
+    if mod.get("status") != "ok":
+        return None
+    return {"status": "up" if mod.get("alive") else "down", "reason": mod.get("reason"),
+            "http_status": mod.get("http_status"), "scheme": mod.get("scheme"),
+            "at": mod.get("checked_at") or (started.isoformat() if started else None)}
+
+
+async def _alive_states(hosts) -> dict[str, dict]:
+    """Up / down per host from its latest scan that ran the `alive` probe; "unchecked" when none did.
+    "down" is only a mark: nothing is resolved or removed because of it."""
+    return await _latest_module_verdicts(hosts, "alive", _alive_verdict, WAF_SCANS_PER_HOST,
+                                         {"status": "unchecked", "reason": None, "http_status": None, "at": None})
+
+
+async def _waf_states(hosts) -> dict[str, dict]:
+    """WAF verdict per host ({host.lower(): state}) from each host's latest scan
+    that ran the waf module: {"status": "yes"|"no"|"unchecked", "names", "cdn", "at"}.
+    "no" only means no WAF was detected by fingerprinting; "unchecked" means no
+    scan of that host (or of the domain, for the apex) got a verdict."""
+    out = await _latest_module_verdicts(
+        hosts, "waf", _waf_verdict, WAF_SCANS_PER_HOST,
+        {"status": "unchecked", "names": [], "cdn": [], "source": None, "at": None})
     # A mark by hand wins over what the scans measured; the measure stays visible beside it
     for host, mark in (await _waf_marks()).items():
         if host in out:
@@ -6044,7 +6070,7 @@ async def set_alert_host_state(finding_id: int, request: AlertStateRequest,
     return {"finding_id": rec.id, "state": request.state}
 
 
-ALERT_RESCAN_MODULES = ["tech", "waf"]   # what an alert shows: the version and the WAF (the cross is recomputed)
+ALERT_RESCAN_MODULES = ["alive", "tech", "waf"]   # what a CVE shows: is it up, the technology and version, the WAF (the cross is recomputed)
 ALERT_RESCAN_MAX = 25
 
 
