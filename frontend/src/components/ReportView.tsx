@@ -1,10 +1,11 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
+import axios from 'axios'
 import { useTranslation } from 'react-i18next'
 import { ScanReport } from '../types/report'
 import { getToken } from '../auth'
 import { RiskBadge } from './ui'
-import { ClipboardCheck, Download, Plus } from 'lucide-react'
+import { ClipboardCheck, Download, Plus, RotateCcw } from 'lucide-react'
 import ScoreCard from './sections/ScoreCard'
 import FindingsPanel from './sections/FindingsPanel'
 import ChangesSection from './sections/ChangesSection'
@@ -39,10 +40,28 @@ import KevSection from './sections/KevSection'
 interface Props {
   report: ScanReport
   onNewScan: () => void
+  /** Viewers cannot start scans */
+  readOnly?: boolean
+  /** Called with the id of the scan the "Rescan" button queued */
+  onRescanStarted?: (scanId: string) => void
 }
 
-export default function ReportView({ report, onNewScan }: Props) {
+export default function ReportView({ report, onNewScan, readOnly = false, onRescanStarted }: Props) {
   const { t } = useTranslation()
+  const [rescanning, setRescanning] = useState(false)
+  // The same scan again: same domain or host and, for a module scan, the same modules
+  const rescan = async () => {
+    if (!window.confirm(t('report.rescanConfirm', { target: report.domain, kind: t(`report.rescanKind.${report.kind ?? 'full'}`, { defaultValue: '' }) }))) return
+    setRescanning(true)
+    try {
+      const { data } = await axios.post<{ scan_id: string }>(`/api/scan/${report.scan_id}/restart`)
+      onRescanStarted?.(data.scan_id)
+    } catch (err) {
+      alert(axios.isAxiosError(err) ? err.response?.data?.detail || err.message : t('report.rescanError'))
+    } finally {
+      setRescanning(false)
+    }
+  }
   const d = new Date(report.scanned_at)
   const dateStr = d.toLocaleString()
   const [downloading, setDownloading] = useState(false)
@@ -104,6 +123,17 @@ export default function ReportView({ report, onNewScan }: Props) {
               <ClipboardCheck className="w-3.5 h-3.5" />
               {t('dashboard.remediation')}
             </Link>
+          )}
+          {!readOnly && (
+            <button
+              onClick={rescan}
+              disabled={rescanning}
+              title={t('history.rescanTitle')}
+              className="btn-secondary inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <RotateCcw className={`w-3.5 h-3.5 ${rescanning ? 'animate-spin' : ''}`} />
+              {t('history.rescan')}
+            </button>
           )}
           <button
             onClick={onNewScan}

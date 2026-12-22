@@ -68,11 +68,15 @@ export default function TechSection({ data, frontendCve }: Props) {
             {t('report.withCount', { label: t('report.tech.detected'), count: data.technologies.length })}
           </h4>
           <div className="flex flex-wrap gap-1.5">
-            {(data.technologies ?? []).map((t) => (
-              <span key={t} className="bg-dark-800 border border-dark-700 text-dark-200 text-xs px-2.5 py-0.5 rounded-full">
-                {t}
-              </span>
-            ))}
+            {/* The version the scan read for each one; the ones with a version first */}
+            {[...(data.technologies ?? [])]
+              .sort((a, b) => Number(!data.versions?.[a]) - Number(!data.versions?.[b]) || a.localeCompare(b))
+              .map((name) => (
+                <span key={name} className="bg-dark-800 border border-dark-700 text-dark-200 text-xs px-2.5 py-0.5 rounded-full">
+                  {name}
+                  {data.versions?.[name] && <span className="ml-1 font-mono text-dark-400">{data.versions[name]}</span>}
+                </span>
+              ))}
           </div>
         </div>
       )}
