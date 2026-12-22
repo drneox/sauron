@@ -1010,6 +1010,8 @@ const en = {
     filterStatus: 'Status',
     filterType: 'Type',
     filterClear: 'Select all',
+    assetSearch: 'Search asset…',
+    assetSearchTitle: 'Only the findings of the assets (host or domain) that contain this text; it combines with the other filters',
     cve: { fixedIn: 'Fix', state: { affected: 'Affected', verify: 'To verify', auto: 'Automatic' }, version: 'Version', versionUnknown: 'not read', versionUnknownHint: 'The scans could not read the version of this technology, so it is still to verify. Rescan the host or confirm it by hand.' },
     rescan: {
       button: 'Rescan asset',
@@ -2691,6 +2693,8 @@ const es: typeof en = {
     filterStatus: 'Estado',
     filterType: 'Tipo',
     filterClear: 'Marcar todo',
+    assetSearch: 'Buscar activo…',
+    assetSearchTitle: 'Solo los hallazgos de los activos (host o dominio) que contengan este texto; se combina con los demás filtros',
     cve: { fixedIn: 'Corrección', state: { affected: 'Afectado', verify: 'Por verificar', auto: 'Automático' }, version: 'Versión', versionUnknown: 'sin leer', versionUnknownHint: 'Los escaneos no pudieron leer la versión de esta tecnología, así que sigue por verificar. Reescanea el host o confírmalo a mano.' },
     rescan: {
       button: 'Reescanear activo',
