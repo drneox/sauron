@@ -30,6 +30,7 @@ const MODULE_LABELS: Record<string, string> = {
   subdomain_eval: 'Chained Eval', smart_fuzz: 'Smart Fuzzing',
   wayback: 'Wayback', cloud_storage: 'Cloud Storage',
   api_exposure: 'API Exposure', frontend_cve: 'Frontend CVEs', kev: 'Known Exploited',
+  alive: 'Host status',
 }
 
 const RISK_COLOR: Record<string, string> = {
@@ -42,7 +43,9 @@ const RISK_COLOR: Record<string, string> = {
 export default function ScoreCard({ scorecard, modules }: Props) {
   const { t } = useTranslation()
   if (!scorecard) return null
-  const moduleRisks = Object.entries(modules ?? {}).map(([name, mod]) => ({
+  // `alive` is a status probe, not a risk: it reads Active / Offline and is listed apart from the risks
+  const alive = (modules as Record<string, unknown> | undefined)?.alive as { status?: string; alive?: boolean } | null | undefined
+  const moduleRisks = Object.entries(modules ?? {}).filter(([name]) => name !== 'alive').map(([name, mod]) => ({
     name,
     risk: (mod as { risk?: string } | null)?.risk ?? 'low',
   })).sort((a, b) => RISK_ORDER[b.risk as keyof typeof RISK_ORDER] - RISK_ORDER[a.risk as keyof typeof RISK_ORDER])
@@ -91,6 +94,14 @@ export default function ScoreCard({ scorecard, modules }: Props) {
       {/* Module risk breakdown */}
       <div className="space-y-2">
         <h3 className="text-xs font-semibold text-dark-500 uppercase tracking-wider">{t('report.scorecard.moduleRisks')}</h3>
+        {alive?.status === 'ok' && (
+          <div className="flex justify-between text-xs">
+            <span className="text-dark-400">{MODULE_LABELS.alive}</span>
+            <span className={`font-semibold ${alive.alive ? 'text-emerald-600' : 'text-slate-500'}`}>
+              {t(alive.alive ? 'remediation.alive.up' : 'remediation.alive.down')}
+            </span>
+          </div>
+        )}
         {moduleRisks.map(({ name, risk }) => (
           <div key={name} className="flex justify-between text-xs">
             <span className="text-dark-400">{MODULE_LABELS[name] ?? name}</span>

@@ -107,6 +107,18 @@ class HostReportTests(unittest.IsolatedAsyncioTestCase):
         data["alive"] = {"status": "up", "http_status": 200, "at": "2026-02-01T10:00:00+00:00"}
         self.assertTrue(pdf_report.generate_host_pdf(data).startswith(b"%PDF"))
 
+    async def test_the_light_endpoint_reads_one_hosts_status(self):
+        self.assertEqual((await main.company_host_alive(self.company.id, HOST.upper()))["status"], "unchecked")
+        await Scan.create(id="s9", domain=self.dom, kind="module", scan_target=HOST, status="completed",
+                          started_at=datetime(2026, 2, 1, tzinfo=timezone.utc), completed_at=T0,
+                          result={"modules": {"alive": {"status": "ok", "alive": True, "http_status": 204,
+                                                        "reason": "ok", "checked_at": "2026-02-01T10:00:00+00:00"}}})
+        out = await main.company_host_alive(self.company.id, HOST)
+        self.assertEqual((out["status"], out["http_status"]), ("up", 204))
+        with self.assertRaises(HTTPException) as cm:
+            await main.company_host_alive(99999, HOST)
+        self.assertEqual(cm.exception.status_code, 404)
+
     async def test_hosts_csv_carries_the_host_status(self):
         await Scan.create(id="s3", domain=self.dom, kind="module", scan_target=HOST, status="completed",
                           started_at=datetime(2026, 2, 1, tzinfo=timezone.utc), completed_at=T0,
