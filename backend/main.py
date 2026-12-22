@@ -3319,22 +3319,35 @@ async def stop_scan(scan_id: str, user=Depends(require_role("operator", "admin")
 
 @app.post("/api/scan/{scan_id}/restart")
 async def restart_scan(scan_id: str, user=Depends(require_role("operator", "admin"))):
-    """Enqueue a fresh scan with the same domain and agent settings."""
+    """Enqueue a fresh scan with the same scope: a domain scan again, or the same host, or the same
+    modules on the same host (a module scan never turns into a full one)."""
     mem = SCANS.get(scan_id)
     row = await Scan.filter(id=scan_id).select_related("domain").first()
     if mem is None and row is None:
         raise HTTPException(status_code=404, detail="Scan not found")
-    domain = mem["domain"] if mem else row.domain.domain
+    kind = (mem.get("kind") if mem else row.kind) or "full"
+    if kind in ("host", "module"):
+        domain = mem["domain"] if mem else (row.scan_target or row.domain.domain)
+    else:
+        domain = mem["domain"] if mem else row.domain.domain
     domain_id = (mem.get("domain_id") if mem else None) or (row.domain_id if row else None)
     agent_mode = bool(mem.get("agent_mode")) if mem else bool((row.result or {}).get("agent_steps"))
     extra_allowed = list(mem.get("extra_allowed") or []) if mem else []
-    new_id = _create_scan_entry(domain, domain_id, agent_mode=agent_mode,
-                                extra_allowed=extra_allowed, created_by=user_id_of(user))
+    modules = None
+    if kind == "module":
+        ran = (mem.get("modules_allowlist") if mem else None) or list(((row.result or {}).get("modules") or {}))
+        modules = [m for m in ran if m in MODULE_SCANNABLE]
+        if not modules:
+            raise HTTPException(status_code=409, detail="This module scan has no modules to repeat")
+        agent_mode = False
+    new_id = _create_scan_entry(domain, domain_id, agent_mode=agent_mode, extra_allowed=extra_allowed,
+                                created_by=user_id_of(user), kind=kind, modules=modules,
+                                skip_discovery=bool(mem.get("skip_discovery")) if mem else False)
     await _insert_queued_scan(new_id, domain, domain_id)
     await scan_queue.enqueue(new_id, domain, domain_id)
     logger.info(f"[{scan_id}] restarted as {new_id}")
-    await audit_log.record("scan.restart", user, target=f"domain:{domain}",
-                           detail={"scan_id": scan_id, "requeued_as": new_id})
+    await audit_log.record("scan.restart", user, target=f"{'host' if kind in ('host', 'module') else 'domain'}:{domain}",
+                           detail={"scan_id": scan_id, "requeued_as": new_id, "kind": kind, "modules": modules})
     return ScanResponse(scan_id=new_id, domain=domain, message="Scan restarted. Poll /api/scan/{scan_id} for status.")
 
 

@@ -600,7 +600,7 @@ const en = {
     stoppingTitle: 'Stop requested: waiting for the modules already running to finish',
     watch: 'Watch',
     rescan: 'Rescan',
-    rescanTitle: 'Run a fresh scan of this domain',
+    rescanTitle: 'Run this scan again: same target and, for a module scan, the same modules',
     viewReport: 'View Report',
   },
   agent: {
@@ -1491,6 +1491,9 @@ const en = {
       secureFlag: 'Secure flag',
       httpOnlyFlag: 'HttpOnly flag',
     },
+    rescanConfirm: 'Run this scan again on {{target}}? {{kind}}',
+    rescanKind: { full: 'A full domain scan is queued.', discover: 'A discovery scan is queued.', host: 'A host scan is queued.', module: 'The same modules are queued, nothing else.' },
+    rescanError: 'The scan could not be queued.',
     alive: { title: 'Host status', reason: 'Reason', checkedAt: 'Checked', resolves: 'resolves', noDns: 'the name does not resolve' },
     waf: {
       title: 'WAF / CDN Detection',
@@ -2291,7 +2294,7 @@ const es: typeof en = {
     stoppingTitle: 'Detención solicitada: esperando a que terminen los módulos en curso',
     watch: 'Ver',
     rescan: 'Reescanear',
-    rescanTitle: 'Lanzar un escaneo nuevo de este dominio',
+    rescanTitle: 'Repetir este escaneo: mismo objetivo y, si fue de módulos, los mismos módulos',
     viewReport: 'Ver informe',
   },
   agent: {
@@ -3182,6 +3185,9 @@ const es: typeof en = {
       secureFlag: 'Flag Secure',
       httpOnlyFlag: 'Flag HttpOnly',
     },
+    rescanConfirm: '¿Repetir este escaneo sobre {{target}}? {{kind}}',
+    rescanKind: { full: 'Se encola un escaneo completo del dominio.', discover: 'Se encola un escaneo de descubrimiento.', host: 'Se encola un escaneo del host.', module: 'Se encolan los mismos módulos y nada más.' },
+    rescanError: 'No se pudo encolar el escaneo.',
     alive: { title: 'Estado del host', reason: 'Motivo', checkedAt: 'Comprobado', resolves: 'resuelve', noDns: 'el nombre no resuelve' },
     waf: {
       title: 'Detección de WAF / CDN',
