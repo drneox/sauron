@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { ScanReport, AgentScanStep } from '../types/report'
 import { AgentStepCard } from './AgentStepCard'
 import {
+  Activity,
   Ban,
   Bot,
   Check,
@@ -48,6 +49,7 @@ export const MODULE_LABELS: Record<string, string> = {
   cors:         'CORS Policy',
   cookies:      'Cookie Security',
   email:        'Email Security (SPF/DKIM/DMARC)',
+  alive:        'Host Up / Down',
   tech:         'Technology Fingerprinting',
   mobile_apps:  'Mobile Apps Discovery',
   waf:          'WAF / CDN Detection',
@@ -82,6 +84,7 @@ const MODULE_ICONS: Record<string, ComponentType<{ className?: string }>> = {
   cors:         Globe,
   cookies:      Cookie,
   email:        Mail,
+  alive:        Activity,
   tech:         Zap,
   waf:          ShieldAlert,
   robots:       FileSearch,
@@ -109,7 +112,7 @@ const MODULE_ICONS: Record<string, ComponentType<{ className?: string }>> = {
 const MODULE_ORDER = [
   'whois', 'dns', 'dnssec', 'subdomains', 'subdomain_eval',
   'ssl', 'tls', 'headers', 'cors', 'cookies',
-  'email', 'tech', 'mobile_apps', 'waf', 'robots',
+  'email', 'alive', 'tech', 'mobile_apps', 'waf', 'robots',
   'admin', 'frontend_cve', 'js_secrets', 'secret_verification', 'smart_fuzz',
   'blacklist', 'exposed', 'breach',
   'cloud_storage', 'api_exposure', 'wayback',
@@ -120,7 +123,7 @@ const MODULE_ORDER = [
 // Phase grouping for the stepper (order matters)
 const PHASES: { key: string; modules: string[] }[] = [
   { key: 'recon',   modules: ['whois', 'dns', 'dnssec', 'subdomains', 'subdomain_eval', 'reverse_ip'] },
-  { key: 'web',     modules: ['ssl', 'tls', 'headers', 'cors', 'cookies', 'tech', 'mobile_apps', 'waf', 'robots', 'frontend_cve'] },
+  { key: 'web',     modules: ['ssl', 'tls', 'headers', 'cors', 'cookies', 'alive', 'tech', 'mobile_apps', 'waf', 'robots', 'frontend_cve'] },
   { key: 'secrets', modules: ['admin', 'js_secrets', 'secret_verification', 'smart_fuzz', 'exposed', 'wayback'] },
   { key: 'leaks',   modules: ['email', 'breach', 'blacklist'] },
   { key: 'cloud',   modules: ['cloud_storage', 'api_exposure'] },
