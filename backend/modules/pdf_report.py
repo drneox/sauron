@@ -767,12 +767,19 @@ def _build_email(data: dict, styles: dict) -> list:
     return elems
 
 
+def tech_labels(data: dict) -> list[str]:
+    """Each detected technology with the version the scan read for it; the ones with a version first."""
+    versions = data.get("versions") or {}
+    labels = [f"{name} {versions[name]}" if versions.get(name) else name for name in data.get("technologies") or []]
+    return sorted(labels, key=lambda label: (not any(label == f"{n} {v}" for n, v in versions.items() if v), label.lower()))
+
+
 def _build_tech(data: dict, styles: dict) -> list:
     if not data:
         return []
     elems: list = [_section_header("TECHNOLOGY FINGERPRINT", "⚙")]
     elems.append(_spacer(0.2))
-    tech = data.get("technologies", [])
+    tech = tech_labels(data)
     rows = [
         ("Server",    data.get("server") or "—"),
         ("Powered By", data.get("powered_by") or "—"),

@@ -130,7 +130,7 @@ function ScanningPage() {
   )
 }
 
-function ReportPage() {
+function ReportPage({ readOnly }: { readOnly: boolean }) {
   const { scanId } = useParams<{ scanId: string }>()
   const navigate = useNavigate()
   const { t } = useTranslation()
@@ -172,7 +172,7 @@ function ReportPage() {
   }
   return (
     <ErrorBoundary>
-      <ReportView report={report} onNewScan={() => navigate('/scan')} />
+      <ReportView report={report} onNewScan={() => navigate('/scan')} readOnly={readOnly} onRescanStarted={(id) => navigate(`/scanning/${id}`)} />
     </ErrorBoundary>
   )
 }
@@ -560,7 +560,7 @@ export default function App() {
           <Route path="/" element={<Navigate to="/dashboard" replace />} />
           <Route path="/scan" element={readOnly ? <ReadOnlyScanNotice /> : <NewScanView />} />
           <Route path="/scanning/:scanId" element={<ScanningPage />} />
-          <Route path="/report/:scanId" element={<ReportPage />} />
+          <Route path="/report/:scanId" element={<ReportPage readOnly={readOnly} />} />
           <Route path="/dashboard" element={<DashboardPage readOnly={readOnly} />} />
           <Route path="/companies" element={<CompaniesPage readOnly={readOnly} isAdmin={isAdmin} />} />
           <Route path="/companies/:companyId" element={<CompanyDashboardPage readOnly={readOnly} />} />
