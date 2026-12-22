@@ -2842,12 +2842,23 @@ def _build_host_summary(data: dict, styles: dict) -> list:
         waf_text = "No WAF detected" + (f" (CDN: {', '.join(waf['cdn'])})" if waf.get("cdn") else "")
     else:
         waf_text = "Not checked"
+    alive = data.get("alive") or {}
+    if alive.get("status") == "up":
+        alive_text = "Active" + (f" — HTTP {alive['http_status']}" if alive.get("http_status") else "")
+    elif alive.get("status") == "down":
+        reasons = {"no_dns": "name does not resolve", "no_response": "no answer", "non_public": "private address"}
+        alive_text = f"Offline — {reasons.get(alive.get('reason') or '', 'no answer')}"
+    else:
+        alive_text = "Not checked"
+    if alive.get("at") and alive.get("status") in ("up", "down"):
+        alive_text += f" (checked {_fmt_day(alive['at'])})"
     grade = host.get("grade")
     rows = [
         ("Type", str(host.get("kind", "")).title()),
         ("Domain", host.get("domain") or "—"),
         ("IP address(es)", ", ".join(host.get("ips") or []) or "—"),
         ("HTTP status", str(host["http_status"]) if host.get("http_status") is not None else "—"),
+        ("Host status", alive_text),
         ("WAF", waf_text),
         ("Last scan grade", f"{grade} ({_fmt_day(host.get('graded_at'))})" if grade else "—"),
         ("First seen", _fmt_day(host.get("first_seen"))),
