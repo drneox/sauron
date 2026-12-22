@@ -57,11 +57,11 @@ export function useVulnAlerts() {
     add: (cve_id: string) => act(() => axios.post('/api/vuln-alerts', { cve_id })),
     dismiss: (cveId: string) => act(() => axios.post(`/api/vuln-alerts/${cveId}/dismiss`)),
     /** Refreshes what the alert shows (version and WAF) on its hosts; resolves to what got queued */
-    rescan: async (cveId: string, companies: string[]) => {
+    rescan: async (cveId: string, companies: string[], hosts: string[] = []) => {
       setError('')
       try {
         const { data } = await axios.post<{ queued: number; already_running: number; not_queued: number }>(
-          `/api/vuln-alerts/${cveId}/rescan`, { companies })
+          `/api/vuln-alerts/${cveId}/rescan`, { companies, hosts })
         await load()
         return data
       } catch (err) {
@@ -285,6 +285,40 @@ function Badges({ alert }: { alert: VulnAlert }) {
         </span>
       )}
     </>
+  )
+}
+
+/** The three numbers an analyst reads first: severity (CVSS), is it exploited in the wild (CISA KEV)
+ * and how likely it is to be (EPSS, FIRST.org). */
+function Metrics({ alert }: { alert: VulnAlert }) {
+  const { t } = useTranslation()
+  const cell = 'rounded-md border border-dark-800 bg-dark-900/50 px-2.5 py-1.5'
+  const label = 'text-[10px] uppercase tracking-wider text-dark-500'
+  return (
+    <div className="flex flex-wrap gap-2 mt-2">
+      <div className={cell} title={t('vulnAlerts.metrics.cvssHint')}>
+        <div className={label}>CVSS</div>
+        <div className="text-sm font-semibold font-mono text-dark-200">{alert.cvss != null ? alert.cvss.toFixed(1) : '—'}</div>
+      </div>
+      <div className={cell} title={t('vulnAlerts.metrics.kevHint')}>
+        <div className={label}>KEV (CISA)</div>
+        <div className={clsx('text-sm font-semibold', alert.kev ? 'text-red-700' : 'text-dark-300')}>
+          {alert.kev
+            ? (alert.kev_added ? t('vulnAlerts.metrics.kevSince', { date: alert.kev_added }) : t('vulnAlerts.metrics.yes'))
+            : t('vulnAlerts.metrics.no')}
+        </div>
+      </div>
+      <div className={cell} title={t('vulnAlerts.metrics.epssHint')}>
+        <div className={label}>EPSS (FIRST)</div>
+        <div className="text-sm font-semibold font-mono text-dark-200">{alert.epss != null ? `${(alert.epss * 100).toFixed(1)}%` : '—'}</div>
+      </div>
+      {alert.published && (
+        <div className={cell}>
+          <div className={label}>{t('vulnAlerts.metrics.published')}</div>
+          <div className="text-sm font-mono text-dark-200">{alert.published.slice(0, 10)}</div>
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -697,6 +731,7 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
         </button>
       </div>
       {rescanMsg && <p className="text-xs text-cyber-700 mt-1">{rescanMsg}</p>}
+      <Metrics alert={alert} />
       <p className="text-xs text-dark-300 mt-1">{alert.summary}</p>
       {alert.conditions && <p className="text-xs text-dark-300 mt-1"><b>{t('vulnAlerts.conditions')}:</b> {alert.conditions}</p>}
       {alert.mitigation && <p className="text-xs text-dark-300 mt-1"><b>{t('vulnAlerts.mitigation')}:</b> {alert.mitigation}</p>}
