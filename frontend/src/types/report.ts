@@ -1024,6 +1024,8 @@ export interface VulnAlert {
   cvss: number | null
   epss: number | null
   kev: boolean
+  /** Date CISA added it to the KEV catalog (YYYY-MM-DD) */
+  kev_added?: string | null
   published: string | null
   manual: boolean
   products: string[]
