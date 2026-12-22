@@ -497,6 +497,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     }
   }
 
+  const [assetQuery, setAssetQuery] = useState('')
   const [sortBy, setSortBy] = useState<string[]>(SORT_DEFAULT)   // criteria in the order they were ticked; risk is always the last tie-break
   const rows = useMemo<Row[]>(() => {
     if (!data) return []
@@ -530,7 +531,14 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     return acc
   }, { confirmed: 0, public_by_design: 0, noise: 0, none: 0 })
   const aiTotal = aiCounts.confirmed + aiCounts.public_by_design + aiCounts.noise
+  const assetNeedle = assetQuery.trim().toLowerCase()
+  const assetOptions = useMemo(() => {
+    const counts = new Map<string, number>()
+    rows.forEach((r) => { const h = r.host ?? r.domain; counts.set(h, (counts.get(h) ?? 0) + 1) })
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 200).map(([h]) => h)
+  }, [rows])
   const filtered = rows.filter((r) => statusFilter.includes(r.status)
+    && (!assetNeedle || (r.host ?? r.domain).toLowerCase().includes(assetNeedle) || r.domain.toLowerCase().includes(assetNeedle))
     && categoryFilter.includes(r.category)
     && aiFilter.includes(aiKeyOf(r)))
 
@@ -560,7 +568,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     if (index < 0) return
     focusedRef.current = focusId
     // Clear every filter so the finding is in the list, then land on its page.
-    setStatusFilter(STATUS_KEYS); setCategoryFilter(CATEGORY_KEYS); setAiFilter(AI_KEYS)
+    setStatusFilter(STATUS_KEYS); setCategoryFilter(CATEGORY_KEYS); setAiFilter(AI_KEYS); setAssetQuery('')
     setPage(Math.floor(index / PAGE_SIZE) + 1)
     setExpanded(focusId)
     window.setTimeout(() => document.getElementById(`finding-${focusId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 150)
@@ -730,6 +738,21 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
 
       {/* Filters: every one is the same checkbox menu (nothing ticked = all) */}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 text-dark-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            list="remediation-assets"
+            value={assetQuery}
+            onChange={(e) => { setAssetQuery(e.target.value); setPage(1) }}
+            placeholder={t('remediation.assetSearch')}
+            title={t('remediation.assetSearchTitle')}
+            className="text-xs pl-8 pr-3 py-1.5 w-56 border rounded-lg bg-white border-dark-700 text-dark-200 placeholder:text-dark-500"
+          />
+          <datalist id="remediation-assets">
+            {assetOptions.map((h) => <option key={h} value={h} />)}
+          </datalist>
+        </div>
         <MultiFilter
           label={t('remediation.filterStatus')}
           options={statusOptions}
