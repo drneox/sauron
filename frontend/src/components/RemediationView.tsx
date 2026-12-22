@@ -232,9 +232,9 @@ function evidenceOf(r: RemediationFinding): Record<string, string | number | boo
   return out
 }
 
-type AliveInfo = NonNullable<RemediationFinding['alive']>
+export type AliveInfo = NonNullable<RemediationFinding['alive']>
 /** "Active · 200", "Down (no DNS)", "Not checked" */
-function aliveText(a: AliveInfo, t: (key: string) => string): string {
+export function aliveText(a: AliveInfo, t: (key: string) => string): string {
   if (a.status === 'up') return `${t('remediation.alive.up')}${a.http_status ? ` · ${a.http_status}` : ''}`
   if (a.status === 'down') return `${t('remediation.alive.down')} (${t(`remediation.alive.reason.${a.reason || 'no_response'}`)})`
   return t('remediation.alive.unchecked')
