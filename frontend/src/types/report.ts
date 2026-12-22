@@ -954,6 +954,8 @@ export interface HostDetail {
   company_id: number
   company_name: string
   host: HostAsset
+  /** Is the host up, from its latest `alive` probe; down is only a mark */
+  alive?: { status: 'up' | 'down' | 'unchecked'; reason?: string | null; http_status?: number | null; at?: string | null } | null
   history: HostHistoryEntry[]
   recent_scans: HostRecentScan[]
   related_findings: HostRelatedFinding[]
