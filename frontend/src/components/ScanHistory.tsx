@@ -188,7 +188,7 @@ export default function ScanHistory({ onViewReport, onScanStarted, readOnly = fa
                     <Play className="w-3.5 h-3.5" /> {t('history.watch')}
                   </button>
                 )}
-                {!readOnly && !inFlight && s.kind !== 'host' && s.kind !== 'module' && (
+                {!readOnly && !inFlight && (
                   <button
                     onClick={() => restartScan(s.scan_id)}
                     disabled={busyId === s.scan_id}
