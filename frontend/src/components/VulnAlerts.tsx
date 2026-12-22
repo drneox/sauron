@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
+import { Link } from 'react-router-dom'
 import { AlertTriangle, Check, Download, Minus, Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { VulnAlert, VulnAlertFeed, VulnHost } from '../types/report'
 import { fmtShort, td, th } from './assetTable'
@@ -55,6 +56,30 @@ export function useVulnAlerts() {
     refresh: () => act(() => axios.post('/api/vuln-alerts/refresh')),
     add: (cve_id: string) => act(() => axios.post('/api/vuln-alerts', { cve_id })),
     dismiss: (cveId: string) => act(() => axios.post(`/api/vuln-alerts/${cveId}/dismiss`)),
+    /** Refreshes what the alert shows (version and WAF) on its hosts; resolves to what got queued */
+    rescan: async (cveId: string, companies: string[], hosts: string[] = []) => {
+      setError('')
+      try {
+        const { data } = await axios.post<{ queued: number; already_running: number; not_queued: number }>(
+          `/api/vuln-alerts/${cveId}/rescan`, { companies, hosts })
+        await load()
+        return data
+      } catch (err) {
+        setError(errorText(err, t('vulnAlerts.loadError')))
+        return null
+      }
+    },
+    /** Confirms a host as affected by hand, or goes back to what the versions say */
+    hostState: (findingId: number, state: 'affected' | 'auto') =>
+      act(() => axios.put(`/api/vuln-alert-findings/${findingId}/state`, { state })),
+    /** Says by hand whether a host has a WAF; null goes back to what the scans measured */
+    markWaf: (host: string, status: 'yes' | 'no' | null, names: string[] = []) =>
+      act(() => status
+        ? axios.put(`/api/waf/${encodeURIComponent(host)}`, { status, names })
+        : axios.delete(`/api/waf/${encodeURIComponent(host)}`)),
+    /** Moves the remediation finding that tracks this CVE on a host */
+    findingStatus: (findingId: number, status: 'open' | 'accepted' | 'fixed' | 'false_positive') =>
+      act(() => axios.put(`/api/findings/${findingId}/status`, { status })),
     check: (cveId: string, step: 'prepare' | 'approve' | 'reject' | 'run', body?: object) =>
       act(() => axios.post(`/api/vuln-alerts/${cveId}/check/${step}`, body)),
   }
@@ -263,6 +288,40 @@ function Badges({ alert }: { alert: VulnAlert }) {
   )
 }
 
+/** The three numbers an analyst reads first: severity (CVSS), is it exploited in the wild (CISA KEV)
+ * and how likely it is to be (EPSS, FIRST.org). */
+function Metrics({ alert }: { alert: VulnAlert }) {
+  const { t } = useTranslation()
+  const cell = 'rounded-md border border-dark-800 bg-dark-900/50 px-2.5 py-1.5'
+  const label = 'text-[10px] uppercase tracking-wider text-dark-500'
+  return (
+    <div className="flex flex-wrap gap-2 mt-2">
+      <div className={cell} title={t('vulnAlerts.metrics.cvssHint')}>
+        <div className={label}>CVSS</div>
+        <div className="text-sm font-semibold font-mono text-dark-200">{alert.cvss != null ? alert.cvss.toFixed(1) : '—'}</div>
+      </div>
+      <div className={cell} title={t('vulnAlerts.metrics.kevHint')}>
+        <div className={label}>KEV (CISA)</div>
+        <div className={clsx('text-sm font-semibold', alert.kev ? 'text-red-700' : 'text-dark-300')}>
+          {alert.kev
+            ? (alert.kev_added ? t('vulnAlerts.metrics.kevSince', { date: alert.kev_added }) : t('vulnAlerts.metrics.yes'))
+            : t('vulnAlerts.metrics.no')}
+        </div>
+      </div>
+      <div className={cell} title={t('vulnAlerts.metrics.epssHint')}>
+        <div className={label}>EPSS (FIRST)</div>
+        <div className="text-sm font-semibold font-mono text-dark-200">{alert.epss != null ? `${(alert.epss * 100).toFixed(1)}%` : '—'}</div>
+      </div>
+      {alert.published && (
+        <div className={cell}>
+          <div className={label}>{t('vulnAlerts.metrics.published')}</div>
+          <div className="text-sm font-mono text-dark-200">{alert.published.slice(0, 10)}</div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function CveLink({ id }: { id: string }) {
   return (
     <a href={`https://nvd.nist.gov/vuln/detail/${id}`} target="_blank" rel="noopener noreferrer"
@@ -272,17 +331,19 @@ function CveLink({ id }: { id: string }) {
   )
 }
 
-export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, assetCounts, onPickCompany, newIds }: {
+export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, assetCounts, onPickCompany, newIds, onScopeChange }: {
   vulns: ReturnType<typeof useVulnAlerts>
   company: string | null
   selected: string | null
-  onSelect: (cveId: string | null) => void
+  onSelect: (cveId: string | null, company?: string) => void
   readOnly: boolean
   /** Hosts per company name; with it the panel can filter and group by company */
   assetCounts?: Record<string, number>
   onPickCompany?: (companyId: number) => void
   /** Alerts not seen on the previous visit: marked and listed first */
   newIds?: Set<string>
+  /** The companies the panel is looking at (its own filter included), so what is opened from it uses the same ones */
+  onScopeChange?: (companies: string[]) => void
 }) {
   const { t } = useTranslation()
   const [showAll, setShowAll] = useState(false)
@@ -298,6 +359,8 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
   const companyNames = Object.keys(assetCounts ?? {}).sort((a, b) => a.localeCompare(b))
   const canFilter = !company && companyNames.length > 1
   const scope = canFilter ? companyPick : company ? [company] : []
+  const scopeKey = scope.join('|')
+  useEffect(() => { onScopeChange?.(scope) }, [scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps
   const everything = feed?.alerts ?? []
   // Alerts that touch nothing in scope stay out, unless someone asked for them by id
   const inScope = everything.filter((a) =>
@@ -596,16 +659,52 @@ function CheckBlock({ alert, vulns, readOnly }: {
   )
 }
 
-export function VulnAlertFocus({ alert, company, onClear, vulns, readOnly }: {
+export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
   alert: VulnAlert
-  company: string | null
+  /** Only these companies' hosts (none = all of them) */
+  companies: string[]
   onClear: () => void
   vulns: ReturnType<typeof useVulnAlerts>
   readOnly: boolean
 }) {
   const { t } = useTranslation()
-  const hosts = hostsOf(alert, company)
+  const hosts = hostsFor(alert, companies)
+  const closed = (alert.closed_hosts ?? []).filter((h) => !companies.length || companies.includes(h.company))
   const verify = !!vulns.feed?.verify_enabled
+  const [busy, setBusy] = useState<number | null>(null)
+  const move = async (h: VulnHost, status: 'open' | 'accepted' | 'fixed' | 'false_positive') => {
+    if (!h.finding) return
+    const key = status === 'false_positive' ? 'confirmFalsePositive' : status === 'accepted' ? 'confirmAccept'
+      : status === 'fixed' ? 'confirmFixed' : 'confirmReopen'
+    if (!window.confirm(t(`remediation.${key}`, { text: `${alert.cve_id} — ${h.host}` }))) return
+    setBusy(h.finding.id)
+    await vulns.findingStatus(h.finding.id, status)
+    setBusy(null)
+  }
+  const [rescanMsg, setRescanMsg] = useState('')
+  const [rescanning, setRescanning] = useState(false)
+  const rescan = async () => {
+    if (!window.confirm(t('vulnAlerts.rescan.confirm', { count: hosts.length }))) return
+    setRescanning(true)
+    const out = await vulns.rescan(alert.cve_id, companies)
+    setRescanning(false)
+    if (out) setRescanMsg(t('vulnAlerts.rescan.done', { queued: out.queued, running: out.already_running, rest: out.not_queued }))
+  }
+  // Affected / not affected / automatic, by hand; "not affected" is the false positive of the finding
+  const setState = async (h: VulnHost, pick: string) => {
+    if (!h.finding) return
+    if (pick === 'not_affected') { await move(h, 'false_positive'); return }
+    if (h.finding.status === 'false_positive') await vulns.findingStatus(h.finding.id, 'open')
+    await vulns.hostState(h.finding.id, pick as 'affected' | 'auto')
+  }
+  const setWaf = async (h: VulnHost, pick: string) => {
+    if (pick === 'auto') { await vulns.markWaf(h.host, null); return }
+    const names = pick === 'yes'
+      ? (window.prompt(t('vulnAlerts.waf.namesPrompt'), h.waf?.names.join(', ') ?? '') ?? '').split(',').map((n) => n.trim()).filter(Boolean)
+      : []
+    await vulns.markWaf(h.host, pick as 'yes' | 'no', names)
+  }
+  const btn = 'text-[11px] px-2 py-1 rounded-md border border-dark-700 text-dark-300 hover:bg-slate-100 transition-colors duration-150 disabled:opacity-40'
   return (
     <div className="mb-4 rounded-lg border border-red-200 bg-red-50/40 p-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -613,18 +712,26 @@ export function VulnAlertFocus({ alert, company, onClear, vulns, readOnly }: {
           {t('vulnAlerts.filtering', { cve: alert.cve_id })} — {alert.title}
         </span>
         <button
-          onClick={() => exportAlerts(t, [alert], company ? [company] : [], `sauron-${alert.cve_id.toLowerCase()}-hosts-${today()}.csv`)}
+          onClick={() => exportAlerts(t, [alert], companies, `sauron-${alert.cve_id.toLowerCase()}-hosts-${today()}.csv`)}
           title={t('vulnAlerts.exportFocusTitle')}
           className="btn-secondary"
         >
           <Download className="w-3.5 h-3.5" />
           {t('vulnAlerts.exportCsv')}
         </button>
+        {!readOnly && hosts.length > 0 && (
+          <button onClick={rescan} disabled={rescanning} title={t('vulnAlerts.rescan.title')} className="btn-secondary">
+            <RefreshCw className={clsx('w-3.5 h-3.5', rescanning && 'animate-spin')} />
+            {t('vulnAlerts.rescan.button')}
+          </button>
+        )}
         <button onClick={onClear} className="btn-secondary">
           <X className="w-3.5 h-3.5" />
           {t('vulnAlerts.clear')}
         </button>
       </div>
+      {rescanMsg && <p className="text-xs text-cyber-700 mt-1">{rescanMsg}</p>}
+      <Metrics alert={alert} />
       <p className="text-xs text-dark-300 mt-1">{alert.summary}</p>
       {alert.conditions && <p className="text-xs text-dark-300 mt-1"><b>{t('vulnAlerts.conditions')}:</b> {alert.conditions}</p>}
       {alert.mitigation && <p className="text-xs text-dark-300 mt-1"><b>{t('vulnAlerts.mitigation')}:</b> {alert.mitigation}</p>}
@@ -640,18 +747,33 @@ export function VulnAlertFocus({ alert, company, onClear, vulns, readOnly }: {
               <th className={th}>{t('assets.col.version')}</th>
               <th className={th}>{t('vulnAlerts.status')}</th>
               <th className={th}>{t('vulnAlerts.waf.column')}</th>
+              <th className={th} title={t('vulnAlerts.remediation.hint')}>{t('vulnAlerts.remediation.column')}</th>
               {verify && <th className={th}>{t('vulnAlerts.check.column')}</th>}
+              {!readOnly && <th className={th} />}
             </tr>
           </thead>
           <tbody className="divide-y divide-dark-800">
-            {hosts.map((h) => (
-              <tr key={`${h.company}:${h.host}`}>
+            {[...hosts, ...closed].map((h) => (
+              <tr key={`${h.company}:${h.host}`} className={h.finding?.status === 'false_positive' ? 'opacity-60' : undefined}>
                 <td className={td}>{h.host}</td>
                 <td className={td}>{h.company || '—'}</td>
                 <td className={td}>{h.tech}</td>
                 <td className={td}>{h.version ?? '—'}</td>
                 <td className={clsx(td, h.status === 'affected' ? 'text-red-700' : 'text-amber-700')}>
-                  {t(`vulnAlerts.statusLabel.${h.status}`)}
+                  {h.finding?.status === 'false_positive' ? t('vulnAlerts.state.notAffected') : t(`vulnAlerts.statusLabel.${h.status}`)}
+                  {h.state_manual && <span className="ml-1 text-[10px] uppercase tracking-wide text-violet-700">{t('vulnAlerts.waf.manual')}</span>}
+                  {!readOnly && h.finding && (
+                    <select
+                      value={h.finding.status === 'false_positive' ? 'not_affected' : h.state_manual ? 'affected' : 'auto'}
+                      onChange={(e) => setState(h, e.target.value)}
+                      title={t('vulnAlerts.state.title')}
+                      className="block mt-0.5 text-[11px] bg-white border border-dark-700 rounded px-1 py-0.5 text-dark-300"
+                    >
+                      <option value="auto">{t('vulnAlerts.state.auto')}</option>
+                      <option value="affected">{t('vulnAlerts.state.affected')}</option>
+                      <option value="not_affected">{t('vulnAlerts.state.notAffected')}</option>
+                    </select>
+                  )}
                 </td>
                 <td className={td}
                     title={[h.waf?.cdn?.length ? `CDN: ${h.waf.cdn.join(', ')}` : '', h.waf?.at ? h.waf.at.slice(0, 10) : '']
@@ -669,12 +791,64 @@ export function VulnAlertFocus({ alert, company, onClear, vulns, readOnly }: {
                       <Minus className="w-3.5 h-3.5" /> {t('vulnAlerts.waf.unchecked')}
                     </span>
                   )}
+                  {h.waf?.manual && (
+                    <span className="ml-1 text-[10px] uppercase tracking-wide text-violet-700"
+                          title={t('vulnAlerts.waf.measured', { value: h.waf.detected ? t(`vulnAlerts.waf.${h.waf.detected.status === 'yes' ? 'yes' : h.waf.detected.status === 'no' ? 'no' : 'unchecked'}`) : '' })}>
+                      {t('vulnAlerts.waf.manual')}
+                    </span>
+                  )}
+                  {!readOnly && (
+                    <select
+                      value={h.waf?.manual ? h.waf.status : 'auto'}
+                      onChange={(e) => setWaf(h, e.target.value)}
+                      title={t('vulnAlerts.waf.markTitle')}
+                      className="ml-1 block mt-0.5 text-[11px] bg-white border border-dark-700 rounded px-1 py-0.5 text-dark-300"
+                    >
+                      <option value="auto">{t('vulnAlerts.waf.markAuto')}</option>
+                      <option value="yes">{t('vulnAlerts.waf.markYes')}</option>
+                      <option value="no">{t('vulnAlerts.waf.markNo')}</option>
+                    </select>
+                  )}
+                </td>
+                <td className={td}>
+                  {h.finding && h.company_id != null ? (
+                    <Link to={`/companies/${h.company_id}/remediations?finding=${h.finding.id}`}
+                          className="text-cyber-700 hover:underline whitespace-nowrap">
+                      {t('vulnAlerts.remediation.view')}
+                      {h.finding.status !== 'open' && ` · ${t(`remediation.status.${h.finding.status}`)}`}
+                    </Link>
+                  ) : '—'}
                 </td>
                 {verify && (
                   <td className={clsx(td, h.check?.status === 'confirmed' ? 'text-red-700 font-semibold'
                     : h.check?.status === 'inconclusive' ? 'text-amber-700' : 'text-dark-400')}
                       title={h.check?.detail}>
                     {h.check ? t(`vulnAlerts.check.result.${h.check.status}`) + (h.check.stale ? ' *' : '') : '—'}
+                  </td>
+                )}
+                {!readOnly && (
+                  <td className={td}>
+                    {h.finding && (
+                      <div className="flex items-center gap-1">
+                        {h.finding.status === 'open' ? (
+                          <>
+                            <button className={btn} disabled={busy === h.finding.id} onClick={() => move(h, 'accepted')}>
+                              {t('remediation.accept')}
+                            </button>
+                            <button className={btn} disabled={busy === h.finding.id} onClick={() => move(h, 'false_positive')}>
+                              {t('remediation.falsePositive')}
+                            </button>
+                            <button className={btn} disabled={busy === h.finding.id} onClick={() => move(h, 'fixed')}>
+                              {t('remediation.markFixed')}
+                            </button>
+                          </>
+                        ) : (
+                          <button className={btn} disabled={busy === h.finding.id} onClick={() => move(h, 'open')}>
+                            {t('remediation.reopen')}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </td>
                 )}
               </tr>

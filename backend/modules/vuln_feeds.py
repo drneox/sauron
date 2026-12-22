@@ -123,10 +123,50 @@ def _partial_of(version, bound) -> bool:
     return n < len(bound.release) and bound.release[:n] == version.release
 
 
+_COMPARATOR = re.compile(r"(<=|>=|==|=|<|>)?\s*(v?\d+(?:\.\d+)*)")
+
+
+def _constraints(text: str) -> list[tuple[str, str]] | None:
+    """">= 11.1.4, < 12.3.5" -> [(">=", "11.1.4"), ("<", "12.3.5")]. None when any part is
+    something else (a range in words, a wildcard...): that cannot be settled."""
+    out: list[tuple[str, str]] = []
+    for part in text.split(","):
+        m = _COMPARATOR.fullmatch(part.strip())
+        if not m:
+            return None
+        out.append((m.group(1) or "=", m.group(2)))
+    return out
+
+
+def _in_expression(version, text: str) -> bool | None:
+    """A version against a comparator expression. A bound that only matches the version's
+    first digits ("14.2" against 14.2.25) cannot decide; a bound it clearly misses can."""
+    cons = _constraints(text)
+    if not cons:
+        return None
+    verdicts: list[bool | None] = []
+    for op, raw in cons:
+        bound = _strict(raw)
+        if bound is None:
+            return None
+        if _partial_of(version, bound):
+            verdicts.append(None)
+            continue
+        verdicts.append({"<": version < bound, "<=": version <= bound, ">": version > bound,
+                         ">=": version >= bound, "=": version == bound, "==": version == bound}[op])
+    if False in verdicts:
+        return False
+    return None if None in verdicts else True
+
+
 def _in_range(version, rng: dict) -> bool | None:
     """True/False, or None when the range or the detected version can't decide."""
     low = (rng.get("version") or "").strip()
     below, upto = rng.get("lessThan"), rng.get("lessThanOrEqual")
+    if not below and not upto and "," in low:
+        return _in_expression(version, low)           # ">= 11.1.4, < 12.3.5"
+    if not below and not upto and re.match(r"(>=|>)", low):
+        return _in_expression(version, low)           # ">= 2.0"
     if low.startswith("<="):
         low, upto = "", low[2:].strip()
     elif low.startswith("<"):

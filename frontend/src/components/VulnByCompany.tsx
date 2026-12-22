@@ -58,7 +58,8 @@ export default function VulnByCompany({ rows, companiesWithoutAlerts, selected, 
   rows: CompanyExposure[]
   companiesWithoutAlerts: number
   selected: string | null
-  onSelect: (cveId: string | null) => void
+  /** `company`: the company row it was opened from, so only its hosts show */
+  onSelect: (cveId: string | null, company?: string) => void
   onPickCompany?: (companyId: number) => void
 }) {
   const { t } = useTranslation()
@@ -134,7 +135,7 @@ export default function VulnByCompany({ rows, companiesWithoutAlerts, selected, 
                               {' · '}
                               <span className="text-amber-700">{t('vulnAlerts.verify', { count: verify })}</span>
                             </span>
-                            <button onClick={() => onSelect(selected === alert.cve_id ? null : alert.cve_id)} className="btn-secondary">
+                            <button onClick={() => onSelect(selected === alert.cve_id ? null : alert.cve_id, r.name)} className="btn-secondary">
                               {t('vulnAlerts.view')}
                             </button>
                           </li>
