@@ -25,6 +25,7 @@ import CookieSection from './sections/CookieSection'
 import JsSecretsSection from './sections/JsSecretsSection'
 import SecretVerificationSection from './sections/SecretVerificationSection'
 import WafSection from './sections/WafSection'
+import AliveSection from './sections/AliveSection'
 import RobotsSection from './sections/RobotsSection'
 import DnssecSection from './sections/DnssecSection'
 import AdminSection from './sections/AdminSection'
@@ -150,6 +151,7 @@ export default function ReportView({ report, onNewScan }: Props) {
 
       {/* Infrastructure & DNS */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {modules.alive && <AliveSection data={modules.alive} />}
         <WhoisSection data={modules.whois} />
         <DnsSection data={modules.dns} />
         {modules.dnssec && <DnssecSection data={modules.dnssec} />}
