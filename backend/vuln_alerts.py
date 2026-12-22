@@ -469,6 +469,21 @@ def exposure(alert: VulnAlert, inventory: list[dict]) -> tuple[list[dict], int]:
     return exposed, len(hosts) - len(exposed)
 
 
+def finding_risk(alert: VulnAlert, status: str) -> str:
+    """Risk of the remediation finding an alert makes on a host: from the CVE's own
+    weight (exploited or CVSS), one level lower when the host is only "to verify"."""
+    levels = ["low", "medium", "high", "critical"]
+    cvss = alert.cvss or 0
+    level = 3 if alert.kev or cvss >= 9 else 2 if cvss >= 7 else 1
+    return levels[level - (0 if status == "affected" else 1)]
+
+
+def finding_text(cve_id: str, title: str) -> str:
+    """The finding's text. It never carries the status, which changes while the CVE
+    stays the same: the finding's identity must not."""
+    return f"{cve_id} — {title}" if title else cve_id
+
+
 def serialize(alert: VulnAlert, inventory: list[dict], results: dict[str, VulnCheckResult] | None = None) -> dict:
     hosts, safe = exposure(alert, inventory)
     results = results or {}
