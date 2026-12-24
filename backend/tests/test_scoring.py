@@ -27,7 +27,7 @@ class FindingCategories(unittest.TestCase):
 
     def test_blacklist_refusal_is_not_a_listing(self):
         self.assertEqual(finding_category("blacklist", "Blocklist check inconclusive: 5 list(s) refused the query"), "info")
-        self.assertEqual(finding_category("blacklist", "IP 1.2.3.4 listed on Spamhaus ZEN"), "vulnerability")
+        self.assertEqual(finding_category("blacklist", "IP 1.2.3.4 listed on Spamhaus ZEN"), "exposure")
 
     def test_subdomain_eval_and_headers_noise(self):
         self.assertEqual(finding_category("subdomain_eval", "Chained evaluation: 9/10 new subdomain(s) alive and evaluated"), "info")
@@ -89,15 +89,40 @@ class OverallScore(unittest.TestCase):
         self.assertEqual((base["score"], base["grade"]), (noisy["score"], noisy["grade"]))
 
 
-    def test_missing_waf_is_a_medium_exposure_that_caps_the_letter_at_b(self):
+    def test_missing_waf_is_a_medium_hardening_gap_that_caps_the_letter_at_b(self):
+        text = "No WAF/CDN fingerprint detected — passive checks only; a transparent WAF would not show"
         clean = overall_score({})
-        no_waf = overall_score({"waf": {"risk": "medium",
-                                        "findings": ["No WAF or CDN detected — origin server may be directly exposed"]}})
-        self.assertEqual(scoring.finding_category("waf", "No WAF or CDN detected — origin server may be directly exposed"), "exposure")
+        no_waf = overall_score({"waf": {"risk": "medium", "findings": [text]}})
+        self.assertEqual(scoring.finding_category("waf", text), "misconfiguration")
         self.assertEqual(clean["grade"], "A")
         self.assertEqual(no_waf["grade"], "B")
         self.assertEqual(no_waf["grade_capped_by"]["severity"], "medium")
-        self.assertGreaterEqual(no_waf["score"], 90)     # the number barely moves
+        self.assertLess(no_waf["score"], clean["score"])         # it weighs
+        self.assertGreaterEqual(no_waf["score"], 90)             # without sinking the number
+
+    def test_an_exposure_weighs_what_its_severity_says(self):
+        w = scoring.score_weight
+        self.assertEqual(w("exposure", "critical"), 1.0)      # a .env with credentials hurts like a vulnerability
+        self.assertEqual(w("exposure", "low"), 0.25)          # an API doc page does not
+        self.assertEqual(w("vulnerability", "low"), 1.0)
+        self.assertEqual(w("misconfiguration", "high"), 0.6)
+        self.assertEqual(w("info", "critical"), 0.0)
+
+    def test_secrets_and_exposed_files_are_exposures_and_a_cve_is_the_vulnerability(self):
+        fc = scoring.finding_category
+        self.assertEqual(fc("exposed", "[CRITICAL] /.env"), "exposure")
+        self.assertEqual(fc("js_secrets", "1 high-severity secret(s) found in JS files"), "exposure")
+        self.assertEqual(fc("js_secrets", "JS bundle exposes 50 API endpoints and 0 cloud gateway hosts"), "info")
+        self.assertEqual(fc("js_secrets", "References to non-production environments found in JS (dev.x.com)"), "info")
+        self.assertEqual(fc("smart_fuzz", "[HIGH] Path discovered: /.git/config (HTTP 200)"), "exposure")
+        self.assertEqual(fc("secret_verification", "Stripe key verified as valid"), "exposure")
+        self.assertEqual(fc("frontend_cve", "[HIGH] jquery 1.8: CVE-2020-1"), "vulnerability")
+        self.assertEqual(fc("nuclei", "CVE-2021-1 detected"), "vulnerability")
+
+    def test_a_critical_exposure_still_caps_the_letter_and_costs_points(self):
+        r = overall_score({"exposed": {"risk": "critical", "findings": ["[CRITICAL] /.env exposed (HTTP 200)"]}})
+        self.assertEqual(r["grade"], "D")
+        self.assertLess(r["score"], 100)
 
     def test_detected_waf_is_only_a_note(self):
         r = overall_score({"waf": {"risk": "low", "findings": ["WAF detected: Cloudflare (confidence 90%)"]}})

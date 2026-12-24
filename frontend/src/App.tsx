@@ -23,11 +23,13 @@ import SettingsView from './components/SettingsView'
 import AuditView from './components/AuditView'
 import ChangePasswordModal from './components/ChangePasswordModal'
 import ErrorBoundary from './components/ErrorBoundary'
+import { SkeletonCard, SkeletonTiles } from './components/ui'
 import axios from 'axios'
 import clsx from 'clsx'
 import {
   Bot,
   Building2,
+  ClipboardCheck,
   ChevronDown,
   History,
   KeyRound,
@@ -75,8 +77,9 @@ function useCompany(companyId: string | undefined): CompanyState {
 function ResolvingCompany() {
   const { t } = useTranslation()
   return (
-    <div className="flex items-center justify-center py-24 text-sm text-dark-500 animate-pulse">
-      {t('nav.resolvingCompany')}
+    <div className="space-y-4" role="status" aria-label={t('nav.resolvingCompany')}>
+      <SkeletonCard lines={2} />
+      <SkeletonTiles />
     </div>
   )
 }
@@ -165,8 +168,9 @@ function ReportPage({ readOnly }: { readOnly: boolean }) {
   }
   if (!report) {
     return (
-      <div className="flex items-center justify-center py-24 text-sm text-dark-500 animate-pulse">
-        {t('nav.reportLoading')}
+      <div className="space-y-4" role="status" aria-label={t('nav.reportLoading')}>
+        <SkeletonCard lines={2} />
+        <SkeletonCard lines={5} />
       </div>
     )
   }
@@ -279,6 +283,15 @@ function RemediationPage({ readOnly }: { readOnly: boolean }) {
         readOnly={readOnly}
         onBack={() => navigate(`/companies/${state.company.id}`)}
       />
+    </ErrorBoundary>
+  )
+}
+
+function RemediationAllPage({ readOnly }: { readOnly: boolean }) {
+  const navigate = useNavigate()
+  return (
+    <ErrorBoundary>
+      <RemediationView company={null} readOnly={readOnly} onBack={() => navigate('/dashboard')} />
     </ErrorBoundary>
   )
 }
@@ -399,6 +412,7 @@ export default function App() {
 
   const navItems: NavItem[] = [
     { to: '/dashboard', label: t('nav.dashboard'), icon: LayoutDashboard },
+    { to: '/remediations', label: t('nav.remediation'), icon: ClipboardCheck },
     { to: '/companies', label: t('nav.companies'), icon: Building2 },
   ]
   const adminItems: NavItem[] = isAdmin
@@ -567,6 +581,7 @@ export default function App() {
           <Route path="/companies/:companyId/assets/:hostValue" element={<AssetDetailPage readOnly={readOnly} />} />
           <Route path="/companies/:companyId/report" element={<CompanyReportPage />} />
           <Route path="/companies/:companyId/remediations" element={<RemediationPage readOnly={readOnly} />} />
+          <Route path="/remediations" element={<RemediationAllPage readOnly={readOnly} />} />
           <Route path="/agent" element={readOnly ? <Navigate to="/history" replace /> : <AgentPage />} />
           <Route path="/agent/:scanId" element={readOnly ? <Navigate to="/history" replace /> : <AgentPage />} />
           <Route path="/history" element={<HistoryPage readOnly={readOnly} />} />
