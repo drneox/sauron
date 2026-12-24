@@ -2,8 +2,11 @@
 WAF / CDN Detection Module
 Identifies web application firewalls and CDN providers from headers and response patterns
 """
+import ipaddress
 import logging
 import re
+import threading
+import time
 from typing import Any
 
 from modules.common import fetch, make_client, user_agent
@@ -36,7 +39,7 @@ WAF_SIGNATURES: list[dict] = [
     {
         "name": "Akamai",
         "category": "CDN/WAF",
-        "headers": {"x-akamai-transformed": None, "x-check-cacheable": None, "server": ["akamaighost", "akamai"]},
+        "headers": {"x-akamai-transformed": None, "x-check-cacheable": None, "akamai-grn": None, "server": ["akamaighost", "akamai"]},
         "body": ["akamai", "reference #"],
         "cookies": ["ak_bmsc", "_abck"],
         "status_on_block": [403],
@@ -103,6 +106,46 @@ WAF_SIGNATURES: list[dict] = [
         "status_on_block": [],
     },
     {
+        "name": "Azure Front Door",
+        "category": "CDN/WAF",
+        "headers": {"x-azure-ref": None, "x-msedge-ref": None, "server": ["microsoft-azure-application-gateway"]},
+        "body": [],
+    },
+    {
+        "name": "Google Cloud Armor",
+        "category": "WAF",
+        "headers": {"via": ["1.1 google"], "x-goog-request-id": None},
+        "body": [],
+    },
+    {
+        "name": "Citrix NetScaler",
+        "category": "WAF",
+        "headers": {"via": ["ns-cache"], "cneonction": None, "nncoection": None},
+        "cookies": ["citrix_ns_id", "nsc_", "ns_af"],
+        "body": [],
+    },
+    {
+        "name": "Barracuda WAF",
+        "category": "WAF",
+        "headers": {"server": ["barracuda"]},
+        "cookies": ["barra_counter_session", "bni__barracuda_lb_cookie"],
+        "body": ["barracuda networks"],
+    },
+    {
+        "name": "Fortinet FortiWeb",
+        "category": "WAF",
+        "headers": {"server": ["fortiweb"]},
+        "cookies": ["cookiesession1", "fortiwafsid"],
+        "body": ["fortiweb", "web page blocked"],
+    },
+    {
+        "name": "DataDome",
+        "category": "WAF",
+        "headers": {"x-datadome": None, "x-datadome-cid": None, "server": ["datadome"]},
+        "cookies": ["datadome"],
+        "body": [],
+    },
+    {
         "name": "Nginx",
         "category": "Web Server",
         "headers": {"server": ["nginx"]},
@@ -162,6 +205,7 @@ def run(domain: str) -> dict[str, Any]:
     detected: list[dict] = []
     risk = "low"
     answered = False      # did the host answer at all? Without an answer there is no verdict
+    refresh_edge_ranges()    # the vendors' published ranges, for the DNS reconciliation afterwards
 
     # Normal request
     with make_client(timeout=TIMEOUT) as client:
@@ -280,43 +324,165 @@ def tech_vendor(technology: Any) -> tuple[str, str] | None:
 
 
 
+# CNAME targets that give a front door away even when it strips every header. Names match the
+# probe's, so a vendor seen by both is one detection.
+CNAME_FRONTS: list[tuple[str, str, str]] = [
+    ("cloudfront.net", "AWS CloudFront", "CDN"),
+    ("cloudflare.net", "Cloudflare", "CDN/WAF"),
+    ("azurefd.net", "Azure Front Door", "CDN/WAF"),
+    ("azureedge.net", "Azure CDN", "CDN"),
+    ("akamaiedge.net", "Akamai", "CDN/WAF"), ("edgekey.net", "Akamai", "CDN/WAF"),
+    ("edgesuite.net", "Akamai", "CDN/WAF"), ("akamai.net", "Akamai", "CDN/WAF"),
+    ("akamaized.net", "Akamai", "CDN/WAF"),
+    ("incapdns.net", "Imperva / Incapsula", "WAF"), ("impervadns.net", "Imperva / Incapsula", "WAF"),
+    ("fastly.net", "Fastly", "CDN"),
+    ("sucuri.net", "Sucuri", "WAF"),
+    ("b-cdn.net", "BunnyCDN", "CDN"), ("cdn77.org", "CDN77", "CDN"), ("kxcdn.com", "KeyCDN", "CDN"),
+    ("edgecastcdn.net", "Edgio", "CDN"), ("llnwd.net", "Edgio", "CDN"),
+]
+
+# Ranges the vendors publish themselves: (vendor, category, url, how to read it). Fetched at run
+# time and kept for a day; a failed download just leaves the ranges out.
+EDGE_RANGE_SOURCES = [
+    ("Cloudflare", "CDN/WAF", "https://www.cloudflare.com/ips-v4", "lines"),
+    ("Cloudflare", "CDN/WAF", "https://www.cloudflare.com/ips-v6", "lines"),
+    ("AWS CloudFront", "CDN", "https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips", "cloudfront"),
+    ("Fastly", "CDN", "https://api.fastly.com/public-ip-list", "fastly"),
+]
+EDGE_RANGES_TTL = 24 * 3600
+_edge_ranges: dict[str, Any] = {"at": 0.0, "nets": []}      # nets: [(vendor, category, ip_network)]
+_edge_lock = threading.Lock()
+
+
+def _parse_ranges(text: str, how: str) -> list[str]:
+    try:
+        if how == "lines":
+            return [ln.strip() for ln in text.splitlines() if ln.strip()]
+        import json
+        data = json.loads(text)
+        if how == "cloudfront":
+            return [*data.get("CLOUDFRONT_GLOBAL_IP_LIST", []), *data.get("CLOUDFRONT_REGIONAL_EDGE_IP_LIST", [])]
+        if how == "fastly":
+            return [*data.get("addresses", []), *data.get("ipv6_addresses", [])]
+    except Exception:
+        pass
+    return []
+
+
+def refresh_edge_ranges(force: bool = False) -> None:
+    """Download the vendors' published ranges once a day. Never raises."""
+    with _edge_lock:
+        if not force and _edge_ranges["nets"] and time.time() - _edge_ranges["at"] < EDGE_RANGES_TTL:
+            return
+        nets: list[tuple[str, str, Any]] = []
+        try:
+            with make_client(timeout=6) as client:
+                for vendor, category, url, how in EDGE_RANGE_SOURCES:
+                    try:
+                        resp = fetch(url, client=client)
+                        if resp.status_code != 200:
+                            continue
+                        for cidr in _parse_ranges(resp.text, how):
+                            try:
+                                nets.append((vendor, category, ipaddress.ip_network(cidr, strict=False)))
+                            except ValueError:
+                                continue
+                    except Exception:
+                        continue
+        except Exception:
+            logger.warning("Edge ranges download failed", exc_info=True)
+        if nets:
+            _edge_ranges.update(at=time.time(), nets=nets)
+
+
+def front_door_detections(cnames: list[str], ips: list[str]) -> list[dict]:
+    """Vendors a host's DNS gives away: its CNAME targets and the networks its IPs sit in."""
+    found: dict[str, dict] = {}
+    for target in cnames or []:
+        host = str(target).strip().lower().rstrip(".")
+        for suffix, name, category in CNAME_FRONTS:
+            if host == suffix or host.endswith("." + suffix):
+                found.setdefault(name, {"name": name, "category": category, "confidence": 70,
+                                        "signals": [f"cname:{suffix}"], "source": "dns"})
+    for raw in ips or []:
+        try:
+            addr = ipaddress.ip_address(str(raw).strip())
+        except ValueError:
+            continue
+        for vendor, category, net in _edge_ranges["nets"]:
+            if addr.version == net.version and addr in net:
+                found.setdefault(vendor, {"name": vendor, "category": category, "confidence": 70,
+                                          "signals": [f"ip:{vendor}"], "source": "dns"})
+                break
+    return list(found.values())
+
+
+def dns_facts(results: dict) -> tuple[list[str], list[str]]:
+    """(CNAME targets, IPs) already measured by the dns and alive modules."""
+    records = (results.get("dns") or {}).get("records") or {}
+    cnames = [c for c in (records.get("CNAME") or []) if isinstance(c, str)]
+    ips = [i for i in (records.get("A") or []) + (records.get("AAAA") or []) if isinstance(i, str)]
+    ips += [i for i in ((results.get("alive") or {}).get("ips") or []) if isinstance(i, str)]
+    return cnames, list(dict.fromkeys(ips))
+
+
+def front_keys(results: dict) -> list[str]:
+    """What hosts behind the same front share: its CNAME targets and IPs."""
+    cnames, ips = dns_facts(results)
+    return [f"cname:{c.strip().lower().rstrip('.')}" for c in cnames] + [f"ip:{i}" for i in ips]
+
+
+def fold_in_detections(waf: dict, entries: list[dict]) -> bool:
+    """Add detections to a WAF result, in place, and bring its verdict and findings along.
+    True when something was added."""
+    detected = waf.setdefault("detected", [])
+    if not isinstance(detected, list):
+        return False
+    known = {d.get("name") for d in detected}
+    added = []
+    for entry in entries:
+        if entry["name"] not in known:
+            known.add(entry["name"])
+            detected.append(entry)
+            added.append(entry)
+    if not added:
+        return False
+    waf_found = [d for d in detected if d["category"] in ("WAF", "CDN/WAF")]
+    cdn_found = [d for d in detected if d["category"] == "CDN"]
+    waf["waf_found"], waf["cdn_found"] = bool(waf_found), bool(cdn_found)
+    waf["waf_names"] = [d["name"] for d in waf_found]
+    waf["cdn_names"] = [d["name"] for d in cdn_found]
+    # The verdict changed, so the findings written for the old one go
+    findings = [f for f in (waf.get("findings") or []) if not f.startswith(NO_WAF_FINDING)]
+    labels = {"technology_fingerprint": "technology fingerprint", "dns": "DNS front door",
+              "shared_front": "shared front door"}
+    for d in added:
+        if d["category"] in ("WAF", "CDN/WAF"):
+            findings.append(f"WAF detected: {d['name']} ({labels.get(d.get('source'), d.get('source'))})")
+    waf["findings"] = findings
+    waf["risk"] = "low"
+    return True
+
+
 def reconcile_with_tech(results: dict) -> None:
-    """Fold the technology fingerprint into the WAF verdict, in place, once
-    both modules have run. The two look at different things (the WAF probe at
-    headers, cookies and a block page; the fingerprint at everything Wappalyzer
-    knows), so a vendor named by the fingerprint that the probe missed used to
-    leave a host reported as unprotected while its own technologies listed the
-    WAF. Never raises: a malformed result leaves the verdict as it was."""
+    """Fold what the other modules know into the WAF verdict, in place, once they have run:
+    the technology fingerprint (everything Wappalyzer knows) and the DNS (a CNAME or an IP
+    that belongs to a CDN or WAF, which a front door that strips its headers still gives
+    away). The WAF probe alone looks only at headers, cookies and a block page, so a vendor
+    named by these used to leave a host reported as unprotected. Never raises: a malformed
+    result leaves the verdict as it was."""
     try:
         waf, tech = results.get("waf"), results.get("tech")
-        if not isinstance(waf, dict) or waf.get("status") != "ok" or not isinstance(tech, dict):
+        if not isinstance(waf, dict) or waf.get("status") != "ok":
             return
-        detected = waf.setdefault("detected", [])
-        if not isinstance(detected, list):
-            return
-        known = {d.get("name") for d in detected}
-        added = []
-        for name in tech.get("technologies") or []:
+        entries = []
+        for name in (tech.get("technologies") or []) if isinstance(tech, dict) else []:
             vendor = tech_vendor(name)
-            if vendor and vendor[0] not in known:
-                known.add(vendor[0])
-                entry = {"name": vendor[0], "category": vendor[1], "confidence": 60,
-                         "signals": [f"technology:{name}"], "source": "technology_fingerprint"}
-                detected.append(entry)
-                added.append(entry)
-        if not added:
-            return
-        waf_found = [d for d in detected if d["category"] in ("WAF", "CDN/WAF")]
-        cdn_found = [d for d in detected if d["category"] == "CDN"]
-        waf["waf_found"], waf["cdn_found"] = bool(waf_found), bool(cdn_found)
-        waf["waf_names"] = [d["name"] for d in waf_found]
-        waf["cdn_names"] = [d["name"] for d in cdn_found]
-        # The verdict changed, so the findings written for the old one go
-        findings = [f for f in (waf.get("findings") or []) if not f.startswith(NO_WAF_FINDING)]
-        for d in added:
-            if d["category"] in ("WAF", "CDN/WAF"):
-                findings.append(f"WAF detected: {d['name']} (technology fingerprint)")
-        waf["findings"] = findings
-        waf["risk"] = "low"
+            if vendor:
+                entries.append({"name": vendor[0], "category": vendor[1], "confidence": 60,
+                                "signals": [f"technology:{name}"], "source": "technology_fingerprint"})
+        cnames, ips = dns_facts(results)
+        entries += front_door_detections(cnames, ips)
+        fold_in_detections(waf, entries)
     except Exception:
         logger.warning("WAF/technology reconciliation failed", exc_info=True)
