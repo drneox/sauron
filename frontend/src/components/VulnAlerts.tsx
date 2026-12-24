@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
@@ -322,6 +322,46 @@ function Metrics({ alert }: { alert: VulnAlert }) {
   )
 }
 
+/** How far one CVE is in the companies in scope: fixed out of what applies (false positives are not counted). */
+function progressOf(alert: VulnAlert, companies: string[]) {
+  const sum = { open: 0, accepted: 0, fixed: 0 }
+  for (const [name, p] of Object.entries(alert.progress ?? {})) {
+    if (companies.length && !companies.includes(name)) continue
+    sum.open += p.open; sum.accepted += p.accepted; sum.fixed += p.fixed
+  }
+  return { ...sum, total: sum.open + sum.accepted + sum.fixed }
+}
+
+function ProgressChip({ alert, companies }: { alert: VulnAlert; companies: string[] }) {
+  const { t } = useTranslation()
+  const p = progressOf(alert, companies)
+  if (!p.total) return null
+  return (
+    <div className="text-[11px] text-dark-400" title={t('vulnAlerts.progress.title')}>
+      <span className={p.fixed === p.total ? 'text-emerald-700 font-semibold' : undefined}>
+        {t('vulnAlerts.progress.fixed', { fixed: p.fixed, total: p.total })}
+      </span>
+      {p.accepted > 0 && <> · {t('vulnAlerts.progress.accepted', { count: p.accepted })}</>}
+    </div>
+  )
+}
+
+/** Where this CVE is worked on: Remediation, already filtered to it (one link per company). */
+function RemediationLinks({ alert, companies }: { alert: VulnAlert; companies: { id: number; name: string }[] }) {
+  const { t } = useTranslation()
+  if (!companies.length) return null
+  return (
+    <>
+      {companies.map((c) => (
+        <Link key={c.id} to={`/companies/${c.id}/remediations?cve=${encodeURIComponent(alert.cve_id)}`}
+              className="text-cyber-700 hover:underline whitespace-nowrap text-xs">
+          {companies.length > 1 ? t('vulnAlerts.remediation.openCve', { company: c.name }) : t('vulnAlerts.remediation.openCveOne')}
+        </Link>
+      ))}
+    </>
+  )
+}
+
 function CveLink({ id }: { id: string }) {
   return (
     <a href={`https://nvd.nist.gov/vuln/detail/${id}`} target="_blank" rel="noopener noreferrer"
@@ -365,12 +405,19 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
   // Alerts that touch nothing in scope stay out, unless someone asked for them by id
   const inScope = everything.filter((a) =>
     cvePick.length ? cvePick.includes(a.cve_id) : a.manual || hostsFor(a, scope).length > 0)
-  // Most urgent first: new, then actively exploited, then by CVSS. The sort is
-  // stable, so ties keep the feed's order
+  // Three blocks: with affected assets, with assets still to verify, and with none
+  // (added by hand, nothing exposed). Inside each, the most urgent first: new,
+  // actively exploited, CVSS, then how many hosts it touches. Stable sort.
+  const tier = (a: VulnAlert) => {
+    const hs = hostsFor(a, scope)
+    return hs.some((h) => h.status === 'affected') ? 0 : hs.length > 0 ? 1 : 2
+  }
   const alerts = [...inScope].sort((a, b) =>
-    Number(newIds?.has(b.cve_id) ?? false) - Number(newIds?.has(a.cve_id) ?? false)
+    tier(a) - tier(b)
+    || Number(newIds?.has(b.cve_id) ?? false) - Number(newIds?.has(a.cve_id) ?? false)
     || Number(b.kev) - Number(a.kev)
-    || (b.cvss ?? 0) - (a.cvss ?? 0))
+    || (b.cvss ?? 0) - (a.cvss ?? 0)
+    || hostsFor(b, scope).length - hostsFor(a, scope).length)
   const shown = showAll ? alerts : alerts.slice(0, COLLAPSED)
   const byCompany = canFilter && groupBy === 'company'
   const exposure = byCompany
@@ -503,11 +550,19 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
       )}
       {!byCompany && shown.length > 0 && (
         <ul className="mt-3 divide-y divide-dark-800">
-          {shown.map((a) => {
+          {shown.map((a, idx) => {
             const hosts = hostsFor(a, scope)
             const affected = hosts.filter((h) => h.status === 'affected').length
+            const tr = tier(a)
+            const heading = idx === 0 || tier(shown[idx - 1]) !== tr
             return (
-              <li key={a.cve_id} className={clsx('py-2.5 flex flex-wrap items-start gap-3', selected === a.cve_id && 'bg-red-50/50')}>
+              <Fragment key={a.cve_id}>
+              {heading && (
+                <li className="pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-dark-500">
+                  {t(`vulnAlerts.tier.${tr}`, { count: alerts.filter((x) => tier(x) === tr).length })}
+                </li>
+              )}
+              <li className={clsx('py-2.5 flex flex-wrap items-start gap-3', selected === a.cve_id && 'bg-red-50/50', tr === 2 && 'opacity-70')}>
                 <div className="flex-1 min-w-[260px]">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-dark-100">{a.title}</span>
@@ -527,6 +582,7 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
                     {t('vulnAlerts.affected', { count: affected })}
                   </div>
                   <div className="text-amber-700">{t('vulnAlerts.verify', { count: hosts.length - affected })}</div>
+                  <ProgressChip alert={a} companies={scope} />
                 </div>
                 <button
                   onClick={() => onSelect(selected === a.cve_id ? null : a.cve_id)}
@@ -545,6 +601,7 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
                   </button>
                 )}
               </li>
+              </Fragment>
             )
           })}
         </ul>
@@ -670,6 +727,10 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
   const { t } = useTranslation()
   const hosts = hostsFor(alert, companies)
   const closed = (alert.closed_hosts ?? []).filter((h) => !companies.length || companies.includes(h.company))
+  // Companies whose hosts carry this CVE (with a finding to work on in Remediation)
+  const remediationCompanies = [...new Map([...hosts, ...closed]
+    .filter((h) => h.company_id != null && h.finding)
+    .map((h) => [h.company_id as number, { id: h.company_id as number, name: h.company }])).values()]
   const verify = !!vulns.feed?.verify_enabled
   const [busy, setBusy] = useState<number | null>(null)
   const move = async (h: VulnHost, status: 'open' | 'accepted' | 'fixed' | 'false_positive') => {
@@ -732,6 +793,10 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
       </div>
       {rescanMsg && <p className="text-xs text-cyber-700 mt-1">{rescanMsg}</p>}
       <Metrics alert={alert} />
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-2">
+        <ProgressChip alert={alert} companies={companies} />
+        <RemediationLinks alert={alert} companies={remediationCompanies} />
+      </div>
       <p className="text-xs text-dark-300 mt-1">{alert.summary}</p>
       {alert.conditions && <p className="text-xs text-dark-300 mt-1"><b>{t('vulnAlerts.conditions')}:</b> {alert.conditions}</p>}
       {alert.mitigation && <p className="text-xs text-dark-300 mt-1"><b>{t('vulnAlerts.mitigation')}:</b> {alert.mitigation}</p>}

@@ -28,11 +28,12 @@ import {
   th,
   td,
 } from './assetTable'
-import { HostTable, HostFilter, TaggedHost } from './hostTable'
+import { HostTable, HostFilter, TaggedHost, ScanFilter } from './hostTable'
 import { NewVulnStrip, VulnAlertFocus, VulnAlertPanel, hostsFor, hostsOf, useNewVulns, useVulnAlerts } from './VulnAlerts'
 import DashSection, { SectionBadge } from './DashSection'
+import ReportsSection from './ReportsSection'
 import DashNav, { NavItem } from './DashNav'
-import { LinkifyText, RiskBadge } from './ui'
+import { DashboardSkeleton, LinkifyText, RiskBadge, SkeletonTable, SkeletonTiles } from './ui'
 import AddAppModal from './AddAppModal'
 import AddHostModal from './AddHostModal'
 import AttackSurfaceGraph, { type IpGroup } from './AttackSurfaceGraph'
@@ -580,10 +581,12 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   const [loadedHosts, setLoadedHosts] = useState<{ company: Company; data: CompanyHosts }[]>([])
   const [failedCompanies, setFailedCompanies] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
+  const [hostsLoading, setHostsLoading] = useState(true)   // the host list arrives on its own: its table shows a skeleton until then
   const [error, setError] = useState('')
   const [partialErrorDismissed, setPartialErrorDismissed] = useState(false)
   const [category, setCategory] = useState<GlobalCategory>('hosts')
   const [search, setSearch] = useState('')
+  const [scanFilter, setScanFilter] = useState<ScanFilter>('all')
   const [companyFilter, setCompanyFilter] = useState(locked ? String(locked.id) : '')
   const [scanInProgress, setScanInProgress] = useState(false)
   // Domain filter: scoped to the company it was picked in, so switching company drops it
@@ -626,33 +629,40 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
       setCompanies(limited)
       setError('')
 
-      const results = await Promise.allSettled(
-        limited.map(async (company) => {
-          const { data } = await axios.get<CompanyAssets>(`/api/companies/${company.id}/assets`)
-          return { company, data }
-        }),
-      )
-      const ok: { company: Company; data: CompanyAssets }[] = []
-      const failed: string[] = []
-      results.forEach((r, i) => {
-        if (r.status === 'fulfilled') ok.push(r.value)
-        else failed.push(limited[i].name)
-      })
-      setLoaded(ok)
-      setFailedCompanies(failed)
-      if (failed.length > 0) setPartialErrorDismissed(false)
-
-      // Host-centric view — independent failure path: a /hosts outage must not
-      // blank the legacy inventory above (the table just falls back to empty).
-      const hostResults = await Promise.allSettled(
-        limited.map(async (company) => {
-          const { data } = await axios.get<CompanyHosts>(`/api/companies/${company.id}/hosts`)
-          return { company, data }
-        }),
-      )
-      setLoadedHosts(hostResults
-        .filter((r): r is PromiseFulfilledResult<{ company: Company; data: CompanyHosts }> => r.status === 'fulfilled')
-        .map((r) => r.value))
+      // Assets and hosts are asked together (they used to go one after the other); each fills its
+      // part as soon as it arrives. The host list is an independent failure path: a /hosts outage
+      // must not blank the legacy inventory (the table just falls back to empty).
+      const assetsJob = (async () => {
+        const results = await Promise.allSettled(
+          limited.map(async (company) => {
+            const { data } = await axios.get<CompanyAssets>(`/api/companies/${company.id}/assets`)
+            return { company, data }
+          }),
+        )
+        const ok: { company: Company; data: CompanyAssets }[] = []
+        const failed: string[] = []
+        results.forEach((r, i) => {
+          if (r.status === 'fulfilled') ok.push(r.value)
+          else failed.push(limited[i].name)
+        })
+        setLoaded(ok)
+        setFailedCompanies(failed)
+        if (failed.length > 0) setPartialErrorDismissed(false)
+      })()
+      const hostsJob = (async () => {
+        const hostResults = await Promise.allSettled(
+          limited.map(async (company) => {
+            const { data } = await axios.get<CompanyHosts>(`/api/companies/${company.id}/hosts`)
+            return { company, data }
+          }),
+        )
+        setLoadedHosts(hostResults
+          .filter((r): r is PromiseFulfilledResult<{ company: Company; data: CompanyHosts }> => r.status === 'fulfilled')
+          .map((r) => r.value))
+      })().finally(() => setHostsLoading(false))
+      await assetsJob
+      if (!silent) setLoading(false)
+      await hostsJob
     } catch (err) {
       setError(errorMessage(err, t('dashboard.loadError')))
     } finally {
@@ -800,6 +810,16 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
     revealHosts()
   }
   const isHostView = HOST_FILTERS.has(category)
+  // The coverage card opens the host list already narrowed to what was not scanned
+  const showUnscanned = (mode: ScanFilter, kind: 'hosts' | 'ips' = 'hosts') => {
+    setNodeFocus(null)
+    setDomainSel(null)
+    setVulnCve(null)
+    setSearch('')
+    setCategory(kind)
+    setScanFilter(mode)
+    revealHosts()
+  }
   const selectVuln = (cveId: string | null, company?: string) => {
     setVulnCve(cveId)
     setVulnOnly(cveId && company ? company : null)
@@ -1056,6 +1076,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
     { id: 'rating', tone: 'amber', label: t('dashboard.nav.rating') },
     { id: 'overview', tone: 'blue', label: t('dashboard.nav.overview') },
     { id: 'detail', tone: 'neutral', label: t('dashboard.nav.detail') },
+    { id: 'reports', tone: 'blue', label: t('dashboard.nav.reports') },
     ...(activeCompany ? [{ id: 'compliance', tone: 'green' as const, label: t('dashboard.nav.compliance') }] : []),
   ]
 
@@ -1300,9 +1321,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
       )}
 
       {loading && loaded.length === 0 && companies.length === 0 ? (
-        <div className="card text-center text-dark-500 py-12 text-sm animate-pulse">
-          {t('dashboard.loadingGlobal')}
-        </div>
+        <DashboardSkeleton />
       ) : companies.length === 0 && !error ? (
         <div className="card text-center text-dark-500 py-12 text-sm space-y-3">
           <p>{t('dashboard.noCompanies')}</p>
@@ -1334,6 +1353,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
           <section id="dash-summary" className="scroll-mt-32 space-y-4">
 
           {/* Summary cards */}
+          {loading && loaded.length === 0 ? <SkeletonTiles /> : (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {cards.map((c) => {
               const active = c.selectable != null && c.selectable === category
@@ -1366,6 +1386,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
               )
             })}
           </div>
+          )}
 
           </section>
 
@@ -1385,7 +1406,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
 
           <DashSection id="overview" title={t('dashboard.section.overview')} defaultOpen={false}>
           {/* Analytics charts — same scope as the cards (global or filtered company) */}
-          <DashboardAnalytics companyId={selectedCompany?.id ?? null} domain={activeDomain || null} />
+          <DashboardAnalytics companyId={selectedCompany?.id ?? null} domain={activeDomain || null} onShowHosts={showUnscanned} canControl={!readOnly} />
 
           {constellationOn && (
             <AttackSurfaceGraph
@@ -1406,7 +1427,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
           </DashSection>
 
           <section id="dash-detail" className="scroll-mt-32">
-          {totalAssets === 0 && visibleHosts.length === 0 && !vulnFocus && category !== 'companies' && category !== 'domains' ? (
+          {!loading && !hostsLoading && totalAssets === 0 && visibleHosts.length === 0 && !vulnFocus && category !== 'companies' && category !== 'domains' ? (
             <div className="card text-center text-dark-500 py-12 text-sm">
               {t('dashboard.noAssets')}
             </div>
@@ -1426,6 +1447,18 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                 spellCheck={false}
                 className="bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-xs text-dark-100 placeholder:text-dark-600 focus:outline-none focus:border-cyber-500 focus:ring-2 focus:ring-cyber-500/20 transition-colors duration-150 w-64"
               />
+                {isHostView && (
+                  <select
+                    value={scanFilter}
+                    onChange={(e) => setScanFilter(e.target.value as ScanFilter)}
+                    title={t('hosts.scanFilter.title')}
+                    className="bg-white border border-dark-700 rounded-lg px-2 py-1.5 text-xs text-dark-100 focus:outline-none focus:border-cyber-500"
+                  >
+                    <option value="all">{t('hosts.scanFilter.all')}</option>
+                    <option value="never">{t('hosts.scanFilter.never')}</option>
+                    <option value="stale">{t('hosts.scanFilter.stale', { days: 30 })}</option>
+                  </select>
+                )}
                 {!readOnly && MODULE_RESCAN[category] && (
                   <button
                     onClick={() => rescanModule(MODULE_RESCAN[category]!)}
@@ -1469,12 +1502,16 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                   <CompaniesTable companies={filteredCompanies} search={search} onOpenCompany={onOpenCompany} />
                 ) : category === 'domains' ? (
                   <DomainsTable companies={filteredCompanies} search={search} showCompany={!selectedCompany} activeDomain={activeDomain} onSelectDomain={selectDomain} />
+                ) : isHostView && hostsLoading ? (
+                  <SkeletonTable rows={10} cols={8} />
                 ) : isHostView ? (
                   <HostTable
                     hosts={visibleHosts}
                     filter={category as HostFilter}
                     search={search}
                     showCompany={!selectedCompany}
+                    scanFilter={scanFilter}
+                    canScan={!readOnly}
                   />
                 ) : (
                   <AssetTable
@@ -1490,6 +1527,10 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
             </div>
           )}
           </section>
+
+          <DashSection id="reports" title={t('dashboard.section.reports')} defaultOpen={false}>
+            <ReportsSection companyId={selectedCompany?.id ?? null} companyName={selectedCompany?.name ?? null} />
+          </DashSection>
 
           {/* Compliance coverage — only in single-company context */}
           {activeCompany && (

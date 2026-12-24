@@ -271,6 +271,23 @@ export default function SettingsView() {
     }
   }
 
+  const saveCoverage = async (patch: Partial<Pick<AppSettings,
+    'coverage_auto_enabled' | 'coverage_window_start' | 'coverage_window_end' | 'coverage_timezone'
+    | 'coverage_daily_cap' | 'coverage_batch' | 'coverage_stale_days' | 'coverage_include_ips'
+    | 'coverage_recheck_down_days' | 'coverage_company_cap'>>) => {
+    if (!settings) return
+    const prev = settings
+    setSettings({ ...settings, ...patch } as AppSettings)
+    try {
+      const { data } = await axios.put<AppSettings>('/api/settings', patch)
+      setSettings(data)
+      setError('')
+    } catch (err) {
+      setSettings(prev)
+      setError(errorMessage(err, t('settings.coverageError')))
+    }
+  }
+
   const saveVulnFeed = async (hours: number) => {
     if (!settings) return
     const prev = settings
@@ -693,6 +710,69 @@ export default function SettingsView() {
                 <span className="text-sm text-dark-200">{t('settings.fanoutIpsWithHost')}</span>
               </div>
               <p className="text-xs text-dark-500 leading-relaxed">{t('settings.fanoutIpsWithHostDesc')}</p>
+            </div>
+          </SectionCard>
+
+          {/* Automatic coverage scan: host scans for what never had one, in the maintenance window */}
+          <SectionCard title={t('settings.coverageTitle')} icon={<Radar />}>
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <Switch
+                  checked={settings.coverage_auto_enabled ?? false}
+                  onChange={(next) => saveCoverage({ coverage_auto_enabled: next })}
+                />
+                <span className="text-sm text-dark-200">{t('settings.coverageToggle')}</span>
+              </div>
+              <p className="text-xs text-dark-500 leading-relaxed">{t('settings.coverageDesc')}</p>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="text-sm text-dark-500" htmlFor="coverage-start">{t('settings.coverageWindow')}</label>
+                <input
+                  id="coverage-start" type="time" defaultValue={settings.coverage_window_start ?? '22:00'}
+                  onBlur={(e) => { if (e.target.value) saveCoverage({ coverage_window_start: e.target.value }) }}
+                  className="bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-100 font-mono focus:outline-none focus:border-cyber-500"
+                />
+                <span className="text-sm text-dark-500">{t('settings.coverageTo')}</span>
+                <input
+                  id="coverage-end" type="time" defaultValue={settings.coverage_window_end ?? '06:00'}
+                  onBlur={(e) => { if (e.target.value) saveCoverage({ coverage_window_end: e.target.value }) }}
+                  className="bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-100 font-mono focus:outline-none focus:border-cyber-500"
+                />
+                <input
+                  id="coverage-tz" type="text" spellCheck={false} defaultValue={settings.coverage_timezone ?? 'UTC'}
+                  onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== settings.coverage_timezone) saveCoverage({ coverage_timezone: v }) }}
+                  title={t('settings.coverageTimezoneHint')}
+                  className="w-48 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-100 font-mono focus:outline-none focus:border-cyber-500"
+                />
+                <span className="text-xs text-dark-500">{t('settings.coverageWindowHint')}</span>
+              </div>
+              {([
+                ['coverage_daily_cap', 1, 5000, 150, 'coverageDailyCap'],
+                ['coverage_batch', 1, 30, 3, 'coverageBatch'],
+                ['coverage_stale_days', 1, 365, 30, 'coverageStaleDays'],
+                ['coverage_recheck_down_days', 1, 90, 7, 'coverageRecheckDown'],
+                ['coverage_company_cap', 0, 5000, 0, 'coverageCompanyCap'],
+              ] as const).map(([key, min, max, fallback, label]) => (
+                <div key={key} className="flex flex-wrap items-center gap-3">
+                  <label className="text-sm text-dark-500" htmlFor={`cov-${key}`}>{t(`settings.${label}`)}</label>
+                  <input
+                    id={`cov-${key}`} type="number" min={min} max={max} defaultValue={settings[key] ?? fallback}
+                    onBlur={(e) => {
+                      const n = Math.round(Number(e.target.value))
+                      if (Number.isFinite(n) && n >= min && n <= max) saveCoverage({ [key]: n })
+                    }}
+                    className="w-24 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-100 font-mono focus:outline-none focus:border-cyber-500 focus:ring-2 focus:ring-cyber-500/20"
+                  />
+                  <span className="text-xs text-dark-500">{t(`settings.${label}Hint`)}</span>
+                </div>
+              ))}
+              <div className="flex flex-wrap items-center gap-3">
+                <Switch
+                  checked={settings.coverage_include_ips ?? false}
+                  onChange={(next) => saveCoverage({ coverage_include_ips: next })}
+                />
+                <span className="text-sm text-dark-200">{t('settings.coverageIps')}</span>
+              </div>
+              <p className="text-xs text-dark-500 leading-relaxed">{t('settings.coverageIpsDesc')}</p>
             </div>
           </SectionCard>
 

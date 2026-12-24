@@ -19,7 +19,7 @@ import {
   Undo2,
 } from 'lucide-react'
 import { Company } from '../types/report'
-import { LinkifyText, PAGE_SIZE, Pager, RiskBadge, downloadCsv } from './ui'
+import { LinkifyText, PAGE_SIZE, Pager, RiskBadge, SkeletonTable, downloadCsv } from './ui'
 
 /** AI triage suggestion stored beside a finding. Only a suggestion: it never
  * changes the status or the score; a person accepts it or ignores it. */
@@ -507,7 +507,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     }
   }
 
-  const [assetQuery, setAssetQuery] = useState('')
+  const [assetQuery, setAssetQuery] = useState(searchParams.get('cve') ?? '')   // ?cve=CVE-… (from the CVE alerts)
   const [sortBy, setSortBy] = useState<string[]>(SORT_DEFAULT)   // criteria in the order they were ticked; risk is always the last tie-break
   const rows = useMemo<Row[]>(() => {
     if (!data) return []
@@ -548,7 +548,8 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 200).map(([h]) => h)
   }, [rows])
   const filtered = rows.filter((r) => statusFilter.includes(r.status)
-    && (!assetNeedle || (r.host ?? r.domain).toLowerCase().includes(assetNeedle) || r.domain.toLowerCase().includes(assetNeedle))
+    && (!assetNeedle || (r.host ?? r.domain).toLowerCase().includes(assetNeedle) || r.domain.toLowerCase().includes(assetNeedle)
+      || r.text.toLowerCase().includes(assetNeedle))
     && categoryFilter.includes(r.category)
     && aiFilter.includes(aiKeyOf(r)))
 
@@ -833,7 +834,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
       </div>
 
       {loading && !data && (
-        <div className="card text-center text-dark-500 py-12 text-sm animate-pulse">{t('common.loading')}</div>
+        <div className="card"><SkeletonTable rows={10} cols={5} /></div>
       )}
 
       {data && filtered.length === 0 && !loading && (

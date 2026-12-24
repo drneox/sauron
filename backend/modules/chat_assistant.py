@@ -108,7 +108,7 @@ SYSTEM_PROMPT = (
     "siguientes con offset=next_offset (hasta 3 páginas por respuesta) y, si aún faltan, "
     "dilo y sugiere descargar el CSV completo con 'Exportar todo' del panel.\n"
     "- Si piden VER activos, hosts, rutas, hallazgos filtrados, escaneos o correos que company_assets/findings/"
-    "list_scans/emails_exposed no cubren (hosts con o sin WAF, puertos, tecnologías, paths), usa export_csv: "
+    "list_scans/emails_exposed no cubren (hosts con o sin WAF, puertos, tecnologías, paths, CVE por host y su avance), usa export_csv: "
     "te devuelve `preview` (hasta 10 filas): MUÉSTRALAS en el chat como bullets, di 'mostrando X de N' y que "
     "debajo está el botón para descargar el CSV completo; si piden más, vuelve a llamar con offset=next_offset. "
     "Si piden expresamente un CSV, exportación o descarga: si es lo que acabas de listar con company_assets, "
@@ -681,7 +681,7 @@ export_provider: Callable[..., Awaitable[dict]] | None = None
 # Emails here are addresses found for the company's domains (leaks, public
 # sources). The platform's own users and sessions are never exportable: no
 # dataset reads them.
-EXPORT_DATASETS = ("hosts", "paths", "findings", "scans", "emails", "assets")
+EXPORT_DATASETS = ("hosts", "paths", "findings", "scans", "emails", "assets", "cves")
 FILTER_OPS = ("eq", "ne", "contains", "not_empty", "empty", "gte")
 
 
@@ -979,7 +979,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "export_csv",
-            "description": "Offer the user a CSV DOWNLOAD (a button in the chat) instead of listing rows in the chat. Use it for hosts, paths, filtered findings/scans and emails, whether the user wants to SEE them ('muéstrame los activos sin WAF') or download them. The server builds the file and the button appears by itself when ready is true. It returns counts (rows, rows_before_filters and, for hosts, hosts_by_waf over ALL hosts before the filters) and a `preview` page of up to 10 rows to show in the chat; for more rows call again with offset=next_offset. If ready is false nothing matched: use valid_values and call again. Datasets and their columns — hosts: one row per host and IP (host, ip, kind, open_ports, risky_ports, technologies, waf = yes|no|unchecked where 'no' means no WAF detected, waf_names, cdn, risk, grade, open_findings, critical, high, medium, low, cves, kev_cves, admin_panels, exposed_files, endpoints, first_seen, last_seen, is_new); paths: every path on a host (host, type = endpoint|admin_panel|exposed_file, path, url, http_status, risk); findings: tracked findings (host, module, category, risk = critical|high|medium|low|info, status = open|accepted|fixed|false_positive, finding, first_seen_at, last_seen_at); scans: scan history (domain, target, kind, status, grade, score, started_at, completed_at); emails: email addresses found for each domain (email, in_leak = yes|no, leak_records, leak_sources, first_leak, last_leak); assets: the asset inventory (no filters). Filters combine with AND (at most 5): ops eq, ne, contains (also for ';'-joined cells like technologies or open_ports), empty, not_empty, gte (numbers).",
+            "description": "Offer the user a CSV DOWNLOAD (a button in the chat) instead of listing rows in the chat. Use it for hosts, paths, filtered findings/scans and emails, whether the user wants to SEE them ('muéstrame los activos sin WAF') or download them. The server builds the file and the button appears by itself when ready is true. It returns counts (rows, rows_before_filters and, for hosts, hosts_by_waf over ALL hosts before the filters) and a `preview` page of up to 10 rows to show in the chat; for more rows call again with offset=next_offset. If ready is false nothing matched: use valid_values and call again. Datasets and their columns — hosts: one row per host and IP (host, ip, kind, open_ports, risky_ports, technologies, waf = yes|no|unchecked where 'no' means no WAF detected, waf_names, cdn, risk, grade, open_findings, critical, high, medium, low, cves, kev_cves, admin_panels, exposed_files, endpoints, first_seen, last_seen, is_new); paths: every path on a host (host, type = endpoint|admin_panel|exposed_file, path, url, http_status, risk); findings: tracked findings (host, module, category, risk = critical|high|medium|low|info, status = open|accepted|fixed|false_positive, finding, first_seen_at, last_seen_at); scans: scan history (domain, target, kind, status, grade, score, started_at, completed_at); emails: email addresses found for each domain (email, in_leak = yes|no, leak_records, leak_sources, first_leak, last_leak); cves: one row per CVE and host (company_name, cve, title, cvss, epss, kev = true|false, kev_added, host, technology, version, state = affected|verify, status = open|accepted|fixed|false_positive); assets: the asset inventory (no filters). Filters combine with AND (at most 5): ops eq, ne, contains (also for ';'-joined cells like technologies or open_ports), empty, not_empty, gte (numbers).",
             "parameters": {
                 "type": "object",
                 "properties": {

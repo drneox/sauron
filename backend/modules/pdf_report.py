@@ -2547,6 +2547,47 @@ def _build_company_attack(attack: dict, styles: dict) -> list:
     return elems
 
 
+def _build_company_cves(report: dict, styles: dict) -> list:
+    """CVE exposure: how many CVEs touch the company's hosts, how far remediation is, and the
+    worst ones (actively exploited first, then by CVSS)."""
+    t = report.get("totals") or {}
+    elems: list = [CondPageBreak(7 * cm), _section_header("CVE EXPOSURE", "🛡"), _spacer(0.2)]
+    elems.append(Paragraph(
+        "CVEs matched against the technologies and versions found on the company's hosts. Progress "
+        "is the share of affected hosts already fixed; a host closed as a false positive is not counted.",
+        styles["small"]))
+    elems.append(_spacer(0.2))
+    prog = t.get("progress")
+    elems.append(_kv_table([
+        ("CVEs", str(t.get("cves", 0))),
+        ("Hosts: open / accepted / fixed", f"{t.get('open', 0)} / {t.get('accepted', 0)} / {t.get('fixed', 0)}"),
+        ("Open on confirmed-affected hosts", str(t.get("affected_open", 0))),
+        ("Actively exploited (KEV) still open", str(t.get("kev_open", 0))),
+        ("Fixed", f"{prog}%" if prog is not None else "—"),
+    ]))
+    elems.append(_spacer(0.3))
+    cves = (report.get("cves") or [])[:30]
+    if cves:
+        rows = []
+        for e in cves:
+            epss = f"{e['epss'] * 100:.1f}%" if isinstance(e.get("epss"), (int, float)) else "—"
+            rows.append([
+                Paragraph(f"<b>{_e(e['cve_id'])}</b>" + ("<br/>KEV" if e.get("kev") else ""), styles["small_mono"]),
+                Paragraph(_e(e.get("title") or ""), styles["small"]),
+                Paragraph(str(e["cvss"]) if e.get("cvss") is not None else "—", styles["small"]),
+                Paragraph(epss, styles["small"]),
+                Paragraph(f"{e['open']} / {e['accepted']} / {e['fixed']}", styles["small"]),
+                Paragraph(f"{e['progress']}%" if e.get("progress") is not None else "—", styles["small"]),
+            ])
+        elems.append(_asset_table(rows, ["CVE", "Title", "CVSS", "EPSS", "Open / acc. / fixed", "Fixed"],
+                                  [3.4 * cm, COL_W - 12.4 * cm, 1.5 * cm, 1.6 * cm, 3.6 * cm, 2.3 * cm]))
+        if len(report.get("cves") or []) > len(cves):
+            elems.append(Paragraph(f"Showing the {len(cves)} most urgent of {len(report['cves'])} CVEs.", styles["small"]))
+    else:
+        elems.append(Paragraph("No CVE affects this company's hosts.", styles["body"]))
+    return elems
+
+
 def _build_company_asset_detail(assets: dict, styles: dict) -> list:
     """Full per-asset listing (hosts, endpoints, ports, etc.) aggregated across
     every domain of the company — the detail behind the inventory summary counts."""
@@ -2711,6 +2752,7 @@ def generate_company_pdf(
     assets_summary: dict | None = None,
     assets_detail: dict | None = None,
     attack: dict | None = None,
+    cves: dict | None = None,
 ) -> bytes:
     """
     Build a consolidated PDF report for a company from per-domain findings data
@@ -2758,6 +2800,8 @@ def generate_company_pdf(
         _safe_extend(story, "inventory", _build_company_inventory, assets_summary, styles)
     if attack and (attack.get("chains") or attack.get("matrix")):
         _safe_extend(story, "attack", _build_company_attack, attack, styles)
+    if cves and cves.get("cves"):
+        _safe_extend(story, "cves", _build_company_cves, cves, styles)
     story.append(PageBreak())
 
     for d in domains_data:
