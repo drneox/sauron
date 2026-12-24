@@ -36,12 +36,12 @@ a category and only non-info categories can lower the score.
 
 | Category | Weight | Meaning | Example modules |
 |---|---|---|---|
-| `vulnerability` | 1.0 | exploitable / confirmed problem | js_secrets, exposed, breach, blacklist, frontend_cve, cloud_storage, nuclei, kev |
-| `misconfiguration` | 0.6 | hardening gap | ssl, tls, headers, cors, cookies, email, ports |
-| `exposure` | 0.25 | notable attack surface | admin, robots, api_exposure, smart_fuzz, waf (only "No WAF or CDN detected"; a detected WAF is info) |
+| `vulnerability` | 1.0 | a known flaw in software, identified (CVE, KEV, a known template) | frontend_cve, nuclei, kev, vuln_alert, agent |
+| `misconfiguration` | 0.6 | hardening gap: set up wrong, or a control that is missing | ssl, tls, headers, cors, cookies, email, ports, waf (only "No WAF/CDN fingerprint detected", medium risk, on hosts that answer) |
+| `exposure` | 0.25 – 1.0 by severity | data or surface reachable that should not be | js_secrets, secret_verification, exposed, breach, blacklist, cloud_storage, wayback, admin, robots, api_exposure, smart_fuzz |
 | `info` | 0 | neutral inventory, **never penalizes** | whois, dns, subdomains, tech, reverse_ip, mobile_apps |
 
-- `CATEGORY_SCORE_WEIGHT` — the weights.
+- `CATEGORY_SCORE_WEIGHT` — the weights. An `exposure` weighs by its severity (`EXPOSURE_WEIGHT_BY_RISK`: low and medium 0.25, high 0.6, critical 1.0), so a `.env` with credentials costs as much as a vulnerability and an API doc page does not (`score_weight`).
 - `MODULE_FINDING_CATEGORY` — default category per module. Unknown modules default to `info`.
 - `FINDING_CATEGORY_RULES` — per-module functions that reclassify individual lines
   (e.g. the `email` rule: only SPF/DMARC gaps are defects; DKIM "not detectable",

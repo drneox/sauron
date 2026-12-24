@@ -54,16 +54,23 @@ class RunTests(unittest.TestCase):
         self.assertEqual(out["risk"], "low")
         self.assertFalse([f for f in out["findings"] if "No WAF" in f])
 
-    def test_a_host_with_nothing_still_gets_the_no_waf_finding(self):
+    def test_a_host_with_nothing_still_gets_the_no_waf_finding_at_medium_risk(self):
         out = self.run_against([("server", "nginx")])
         self.assertFalse(out["waf_found"])
         self.assertTrue([f for f in out["findings"] if "No WAF" in f])
+        self.assertEqual(out["risk"], "medium")
+
+    def test_a_host_that_never_answers_gets_no_verdict(self):
+        with patch.object(waf_detect, "fetch", side_effect=httpx.ConnectError("down")):
+            out = waf_detect.run("ns1.example.com")
+        self.assertFalse(out["answered"])
+        self.assertEqual(out["findings"], [])
 
 
 def unprotected():
     return {"status": "ok", "detected": [], "waf_found": False, "cdn_found": False, "waf_names": [],
             "cdn_names": [], "server_names": [], "risk": "medium",
-            "findings": ["No WAF or CDN detected — origin server may be directly exposed"]}
+            "findings": [waf_detect.NO_WAF_FINDING + " — passive checks only; a transparent WAF would not show"]}
 
 
 class TechReconciliationTests(unittest.TestCase):

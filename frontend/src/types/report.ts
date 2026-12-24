@@ -917,6 +917,10 @@ export interface HostAsset {
   /** Letter of the host's own latest scan; null = never scored on its own */
   grade?: string | null
   graded_at?: string | null
+  /** When it was last really scanned (host scan; full scan for the apex); null = never */
+  scanned_at?: string | null
+  /** Up / down from the last probe (the same one that gives the HTTP status); null = never probed */
+  alive?: { status: 'up' | 'down' | 'unchecked'; reason: string | null; http_status: number | null; at: string | null } | null
 }
 
 export interface HostsSummary {
@@ -1048,6 +1052,8 @@ export interface VulnAlert {
   /** Hosts closed as a false positive: out of `hosts` and the counts, kept so they can be reopened */
   closed_hosts?: VulnHost[]
   not_affected: number
+  /** Findings of this CVE by status, per company name (a fixed one is no longer listed in `hosts`) */
+  progress?: Record<string, { open: number; accepted: number; fixed: number; false_positive: number }>
   check: VulnCheck
 }
 
@@ -1082,6 +1088,16 @@ export interface AppSettings {
   fanout_max_targets?: number
   fanout_scope?: 'new' | 'changed' | 'new_or_changed' | 'all_alive'
   fanout_ips_with_host?: boolean
+  coverage_auto_enabled?: boolean
+  coverage_window_start?: string
+  coverage_window_end?: string
+  coverage_timezone?: string
+  coverage_daily_cap?: number
+  coverage_batch?: number
+  coverage_stale_days?: number
+  coverage_include_ips?: boolean
+  coverage_recheck_down_days?: number
+  coverage_company_cap?: number
   ai_domain_suggestions?: boolean
   mobile_apps_by_name?: boolean
   browser_detect_enabled?: boolean

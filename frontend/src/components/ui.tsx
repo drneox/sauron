@@ -250,3 +250,60 @@ export function FindingsList({ findings, baseUrl }: { findings: string[]; baseUr
     </ul>
   )
 }
+
+
+// ── Skeleton screens: the page frame shows at once and each part fills in when its data arrives ──
+export function Skeleton({ className }: { className?: string }) {
+  return <div className={clsx('rounded bg-dark-800/70 animate-pulse', className)} aria-hidden="true" />
+}
+
+/** A row of summary tiles (the dashboard's category cards). */
+export function SkeletonTiles({ count = 8 }: { count?: number }) {
+  return (
+    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3" role="status" aria-busy="true">
+      {Array.from({ length: count }, (_, i) => (
+        <div key={i} className="card space-y-2 !py-3">
+          <Skeleton className="h-3 w-20" />
+          <Skeleton className="h-6 w-14" />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** Table-shaped placeholder: a header line and `rows` lines. */
+export function SkeletonTable({ rows = 8, cols = 6 }: { rows?: number; cols?: number }) {
+  return (
+    <div className="space-y-2.5 py-1" role="status" aria-busy="true">
+      <div className="flex gap-4">
+        {Array.from({ length: cols }, (_, c) => <Skeleton key={c} className="h-3 flex-1" />)}
+      </div>
+      {Array.from({ length: rows }, (_, r) => (
+        <div key={r} className="flex gap-4">
+          {Array.from({ length: cols }, (_, c) => <Skeleton key={c} className={clsx('h-4', c === 0 ? 'flex-[2]' : 'flex-1')} />)}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** A card with a title line and a few text lines. */
+export function SkeletonCard({ lines = 3 }: { lines?: number }) {
+  return (
+    <div className="card space-y-3" role="status" aria-busy="true">
+      <Skeleton className="h-4 w-40" />
+      {Array.from({ length: lines }, (_, i) => <Skeleton key={i} className={clsx('h-3', i === lines - 1 ? 'w-2/3' : 'w-full')} />)}
+    </div>
+  )
+}
+
+/** The whole dashboard while not even the company list is known. */
+export function DashboardSkeleton() {
+  return (
+    <div className="space-y-4">
+      <SkeletonCard lines={2} />
+      <SkeletonTiles />
+      <div className="card"><SkeletonTable /></div>
+    </div>
+  )
+}

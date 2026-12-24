@@ -152,5 +152,61 @@ class OtherKindsTests(unittest.TestCase):
         self.assertIn("never dismiss a CVE", triage.CVE_PROMPT)
 
 
+ALERT = "CVE-2026-113425 — NGINX ngx_mail_proxy_module use-after-free"
+
+
+def alert_finding(id_=7, state="verify", override=None, context=True, **kw):
+    evidence = {"cve": "CVE-2026-113425", "state": state, "technology": "Nginx", "version": None, "cvss": 9.2}
+    if override:
+        evidence["state_override"] = override
+    f = finding(id_=id_, module="vuln_alert", category="vulnerability", text=ALERT, evidence=evidence, **kw)
+    if context:
+        f.alert_context = {"description": "A use-after-free in the optional mail proxy module.",
+                           "conditions": "Only when ngx_mail_proxy_module is compiled in."}
+    return f
+
+
+class AlertTests(unittest.TestCase):
+    def test_a_version_the_feed_could_not_settle_is_judged_with_the_cve_description(self):
+        [(_, item, _)] = triage.candidates([alert_finding()])
+        self.assertEqual(item["kind"], "alert")
+        self.assertEqual(item["technology"], "Nginx")
+        self.assertIn("mail proxy", item["description"])
+        self.assertIn("compiled", item["conditions"])
+
+    def test_a_version_already_proven_affected_is_never_questioned(self):
+        self.assertEqual(triage.candidates([alert_finding(state="affected")]), [])
+
+    def test_a_persons_override_is_never_questioned(self):
+        self.assertEqual(triage.candidates([alert_finding(override="affected")]), [])
+
+    def test_without_the_alert_context_there_is_nothing_to_judge(self):
+        self.assertEqual(triage.candidates([alert_finding(context=False)]), [])
+
+    def test_the_verdict_is_asked_again_when_the_detected_version_changes(self):
+        [(_, _, h)] = triage.candidates([alert_finding()])
+        same = alert_finding(previous={"verdict": "noise", "hash": h})
+        self.assertEqual(triage.candidates([same]), [])
+        newer = alert_finding(previous={"verdict": "noise", "hash": h})
+        newer.evidence["version"] = "1.25.0"
+        self.assertEqual(len(triage.candidates([newer])), 1)
+
+    def test_alert_prompt_defaults_to_confirmed(self):
+        self.assertIn('answer "confirmed"', triage.ALERT_PROMPT)
+        self.assertEqual(triage.PROMPTS["alert"], triage.ALERT_PROMPT)
+
+
+class CvePromptTests(unittest.TestCase):
+    def test_full_stack_framework_server_side_issues_are_not_noise(self):
+        self.assertIn("Next.js", triage.CVE_PROMPT)
+        self.assertIn("DO apply", triage.CVE_PROMPT)
+
+    def test_verdicts_given_under_the_old_wording_are_asked_again(self):
+        old_hash = triage._text_hash("example.com", CVE)             # what r1 stored (no revision)
+        judged = finding(module="frontend_cve", category="vulnerability", evidence=None, text=CVE,
+                         previous={"verdict": "noise", "hash": old_hash})
+        self.assertEqual(len(triage.candidates([judged])), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

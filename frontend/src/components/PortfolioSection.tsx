@@ -7,8 +7,11 @@ import { ChevronDown } from 'lucide-react'
 import { Company, RatingHistory, RatingPoint } from '../types/report'
 import { fmtShort, gradeChipColor, td, th } from './assetTable'
 import { DeltaBadge, groupByDomain } from './RatingTrend'
+import { Pager } from './ui'
 
 const SPARK_POINTS = 10
+// More companies than this are split into pages
+const COMPANIES_PER_PAGE = 20
 
 interface Props {
   companies: Company[]
@@ -91,6 +94,7 @@ export default function PortfolioSection({ companies, onOpenCompany }: Props) {
   const [open, setOpen] = useState(true)
   const [rows, setRows] = useState<Row[]>([])
   const [loading, setLoading] = useState(true)
+  const [page, setPage] = useState(1)
 
   const idsKey = companies.map((c) => c.id).join(',')
 
@@ -119,10 +123,14 @@ export default function PortfolioSection({ companies, onOpenCompany }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idsKey])
 
+  // A different set of companies (a filter, a deletion) starts again from the first page
+  useEffect(() => { setPage(1) }, [idsKey])
+
   const summaries = useMemo(
     () => new Map(rows.map((r) => [r.company.id, summarize(r.history?.points)])),
     [rows],
   )
+  const pageRows = rows.slice((page - 1) * COMPANIES_PER_PAGE, page * COMPANIES_PER_PAGE)
   const failed = rows.filter((r) => r.history == null).map((r) => r.company.name)
 
   return (
@@ -174,7 +182,7 @@ export default function PortfolioSection({ companies, onOpenCompany }: Props) {
                         {t('dashboard.noCompaniesYet')}
                       </td>
                     </tr>
-                  ) : rows.map((r) => {
+                  ) : pageRows.map((r) => {
                     const s = summaries.get(r.company.id)
                     const noHistory = !s || s.currentScore == null
                     return (
@@ -215,6 +223,11 @@ export default function PortfolioSection({ companies, onOpenCompany }: Props) {
                 </tbody>
               </table>
             </div>
+            {rows.length > COMPANIES_PER_PAGE && (
+              <div className="flex justify-end">
+                <Pager page={page} total={rows.length} onPage={setPage} pageSize={COMPANIES_PER_PAGE} />
+              </div>
+            )}
           </>
         )
       )}
