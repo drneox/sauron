@@ -91,21 +91,25 @@ export default function ScoreCard({ scorecard, modules }: Props) {
         )}
       </div>
 
+      {/* Host status is a probe, not a risk: it sits apart, above the risks, under its own label */}
+      {alive?.status === 'ok' && (
+        <div className="flex justify-between items-center text-xs border-b border-dark-800 pb-3">
+          <span className="text-dark-400">{t('hosts.detail.hostStatus')}</span>
+          <span className={`font-semibold ${alive.alive ? 'text-emerald-600' : 'text-slate-500'}`}>
+            {t(alive.alive ? 'remediation.alive.up' : 'remediation.alive.down')}
+          </span>
+        </div>
+      )}
+
       {/* Module risk breakdown */}
       <div className="space-y-2">
         <h3 className="text-xs font-semibold text-dark-500 uppercase tracking-wider">{t('report.scorecard.moduleRisks')}</h3>
-        {alive?.status === 'ok' && (
-          <div className="flex justify-between text-xs">
-            <span className="text-dark-400">{MODULE_LABELS.alive}</span>
-            <span className={`font-semibold ${alive.alive ? 'text-emerald-600' : 'text-slate-500'}`}>
-              {t(alive.alive ? 'remediation.alive.up' : 'remediation.alive.down')}
-            </span>
-          </div>
-        )}
         {moduleRisks.map(({ name, risk }) => (
           <div key={name} className="flex justify-between text-xs">
             <span className="text-dark-400">{MODULE_LABELS[name] ?? name}</span>
-            <span className={`font-semibold capitalize ${RISK_COLOR[risk] ?? 'text-dark-400'}`}>{risk}</span>
+            <span className={`font-semibold ${RISK_COLOR[risk] ?? 'text-dark-400'}`}>
+              {t(`report.scorecard.risk.${risk}`, { defaultValue: risk })}
+            </span>
           </div>
         ))}
       </div>

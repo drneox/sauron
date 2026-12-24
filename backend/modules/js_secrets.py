@@ -87,6 +87,27 @@ SECRET_PATTERNS: list[tuple[str, str, str]] = [
 
 _COMPILED = [(label, re.compile(pat), sev) for label, pat, sev in SECRET_PATTERNS]
 
+# What a secret nothing has verified is worth. A pattern proves a string has the SHAPE of a key,
+# not that it opens anything, and some shapes are meant to ship in the browser. The cap applies
+# until something confirms the key (secret_verification, whose "verified as valid" line is critical
+# on its own); shapes that are only ever private (a private key block, a GitHub or live Stripe
+# token...) keep their severity.
+UNVERIFIED_CAP: dict[str, str] = {
+    "Google API Key": "medium",                     # browser keys (Maps, Firebase web): the risk is how it is restricted
+    "Stripe Publishable": "low",                    # public by design
+    "API Key candidate": "medium",                  # a long string near the word "key"
+    "APIM Subscription Key candidate": "medium",    # until the gateway accepts it
+}
+_SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+
+def effective_severity(kind: str, severity: str) -> str:
+    """The severity of a secret as long as nothing verified it."""
+    cap = UNVERIFIED_CAP.get(kind)
+    if cap and _SEVERITY_RANK.get(severity, 0) > _SEVERITY_RANK[cap]:
+        return cap
+    return severity
+
 
 def _extract_js_urls(html: str, base_url: str) -> list[str]:
     srcs = re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', html, re.IGNORECASE)
@@ -322,7 +343,7 @@ def run(domain: str) -> dict[str, Any]:
         val = c["value"]
         secrets.append({
             "type": c["type"],
-            "severity": "high",
+            "severity": effective_severity(c["type"], "high"),
             "file": c["source"],
             "line": c["line"],
             "snippet": val[:6] + "***" + val[-3:] if len(val) > 12 else "***",
@@ -336,33 +357,40 @@ def run(domain: str) -> dict[str, Any]:
         key = (s["type"], s["snippet"], s["file"])
         if key not in seen:
             seen.add(key)
+            capped = effective_severity(s["type"], s["severity"])
+            if capped != s["severity"]:
+                s = {**s, "pattern_severity": s["severity"], "severity": capped}
             deduped.append(s)
 
     by_severity: dict[str, list] = {}
     for s in deduped:
         by_severity.setdefault(s["severity"], []).append(s)
 
+    # Each line carries its own severity: otherwise every line of the module would inherit the
+    # worst one, and a Google key would make the endpoint list and the source map read as critical.
     if by_severity.get("critical"):
-        findings_list.append(f"{len(by_severity['critical'])} critical secret(s) found in JS files (API keys, credentials)")
+        findings_list.append(f"[CRITICAL] {len(by_severity['critical'])} critical secret(s) found in JS files (API keys, credentials)")
         risk = "critical"
     if by_severity.get("high"):
-        findings_list.append(f"{len(by_severity['high'])} high-severity secret(s) found in JS files")
+        findings_list.append(f"[HIGH] {len(by_severity['high'])} high-severity secret(s) found in JS files")
         risk = risk if risk == "critical" else "high"
     if by_severity.get("medium"):
-        findings_list.append(f"{len(by_severity['medium'])} potential secret(s) (medium) found in JS files")
+        findings_list.append(f"[MEDIUM] {len(by_severity['medium'])} potential secret(s) (medium) found in JS files")
         risk = risk if risk in ("critical", "high") else "medium"
 
     if endpoints or cloud_hosts:
         findings_list.append(f"JS bundle exposes {len(endpoints)} API endpoints and {len(cloud_hosts)} cloud gateway hosts")
     for sm in sourcemaps:
         if sm.get("has_sources_content"):
-            findings_list.append(f"Source map with full source code exposed: {sm['map']}")
+            findings_list.append(f"[HIGH] Source map with full source code exposed: {sm['map']}")
     if internal_hosts:
         findings_list.append(f"References to non-production environments found in JS ({', '.join(internal_hosts[:3])})")
     if key_candidates:
-        findings_list.append(f"{len(key_candidates)} candidate API keys found near APIM-related keywords")
+        findings_list.append(f"[MEDIUM] {len(key_candidates)} candidate API keys found near APIM-related keywords")
 
-    if (any(sm.get("has_sources_content") for sm in sourcemaps) or key_candidates) and risk != "critical":
+    # A readable source map is a finding on its own. Candidate keys are not: they rank by what
+    # their shape is worth until secret_verification confirms one.
+    if any(sm.get("has_sources_content") for sm in sourcemaps) and risk != "critical":
         risk = "high"
 
     # Internal handoff for secret_verification — the orchestrator pops `_raw`
