@@ -1,0 +1,158 @@
+import ipaddress
+import unittest
+from unittest import mock
+
+from tortoise import Tortoise
+
+import main
+from db import Company, Domain
+from modules import waf_detect
+
+
+def unprotected(findings=None):
+    return {"status": "ok", "answered": True, "detected": [], "waf_found": False, "cdn_found": False,
+            "waf_names": [], "cdn_names": [], "server_names": [], "risk": "medium",
+            "findings": findings if findings is not None else [waf_detect.NO_WAF_FINDING + " — passive checks only"]}
+
+
+class CnameTests(unittest.TestCase):
+    def test_a_cname_to_a_cdn_gives_the_front_door_away(self):
+        out = {d["name"]: d for d in waf_detect.front_door_detections(
+            ["x.z02.azurefd.net.", "host.cdn.cloudflare.net", "y.incapdns.net"], [])}
+        self.assertEqual(set(out), {"Azure Front Door", "Cloudflare", "Imperva / Incapsula"})
+        self.assertTrue(all(d["source"] == "dns" for d in out.values()))
+
+    def test_only_whole_labels_match(self):
+        self.assertEqual(waf_detect.front_door_detections(["notcloudfront.net", "cloudfront.net.evil.example"], []), [])
+
+    def test_a_plain_target_says_nothing(self):
+        self.assertEqual(waf_detect.front_door_detections(["acme.mail.protection.outlook.com"], []), [])
+
+
+class IpRangeTests(unittest.TestCase):
+    def test_an_ip_inside_a_published_range_names_the_vendor(self):
+        nets = [("Cloudflare", "CDN/WAF", ipaddress.ip_network("104.16.0.0/13")),
+                ("Cloudflare", "CDN/WAF", ipaddress.ip_network("2606:4700::/32"))]
+        with mock.patch.dict(waf_detect._edge_ranges, {"nets": nets}):
+            self.assertEqual([d["name"] for d in waf_detect.front_door_detections([], ["104.18.2.9"])], ["Cloudflare"])
+            self.assertEqual([d["name"] for d in waf_detect.front_door_detections([], ["2606:4700::1"])], ["Cloudflare"])
+            self.assertEqual(waf_detect.front_door_detections([], ["8.8.8.8", "not-an-ip"]), [])
+
+    def test_range_formats_of_the_three_vendors(self):
+        self.assertEqual(waf_detect._parse_ranges("1.2.3.0/24\n\n5.6.0.0/16\n", "lines"), ["1.2.3.0/24", "5.6.0.0/16"])
+        cf = '{"CLOUDFRONT_GLOBAL_IP_LIST": ["1.0.0.0/24"], "CLOUDFRONT_REGIONAL_EDGE_IP_LIST": ["2.0.0.0/24"]}'
+        self.assertEqual(waf_detect._parse_ranges(cf, "cloudfront"), ["1.0.0.0/24", "2.0.0.0/24"])
+        self.assertEqual(waf_detect._parse_ranges('{"addresses": ["3.0.0.0/24"], "ipv6_addresses": ["2a04::/32"]}', "fastly"),
+                         ["3.0.0.0/24", "2a04::/32"])
+        self.assertEqual(waf_detect._parse_ranges("not json", "fastly"), [])
+
+
+class ReconcileDnsTests(unittest.TestCase):
+    def test_a_front_named_by_the_dns_clears_the_no_waf_finding_and_says_where_it_came_from(self):
+        results = {"waf": unprotected(), "dns": {"records": {"A": ["1.2.3.4"], "CNAME": ["x.z02.azurefd.net."]}}}
+        waf_detect.reconcile_with_tech(results)
+        waf = results["waf"]
+        self.assertTrue(waf["waf_found"])
+        self.assertEqual(waf["waf_names"], ["Azure Front Door"])
+        self.assertEqual(waf["risk"], "low")
+        self.assertEqual(waf["findings"], ["WAF detected: Azure Front Door (DNS front door)"])
+        self.assertEqual(waf["detected"][0]["source"], "dns")
+
+    def test_a_cdn_alone_clears_the_finding_without_claiming_a_waf(self):
+        results = {"waf": unprotected(), "dns": {"records": {"CNAME": ["d111.cloudfront.net"]}}}
+        waf_detect.reconcile_with_tech(results)
+        self.assertFalse(results["waf"]["waf_found"])
+        self.assertTrue(results["waf"]["cdn_found"])
+        self.assertEqual(results["waf"]["findings"], [])
+
+    def test_the_alive_probe_ips_count_too(self):
+        nets = [("Fastly", "CDN", ipaddress.ip_network("151.101.0.0/16"))]
+        results = {"waf": unprotected(), "alive": {"ips": ["151.101.1.1"]}}
+        with mock.patch.dict(waf_detect._edge_ranges, {"nets": nets}):
+            waf_detect.reconcile_with_tech(results)
+        self.assertEqual(results["waf"]["cdn_names"], ["Fastly"])
+
+    def test_without_any_dns_the_verdict_stays(self):
+        results = {"waf": unprotected()}
+        waf_detect.reconcile_with_tech(results)
+        self.assertFalse(results["waf"]["waf_found"])
+        self.assertEqual(len(results["waf"]["findings"]), 1)
+
+
+class NewSignatureTests(unittest.TestCase):
+    def check(self, headers, body=""):
+        return {d["name"] for d in waf_detect._check_waf(headers, body, 200)}
+
+    def test_azure_google_and_akamai_headers(self):
+        self.assertIn("Azure Front Door", self.check({"X-Azure-Ref": "0abc"}))
+        self.assertIn("Google Cloud Armor", self.check({"Via": "1.1 google"}))
+        self.assertIn("Akamai", self.check({"Akamai-GRN": "0.1.2"}))
+
+    def test_cookies_of_citrix_barracuda_fortiweb_and_datadome(self):
+        for cookie, vendor in (("citrix_ns_id=1", "Citrix NetScaler"), ("barra_counter_session=1", "Barracuda WAF"),
+                               ("cookiesession1=1", "Fortinet FortiWeb"), ("datadome=1", "DataDome")):
+            self.assertIn(vendor, self.check({"Set-Cookie": cookie}), vendor)
+
+
+class SharedFrontTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await Tortoise.init(db_url="sqlite://:memory:", modules={"models": ["db"]})
+        await Tortoise.generate_schemas()
+        self.dom = await Domain.create(domain="acme.com", company=await Company.create(name="Acme"))
+        self.other = await Domain.create(domain="other.com", company=await Company.create(name="Other"))
+
+    async def asyncTearDown(self):
+        await Tortoise.close_connections()
+
+    def protected(self):
+        return {"waf": {"status": "ok", "detected": [{"name": "Imperva / Incapsula", "category": "WAF", "confidence": 80,
+                                                       "signals": ["cookie:incap_ses_"], "source": "waf_probe"}],
+                        "waf_found": True, "cdn_found": False, "waf_names": ["Imperva / Incapsula"], "cdn_names": [],
+                        "findings": ["WAF detected: Imperva / Incapsula (confidence 80%)"], "risk": "low"},
+                "dns": {"records": {"A": ["9.9.9.9"], "CNAME": ["acme.x.incapdns.net."]}}}
+
+    def bare(self, ip="9.9.9.9"):
+        return {"waf": unprotected(), "dns": {"records": {"A": [ip]}}}
+
+    async def test_a_sibling_on_the_same_front_inherits_the_protection_as_an_inference(self):
+        await main._waf_shared_front(self.dom.id, "www.acme.com", self.protected())
+        results = self.bare()
+        await main._waf_shared_front(self.dom.id, "api.acme.com", results)
+        waf = results["waf"]
+        self.assertTrue(waf["waf_found"])
+        self.assertEqual(waf["detected"][0]["source"], "shared_front")
+        self.assertEqual(waf["detected"][0]["confidence"], 50)
+        self.assertIn("www.acme.com", waf["detected"][0]["signals"][0])
+        self.assertFalse([f for f in waf["findings"] if f.startswith(waf_detect.NO_WAF_FINDING)])
+
+    async def test_a_different_front_inherits_nothing(self):
+        await main._waf_shared_front(self.dom.id, "www.acme.com", self.protected())
+        results = self.bare(ip="1.1.1.1")
+        await main._waf_shared_front(self.dom.id, "api.acme.com", results)
+        self.assertFalse(results["waf"]["waf_found"])
+
+    async def test_another_company_never_inherits(self):
+        await main._waf_shared_front(self.dom.id, "www.acme.com", self.protected())
+        results = self.bare()
+        await main._waf_shared_front(self.other.id, "www.other.com", results)
+        self.assertFalse(results["waf"]["waf_found"])
+
+    async def test_an_inferred_protection_is_never_passed_on(self):
+        await main._waf_shared_front(self.dom.id, "www.acme.com", self.protected())
+        first = self.bare()
+        await main._waf_shared_front(self.dom.id, "api.acme.com", first)
+        second = self.bare(ip="9.9.9.9")
+        second["dns"]["records"]["A"] = ["7.7.7.7"]
+        await main._waf_shared_front(self.dom.id, "x.acme.com", second)       # remembers nothing of "api"
+        third = self.bare(ip="7.7.7.7")
+        await main._waf_shared_front(self.dom.id, "y.acme.com", third)
+        self.assertFalse(third["waf"]["waf_found"])
+
+    async def test_no_dns_no_inference_and_no_crash(self):
+        results = {"waf": unprotected()}
+        await main._waf_shared_front(self.dom.id, "api.acme.com", results)
+        self.assertFalse(results["waf"]["waf_found"])
+
+
+if __name__ == "__main__":
+    unittest.main()

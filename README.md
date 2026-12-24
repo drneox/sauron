@@ -23,6 +23,12 @@ Sauron maps your company's external footprint (domains, subdomains, IPs, open po
 - **Agent Scan** — an autonomous AI agent that reasons over the deterministic results, picks next steps and narrates what it's doing in real time.
 - **Security rating** — Xpanse-style letter grade per domain and per company, with saturation-aware scoring, historical trend charts, and coherent badge/grade caps.
 - **Remediation workflow** — persistent findings with fingerprinting (open / accepted / fixed), auto-fixed detection on subsequent full scans, and compliance mapping to NIST CSF, ISO 27001, PCI DSS and CIS Controls.
+- **Automatic coverage scan** — optional (off by default), runs only inside a time window (default 22:00–06:00 in the configured timezone) and tops up idle workers: it probes unprobed hosts, scans the alive ones never scanned and then the stalest, takes turns between companies, rechecks down hosts weekly and never scans them. Daily cap, batch size and staleness are settings; the dashboard shows the coverage bars with a link to each gap.
+- **Global remediation** — one view across every company (`/remediations`) next to the per-company one. Its filters chain like a funnel: pick a company and the status, type and AI-verdict boxes count only that company's findings, and so on in every direction; each filter has select-all / clear-all.
+- **AI triage that only suggests** — the LLM judges findings the rules cannot: leaked-path hits, brand mentions on GitHub/Postman, browser-library CVEs, feed CVEs whose version could not be compared (from the CVE's own description and conditions) and admin pages (from a title / password-field / form summary). It answers confirmed, public by design or noise, never changes a status or the score, and defaults to "confirmed" when unsure. Full-stack frameworks (Next.js…) keep their server-side CVEs. Changing a prompt re-asks the verdicts given under the old one.
+- **Fewer false positives in admin panels** — hosts that answer 401 alike are one host-wide rule, not many panels; a big page with only loose words ("login", "dashboard") is an app shell unless it shows a password field or a known product; a Spring actuator is critical only when its index lists sensitive endpoints.
+- **WAF/CDN discovery beyond headers** — besides headers, cookies and a block page (more vendors: Azure, Google Cloud Armor, Akamai, Citrix, Barracuda, FortiWeb, DataDome), the verdict folds in the technology fingerprint, the CNAME targets and IPs (vendor-published Cloudflare / CloudFront / Fastly ranges, refreshed daily) and the front door that sibling hosts of the same company share (an inference, confidence 50, never passed on). A host that never answers gets no verdict. Detection is passive: "no fingerprint" is not "no WAF", and a manual mark always wins.
+- **Reports menu** — in the host list header: CSV of the list you are looking at, CSV of every other asset kind and the company PDF.
 - **Vulnerability alerts** — public feeds (CISA KEV, NVD, CVE.org, FIRST EPSS) are matched against the technologies detected on your hosts: each alert lists the affected hosts (with their WAF) and can be exported to CSV. Exposure can be confirmed with **nuclei** using read-only templates — official ones or AI-written — that a person reviews and approves; an optional automatic mode writes, approves and runs them after each feed refresh.
 - **Breaches & leaks** — a per-domain breach report from several sources, each with its own switch in Settings (HIBP, Hunter, LeakCheck, ProxyNova, crt.sh, grep.app), plus IntelX: the domain's emails, which of them appear in leaks or pastes, and the hosts those leaks name (they join the inventory). Credentials are revealed only on demand, matched on the exact email, and never stored. A LeakCheck key adds an on-demand per-email lookup.
 - **MITRE ATT&CK and attack chains** — open findings are mapped to ATT&CK techniques (v20.1) and combined into attack-path hypotheses (leaked credentials + reachable login, exploitable public app — including monitored vulnerability alerts, marked unverified until nuclei confirms them —, exposed secrets, spoofable email…), per company or per host, each with the cheapest step to fix to break it. An optional **AI viability review** (one click, suggestion only) rates each chain plausible / weak / unlikely, says what is missing to be sure and proposes a read-only next step; it never changes the score. Exports an ATT&CK Navigator layer and a PDF section; nothing is probed or exploited to build them.
@@ -86,6 +92,19 @@ See [`.env.example`](.env.example) for the full annotated list.
 2. **Discover** — subdomains, DNS, reverse-IP neighbors, mobile apps, endpoints and technologies are inventoried as assets with first/last-seen timestamps.
 3. **Scan** — deterministic modules and real tools assess every inventoried asset; findings are categorized (vulnerability / misconfiguration / exposure / info) and fingerprinted for remediation tracking.
 4. **Monitor** — scheduled discovery and vulnerability scans run on their own cadences; dashboards show deltas, rating trends, compliance posture and remediation progress. SauronBot answers questions over all of it.
+
+## Finding categories
+
+Every finding has one **category** (what kind of problem it is) and one **severity** (how bad it is). The category decides how the score weighs it.
+
+| Category | What it is | Examples | Weight in the score |
+|---|---|---|---|
+| **Vulnerability** | A known flaw in software, identified by a CVE, KEV entry or known template | outdated browser library with a CVE, a feed alert on a detected product, nuclei and KEV matches | 100 % |
+| **Misconfiguration** | A hardening gap: something set up wrong, or a control that is missing | missing security headers, weak TLS, no SPF/DMARC, CORS and cookie flaws, a risky service open, no WAF/CDN fingerprint (medium) | 60 % |
+| **Data/asset exposure** | Data or surface that is reachable and should not be, without being a software flaw | `.env` / `.git`, leaked secrets and breaches, public buckets, admin panels, source maps, API docs | by severity: 25 % low or medium, 60 % high, 100 % critical |
+| **Info** | Neutral inventory or context | subdomains, technologies, the open-port list, a WAF detected, endpoint lists found in JS | never counts |
+
+A leaked credential is not a "vulnerability" (nothing in the software is broken), but a *critical* exposure still weighs like one and still caps the letter grade. The full rules, per module, are in [SCORING.md](SCORING.md).
 
 ## License
 
