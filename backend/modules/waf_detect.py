@@ -10,6 +10,8 @@ from modules.common import fetch, make_client, user_agent
 
 logger = logging.getLogger(__name__)
 
+NO_WAF_FINDING = "No WAF/CDN fingerprint detected"
+
 TIMEOUT = 10
 
 # Per vendor: response headers (None = presence is enough), body markers,
@@ -159,6 +161,7 @@ def run(domain: str) -> dict[str, Any]:
     findings: list[str] = []
     detected: list[dict] = []
     risk = "low"
+    answered = False      # did the host answer at all? Without an answer there is no verdict
 
     # Normal request
     with make_client(timeout=TIMEOUT) as client:
@@ -167,6 +170,7 @@ def run(domain: str) -> dict[str, Any]:
             try:
                 resp = fetch(url, client=client,
                              headers={"User-Agent": user_agent()})
+                answered = True
                 if resp.status_code < 500:
                     cands = _check_waf(dict(resp.headers), resp.text, resp.status_code)
                     for c in cands:
@@ -180,6 +184,7 @@ def run(domain: str) -> dict[str, Any]:
         probe_url = f"https://{domain}/?id=1'%20OR%201=1--"
         try:
             probe = fetch(probe_url, client=client)
+            answered = True
             cands = _check_waf(dict(probe.headers), probe.text, probe.status_code)
             for c in cands:
                 already = next((d for d in detected if d["name"] == c["name"]), None)
@@ -199,14 +204,19 @@ def run(domain: str) -> dict[str, Any]:
     server_found = [d for d in detected if d["category"] == "Web Server"]
 
     if not waf_found and not cdn_found:
-        findings.append("No WAF or CDN detected — origin server may be directly exposed")
-        risk = "medium"
+        # The probe is passive (headers, cookies, block pages): a transparent WAF leaves no trace,
+        # so this says "no fingerprint", not "no WAF". And a host that never answered (a nameserver,
+        # a dead host) has no web side to protect: no verdict at all.
+        if answered:
+            findings.append(NO_WAF_FINDING + " — passive checks only; a transparent WAF would not show")
+            risk = "medium"
     else:
         for w in waf_found:
             findings.append(f"WAF detected: {w['name']} (confidence {w['confidence']}%)")
 
     return {
         "status": "ok",
+        "answered": answered,
         "detected": detected,
         "waf_found": bool(waf_found),
         "cdn_found": bool(cdn_found),
@@ -268,7 +278,6 @@ def tech_vendor(technology: Any) -> tuple[str, str] | None:
     return None
 
 
-NO_WAF_FINDING = "No WAF or CDN detected"
 
 
 def reconcile_with_tech(results: dict) -> None:

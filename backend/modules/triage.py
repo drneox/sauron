@@ -3,7 +3,7 @@
 Path heuristics are loud: `/wp-json/wp/v2/pages` answers 200 on any WordPress
 site and used to rate HIGH. This module asks the LLM one narrow question per
 finding — real exposure, public by design, or noise? — from the finding's own
-evidence. Three kinds of finding are judged, each with its own prompt:
+evidence. Four kinds of finding are judged, each with its own prompt:
 
   - path     (smart_fuzz, admin, exposed): path, status, size, a short snippet;
   - mention  (api_exposure): a GitHub repo / code file / Postman workspace that
@@ -12,6 +12,10 @@ evidence. Three kinds of finding are judged, each with its own prompt:
   - cve      (frontend_cve): a library version with a known CVE — does the
              CVE's own description say it cannot apply to a site's browser-side
              library? Unsure always means "confirmed".
+  - alert    (vuln_alert, only the ones whose version could not be compared,
+             state "verify"): does the CVE's description need a module, OS or
+             product that the matched technology on that host does not imply?
+             A version the feed already proved affected is never questioned.
 
 What it is NOT allowed to do (the scorecard stays deterministic):
   - change a finding's status, risk or the score: the verdict is a suggestion
@@ -46,7 +50,7 @@ logger = logging.getLogger(__name__)
 
 # Modules whose findings carry path + HTTP status + response snippet evidence.
 PATH_MODULES = ("smart_fuzz", "admin", "exposed")
-TRIAGE_MODULES = PATH_MODULES + ("api_exposure", "frontend_cve")
+TRIAGE_MODULES = PATH_MODULES + ("api_exposure", "frontend_cve", "vuln_alert")
 MENTION_PREFIXES = ("GitHub repository", "GitHub code file", "Postman public workspace",
                     "Postman public collection")
 VERDICTS = ("confirmed", "public_by_design", "noise")
@@ -54,6 +58,11 @@ SUGGESTS_DISMISSAL = ("public_by_design", "noise")
 BATCH_SIZE = 15
 MAX_PER_RUN = 120
 TEXT_CHARS = 400
+DESCRIPTION_CHARS = 700
+CONDITIONS_CHARS = 300
+# Bump a kind's revision when its prompt changes: the verdicts given under the old
+# wording are then asked again the next time the triage runs.
+PROMPT_REVISION = {"cve": "r2", "alert": "r1", "admin": "r2"}
 SNIPPET_CHARS = 200
 REASON_CHARS = 180
 TIMEOUT = 60
@@ -72,6 +81,10 @@ SYSTEM_PROMPT = (
     "robots.txt, sitemaps, public product or news content, a public license file).\n"
     '- "noise": generic or informational responses with no security impact (soft-404 pages, '
     "marketing pages, empty or placeholder responses).\n"
+    "For login and admin pages the snippet starts with a summary (title, password_field, forms, "
+    'text): a generic application shell, a marketing page or a page with no password field and no '
+    'form is "noise"; a real login of an administration tool (database, CI, monitoring or CMS '
+    'admin) is "confirmed". '
     'When unsure, answer "confirmed". A path whose name only looks sensitive but whose snippet '
     "shows ordinary public content is not an exposure; a snippet with logs, stack traces, "
     "credentials, user records or configuration is.\n"
@@ -105,21 +118,46 @@ MENTION_PROMPT = (
 
 CVE_PROMPT = (
     "You triage findings of an external attack-surface scanner. Each item is a JavaScript library "
-    "version detected in the browser-side code of a public website, with a known CVE or "
-    "end-of-life notice and the CVE's own description. You CANNOT see how the site uses the "
-    "library, so judge only what the description itself states. Decide for each item:\n"
+    "version detected in the code a public website serves, with a known CVE or end-of-life "
+    "notice and the CVE's own description. You CANNOT see how the site uses the library, so "
+    "judge only what the description itself states.\n"
+    "Full-stack frameworks (Next.js, Nuxt, Remix, SvelteKit, Gatsby, Angular Universal, Express "
+    "renderers...) show up in the browser bundle because the SAME version also runs on the "
+    "site's own server: their server-side issues (middleware or authorization bypass, SSRF, "
+    "cache poisoning, image optimizer, crashes, denial of service) DO apply to the site. "
+    "Decide for each item:\n"
     '- "confirmed": the description does not rule the issue out for a site that ships this '
-    "version in the browser (even if exploitation needs specific usage), or it is an "
-    "end-of-life / maintenance notice.\n"
-    '- "noise": the description itself says the issue cannot apply here (for example it affects '
-    "only server-side or Node.js runtimes, build tools, a different operating system, or a "
-    "component that is not part of the browser library). Quote that precondition in the reason.\n"
+    "version (even if exploitation needs specific usage or configuration), it concerns a "
+    "full-stack framework's server side, or it is an end-of-life / maintenance notice.\n"
+    '- "noise": the description itself says the issue cannot apply here: it is about a '
+    "different product with a similar name, a runtime or tool the site does not run (the "
+    "Node.js core, a build tool, a CLI, a dev server), a different operating system, or a "
+    "component that is not part of the library. Quote that precondition in the reason.\n"
     '- "public_by_design" is not used for this kind.\n'
     'When unsure, answer "confirmed": never dismiss a CVE because exploitation seems unlikely. '
     + _UNTRUSTED
 )
 
-PROMPTS = {"path": None, "mention": MENTION_PROMPT, "cve": CVE_PROMPT}   # path uses SYSTEM_PROMPT
+ALERT_PROMPT = (
+    "You triage findings of an external attack-surface scanner. Each item is a CVE from a "
+    "vulnerability feed that was matched BY PRODUCT NAME to a technology detected on a host "
+    "(\"technology\", sometimes with a \"version\"). The scanner could not compare the version "
+    "against the CVE's affected ranges, so a person would have to check it by hand. You see the "
+    "CVE's title, description and the conditions extracted from it. Decide for each item:\n"
+    '- "confirmed": the technology on this host could plausibly be affected: the description '
+    "applies to the product's default or common deployment, or its conditions are the kind a "
+    "public host may well meet.\n"
+    '- "noise": the description itself makes the issue unlikely to apply to a host that merely '
+    "runs this product: it needs a non-default or optional module, a specific operating system "
+    "or platform the host does not show, local or authenticated access that an external "
+    "scanner cannot assume, or the CVE is about a different product that shares the name. "
+    "Quote that precondition in the reason.\n"
+    '- "public_by_design" is not used for this kind.\n'
+    'When unsure, answer "confirmed": never dismiss a CVE because it seems old or unlikely. '
+    + _UNTRUSTED
+)
+
+PROMPTS = {"path": None, "mention": MENTION_PROMPT, "cve": CVE_PROMPT, "alert": ALERT_PROMPT}   # path uses SYSTEM_PROMPT
 
 
 def kind_of(item: dict) -> str:
@@ -138,17 +176,17 @@ def _size_bucket(size: Any) -> int:
         return 0
 
 
-def evidence_hash(host: str, path: str, evidence: dict) -> str:
+def evidence_hash(host: str, path: str, evidence: dict, revision: str = "") -> str:
     """Identity of what was judged. Dynamic pages jitter by a few bytes every
     scan, so size only counts by order of magnitude — a verdict is re-asked when
     the path starts answering something grossly different, not on every run."""
-    raw = f"{host}|{path}|{evidence.get('http_status')}|{_size_bucket(evidence.get('size_bytes'))}"
+    raw = f"{host}|{path}|{evidence.get('http_status')}|{_size_bucket(evidence.get('size_bytes'))}|{revision}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _text_hash(host: str, text: str) -> str:
+def _text_hash(host: str, text: str, kind: str = "") -> str:
     plain = " ".join(_SEVERITY_TAG_RE.sub("", text or "").split())
-    return hashlib.sha1(f"{host}|{plain}".encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(f"{host}|{plain}|{PROMPT_REVISION.get(kind, '')}".encode("utf-8")).hexdigest()[:16]
 
 
 def _build_text_item(finding: Any, kind: str) -> tuple[dict, str] | None:
@@ -156,7 +194,27 @@ def _build_text_item(finding: Any, kind: str) -> tuple[dict, str] | None:
     host = getattr(finding, "host", None) or ""
     text, _ = redact_secrets(" ".join((finding.text or "").split())[:TEXT_CHARS])
     return ({"id": finding.id, "kind": kind, "module": finding.module, "host": host, "text": text},
-            _text_hash(host, finding.text))
+            _text_hash(host, finding.text, kind))
+
+
+def _build_alert_item(finding: Any) -> tuple[dict, str] | None:
+    """A feed CVE on a host. Only what the feed could not settle is judged: a version
+    already inside the affected range, or marked affected by a person, is not questioned.
+    The CVE's description is not on the finding: the caller attaches it as `alert_context`."""
+    evidence = getattr(finding, "evidence", None) or {}
+    context = getattr(finding, "alert_context", None)
+    if evidence.get("state") != "verify" or evidence.get("state_override") or not isinstance(context, dict):
+        return None
+    host = getattr(finding, "host", None) or ""
+    text, _ = redact_secrets(" ".join((finding.text or "").split())[:TEXT_CHARS])
+    item = {
+        "id": finding.id, "kind": "alert", "module": finding.module, "host": host, "text": text,
+        "technology": evidence.get("technology"), "version": evidence.get("version"),
+        "description": " ".join(str(context.get("description") or "").split())[:DESCRIPTION_CHARS],
+        "conditions": " ".join(str(context.get("conditions") or "").split())[:CONDITIONS_CHARS],
+    }
+    plain = f"{finding.text}|{evidence.get('technology')}|{evidence.get('version')}"
+    return item, _text_hash(host, plain, "alert")
 
 
 def build_item(finding: Any) -> tuple[dict, str] | None:
@@ -168,6 +226,8 @@ def build_item(finding: Any) -> tuple[dict, str] | None:
         return _build_text_item(finding, "mention") if (finding.text or "").startswith(MENTION_PREFIXES) else None
     if finding.module == "frontend_cve":
         return _build_text_item(finding, "cve")
+    if finding.module == "vuln_alert":
+        return _build_alert_item(finding)
     evidence = getattr(finding, "evidence", None) or {}
     if not isinstance(evidence, dict) or evidence.get("http_status") != 200:
         return None
@@ -190,7 +250,7 @@ def build_item(finding: Any) -> tuple[dict, str] | None:
         "size_bytes": evidence.get("size_bytes"),
         "snippet": snippet,
     }
-    return item, evidence_hash(host, path, evidence)
+    return item, evidence_hash(host, path, evidence, PROMPT_REVISION.get(finding.module, ""))
 
 
 def candidates(findings: list) -> list[tuple[Any, dict, str]]:

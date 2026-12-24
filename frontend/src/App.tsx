@@ -29,6 +29,7 @@ import clsx from 'clsx'
 import {
   Bot,
   Building2,
+  ClipboardCheck,
   ChevronDown,
   History,
   KeyRound,
@@ -286,6 +287,15 @@ function RemediationPage({ readOnly }: { readOnly: boolean }) {
   )
 }
 
+function RemediationAllPage({ readOnly }: { readOnly: boolean }) {
+  const navigate = useNavigate()
+  return (
+    <ErrorBoundary>
+      <RemediationView company={null} readOnly={readOnly} onBack={() => navigate('/dashboard')} />
+    </ErrorBoundary>
+  )
+}
+
 function HistoryPage({ readOnly }: { readOnly: boolean }) {
   const navigate = useNavigate()
   return (
@@ -402,6 +412,7 @@ export default function App() {
 
   const navItems: NavItem[] = [
     { to: '/dashboard', label: t('nav.dashboard'), icon: LayoutDashboard },
+    { to: '/remediations', label: t('nav.remediation'), icon: ClipboardCheck },
     { to: '/companies', label: t('nav.companies'), icon: Building2 },
   ]
   const adminItems: NavItem[] = isAdmin
@@ -570,6 +581,7 @@ export default function App() {
           <Route path="/companies/:companyId/assets/:hostValue" element={<AssetDetailPage readOnly={readOnly} />} />
           <Route path="/companies/:companyId/report" element={<CompanyReportPage />} />
           <Route path="/companies/:companyId/remediations" element={<RemediationPage readOnly={readOnly} />} />
+          <Route path="/remediations" element={<RemediationAllPage readOnly={readOnly} />} />
           <Route path="/agent" element={readOnly ? <Navigate to="/history" replace /> : <AgentPage />} />
           <Route path="/agent/:scanId" element={readOnly ? <Navigate to="/history" replace /> : <AgentPage />} />
           <Route path="/history" element={<HistoryPage readOnly={readOnly} />} />

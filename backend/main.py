@@ -2011,6 +2011,25 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
     for path, source in _extract_endpoints(result).items():
         wanted[("endpoint", path, target_host)] = {"source": source}
 
+    # Hosts the page's own JavaScript talks to. Under the company's domain they are subdomains the
+    # enumeration may have missed; cloud gateways and non-production hosts elsewhere are third parties
+    # the organisation uses (neighbors, "used_by_org") — inventory only, never resolved or scanned.
+    # Generic third parties (fonts, analytics, social pixels) stay out: they say nothing about the company.
+    apex = dom.domain.lower()
+    for entry in (modules.get("js_secrets") or {}).get("hosts") or []:
+        if not isinstance(entry, dict) or not entry.get("host"):
+            continue
+        host, kind = str(entry["host"]).lower(), entry.get("kind")
+        if host == apex or _is_ip(host):
+            continue
+        if host.endswith("." + apex):
+            wanted.setdefault(("subdomain", host, ""), {
+                "ips": [], "http_status": None, "status": None, "sensitive": False, "sources": ["js"]})
+        elif kind in ("cloud", "internal-env"):
+            wanted.setdefault(("neighbor", host, ""), {
+                "ip": None, "neighbor_of": dom.domain, "relation": "used_by_org",
+                "source": "js_secrets", "kind": kind})
+
     def add_tech(host: str, mod: dict) -> None:
         versions = mod.get("versions") or {}
         for tech in mod.get("technologies") or []:
@@ -2137,6 +2156,12 @@ async def _upsert_assets(dom: Domain, result: dict, scan_id: str) -> None:
     for (atype, value, host), meta in candidates.items():
         key = (atype, value[:1024], host[:255])
         rec = seen.get(key)
+        if rec is not None and (meta.get("sources") == ["js"] or meta.get("source") == "js_secrets"):
+            # A host only the page's JS mentioned: it must not overwrite what a better source already knew
+            rec.last_seen_scan_id = scan_id
+            await rec.save()
+            updated += 1
+            continue
         if rec is not None:
             if rec.type == "ip" and not meta.get("domains"):
                 meta = meta | {"domains": (rec.metadata or {}).get("domains") or []}
@@ -4374,9 +4399,24 @@ def _spawn(coro) -> None:
     task.add_done_callback(_background_tasks.discard)
 
 
+async def _attach_alert_context(findings: list[Finding]) -> None:
+    """The feed CVEs are judged from the alert's own description and conditions, which
+    live on the alert, not on the finding: hand them to the triage."""
+    cves = {(f.evidence or {}).get("cve") for f in findings if f.module == VULN_ALERT_MODULE}
+    cves.discard(None)
+    if not cves:
+        return
+    alerts = {a.cve_id: a for a in await VulnAlert.filter(cve_id__in=list(cves))}
+    for f in findings:
+        alert = alerts.get((f.evidence or {}).get("cve")) if f.module == VULN_ALERT_MODULE else None
+        if alert is not None:
+            f.alert_context = {"description": alert.description, "conditions": alert.conditions}
+
+
 async def _run_triage(findings: list[Finding], state: dict | None = None) -> dict[str, int]:
     """Ask the LLM about the findings nobody has judged yet and store its
     suggestion beside each one. Never touches status, risk or the score."""
+    await _attach_alert_context(findings)
     todo = triage.candidates(findings)[: triage.MAX_PER_RUN]
     stats = {"candidates": len(todo), "analyzed": 0, "suggested_dismissal": 0, "confirmed": 0}
     if state is not None:
@@ -4443,6 +4483,7 @@ async def triage_company(company_id: int, user=Depends(require_role("operator", 
         return {"started": False, **state}
     _, records = await _company_findings_records(company_id)
     open_paths = [r for r in records if r.status == "open" and r.module in triage.TRIAGE_MODULES]
+    await _attach_alert_context(open_paths)
     count = min(len(triage.candidates(open_paths)), triage.MAX_PER_RUN)
     if count == 0:
         return {"started": False, "running": False, "pending": 0, "done": 0}
@@ -4519,6 +4560,31 @@ async def company_remediations(company_id: int, host: str | None = None):
         "domains": out_domains,
         "triage": TRIAGE_STATE.get(company_id),
     }
+
+
+@app.get("/api/remediations")
+async def all_remediations(host: str | None = None, user=Depends(require_role("viewer", "operator", "admin"))):
+    """The remediation list of every company in one: the same findings and counts as each company's
+    own, each domain group tagged with its company. Totals are the sums; the AI triage is
+    running when any company's is."""
+    groups: list[dict] = []
+    totals = {"open": 0, "accepted": 0, "fixed": 0, "false_positive": 0,
+              "by_risk": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}, "auto_fixed_week": 0}
+    triage = {"running": False, "pending": 0, "done": 0}
+    for company in await Company.all().order_by("name"):
+        part = await company_remediations(company.id, host)
+        for d in part["domains"]:
+            groups.append({**d, "company_id": company.id, "company_name": company.name})
+        for k in ("open", "accepted", "fixed", "false_positive", "auto_fixed_week"):
+            totals[k] += part["totals"][k]
+        for k, v in part["totals"]["by_risk"].items():
+            totals["by_risk"][k] = totals["by_risk"].get(k, 0) + v
+        state = part.get("triage") or {}
+        triage["running"] = triage["running"] or bool(state.get("running"))
+        triage["pending"] += int(state.get("pending") or 0)
+        triage["done"] += int(state.get("done") or 0)
+    return {"company_id": None, "company_name": None, "generated_at": datetime.now(timezone.utc).isoformat(),
+            "totals": totals, "domains": groups, "triage": triage}
 
 
 class FindingStatusUpdate(BaseModel):
@@ -5309,10 +5375,32 @@ async def reports_catalog(company_id: int | None = Query(default=None),
 
 
 async def _report_dataset(kind: str, companies: list[Company]) -> tuple[list[str], list[dict]]:
-    if kind in ("hosts", "ips"):
-        rows = await _hosts_export_rows(companies)
-        names = kind == "hosts"
-        return HOSTS_CSV_COLUMNS, [r for r in rows if (r.get("kind") in NAME_KINDS) == names]
+    if kind == "hosts":
+        # The export has one row per host AND address; a report is one row per host, its addresses joined
+        merged: dict[tuple, dict] = {}
+        for r in await _hosts_export_rows(companies):
+            if r.get("kind") not in NAME_KINDS:
+                continue
+            key = (r["company_id"], (r.get("host") or "").lower())
+            if key not in merged:
+                merged[key] = dict(r)
+            else:
+                ips = {x for x in (merged[key].get("ip") or "").split(";") if x} | ({r["ip"]} if r.get("ip") else set())
+                merged[key]["ip"] = ";".join(sorted(ips))
+        return HOSTS_CSV_COLUMNS, list(merged.values())
+    if kind == "ips":
+        rows = []
+        for company in companies:
+            for h in (await _build_company_hosts(company))["hosts"]:
+                if h["kind"] != "ip":
+                    continue
+                rows.append({
+                    "company_id": company.id, "company_name": company.name, "ip": h["value"],
+                    "open_ports": ";".join(f"{p['port']}/{p.get('service') or ''}".rstrip("/") for p in h["open_ports"]),
+                    "risk": h["risk"], "first_seen": h["first_seen"] or "", "last_seen": h["last_seen"] or "",
+                    "last_scan": h.get("scanned_at") or "",
+                })
+        return ["company_id", "company_name", "ip", "open_ports", "risk", "first_seen", "last_seen", "last_scan"], rows
     if kind == "cves":
         return CVE_CSV_COLUMNS, _cve_report_rows(await _cve_report(companies), companies)
     rows: list[dict] = []
