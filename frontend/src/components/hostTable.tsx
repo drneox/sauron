@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState } from 'react'
 import axios from 'axios'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
 import { HostAsset, HostKind, WithCompany } from '../types/report'
@@ -9,7 +9,7 @@ import { gradeChipColor } from './assetTable'
 import { SourceChip } from './assetTable'
 import { aliveText, type AliveInfo } from './RemediationView'
 import { fmtShort, td, th } from './assetTable'
-import { ChevronDown } from 'lucide-react'
+import { ChevronDown, Radar } from 'lucide-react'
 
 // Host row merged across companies (global dashboard) — carries its origin
 // company name (display) and id (link to the host detail route).
@@ -25,6 +25,17 @@ export type HostFilter =
   | 'admin_panels'
   | 'exposed_files'
   | 'ports'
+
+// Scan-state filter of the host list: every host, never scanned, or not scanned for STALE_DAYS
+export type ScanFilter = 'all' | 'never' | 'stale'
+export const STALE_DAYS = 30
+
+export function hostMatchesScan(host: HostAsset, filter: ScanFilter, staleDays = STALE_DAYS): boolean {
+  if (filter === 'all') return true
+  if (filter === 'never') return !host.scanned_at
+  if (!host.scanned_at) return true
+  return Date.now() - new Date(host.scanned_at).getTime() > staleDays * 86_400_000
+}
 
 export function hostMatchesFilter(host: HostAsset, filter: HostFilter): boolean {
   switch (filter) {
@@ -259,21 +270,62 @@ export function ExpandedHost({ host, companyId, alive }: { host: HostAsset; comp
   )
 }
 
-export function HostTable({ hosts, filter, search, showCompany = false }: {
+/** Scan button of one row: queues a host scan and follows it. */
+function ScanButton({ host }: { host: string }) {
+  const { t } = useTranslation()
+  const navigate = useNavigate()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const launch = async (e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      const { data } = await axios.post('/api/host-scan', { host })
+      navigate(`/scanning/${data.scan_id}`)
+    } catch (err: unknown) {
+      setError(axios.isAxiosError(err)
+        ? (err.response?.data as { detail?: string } | undefined)?.detail || err.message
+        : 'Unknown error')
+      setBusy(false)
+    }
+  }
+  return (
+    <button
+      onClick={launch}
+      disabled={busy}
+      title={error ?? t('hosts.scan.title')}
+      className={clsx(
+        'inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-1 rounded-md border whitespace-nowrap disabled:opacity-50',
+        error ? 'border-red-300 text-red-700 bg-red-50' : 'border-dark-700 text-cyber-700 hover:bg-cyber-50',
+      )}
+    >
+      <Radar className={clsx('w-3 h-3', busy && 'animate-pulse')} />
+      {t('hosts.scan.button')}
+    </button>
+  )
+}
+
+export function HostTable({ hosts, filter, search, showCompany = false, scanFilter = 'all', canScan = false }: {
   hosts: TaggedHost[]
   filter: HostFilter
   search: string
   showCompany?: boolean
+  scanFilter?: ScanFilter
+  canScan?: boolean
 }) {
   const { t } = useTranslation()
   const [expanded, setExpanded] = useState<string | null>(null)
   const q = search.trim().toLowerCase()
   const rows = hosts
     .filter((h) => hostMatchesFilter(h, filter))
+    // The "hosts" list under a scan filter is the coverage figure's population: names, not IPs (those have their own filter)
+    .filter((h) => hostMatchesScan(h, scanFilter) && !(scanFilter !== 'all' && filter === 'hosts' && h.kind === 'ip'))
     .filter((h) => !q || h.value.toLowerCase().includes(q)
       || (h.ips ?? []).some((ip) => ip.includes(q))
       || (h.technologies ?? []).some((tech) => tech.name.toLowerCase().includes(q)))
-  const cols = showCompany ? 10 : 9
+  const cols = (showCompany ? 11 : 10) + (canScan ? 1 : 0)
 
   return (
     <table className="w-full">
@@ -289,6 +341,8 @@ export function HostTable({ hosts, filter, search, showCompany = false }: {
           <th className={th} title={t('hosts.col.panelsFiles')}>{t('hosts.col.panelsFilesShort')}</th>
           <th className={th}>{t('hosts.col.risk')}</th>
           <th className={th} title={t('hosts.col.gradeTitle')}>{t('hosts.col.grade')}</th>
+          <th className={th} title={t('hosts.col.scannedTitle')}>{t('hosts.col.scanned')}</th>
+          {canScan && <th className={th} />}
         </tr>
       </thead>
       <tbody className="divide-y divide-dark-800">
@@ -311,14 +365,14 @@ export function HostTable({ hosts, filter, search, showCompany = false }: {
                 className="hover:bg-dark-800/40 cursor-pointer"
                 title={t(open ? 'dashboard.collapse' : 'dashboard.expand')}
               >
-                <td className="px-3 py-2">
+                <td className="px-3 py-2 min-w-[18rem]">
                   <div className="flex items-center gap-2">
                     <ChevronDown className={clsx('w-3.5 h-3.5 text-dark-500 shrink-0 transition-transform duration-150', !open && '-rotate-90')} />
                     {detailTo ? (
                       <Link
                         to={detailTo}
                         onClick={(e) => e.stopPropagation()}
-                        className="text-cyber-700 hover:text-cyber-800 font-medium font-mono text-xs hover:underline underline-offset-2 break-all"
+                        className="text-cyber-700 hover:text-cyber-800 font-medium font-mono text-xs hover:underline underline-offset-2 [overflow-wrap:anywhere]"
                       >
                         {h.value}
                       </Link>
@@ -337,7 +391,11 @@ export function HostTable({ hosts, filter, search, showCompany = false }: {
                 <td className={td}>
                   {h.kind === 'ip' ? <span className="text-dark-600">—</span> : <CountBadge n={(h.ips ?? []).length} />}
                 </td>
-                <td className={clsx(td, httpStatusColor(h.http_status))}>{h.http_status ?? '—'}</td>
+                <td className={clsx(td, httpStatusColor(h.http_status))}>
+                  {h.http_status ?? (h.alive?.status === 'down'
+                    ? <span className="text-slate-600 text-xs" title={aliveText(h.alive, t)}>{t('remediation.alive.down')}</span>
+                    : '—')}
+                </td>
                 <td className={td}><TechChips host={h} limit={3} /></td>
                 <td className={td}><PortChips host={h} limit={4} /></td>
                 <td className={td}><CountBadge n={(h.endpoints ?? []).length} /></td>
@@ -361,11 +419,26 @@ export function HostTable({ hosts, filter, search, showCompany = false }: {
                     <span className="text-dark-600" title={t('hosts.col.notGraded')}>—</span>
                   )}
                 </td>
+                <td className={clsx(td, 'whitespace-nowrap')}>
+                  {h.scanned_at ? (
+                    <span
+                      className={hostMatchesScan(h, 'stale') ? 'text-amber-700' : 'text-dark-300'}
+                      title={new Date(h.scanned_at).toLocaleString()}
+                    >
+                      {fmtShort(h.scanned_at)}
+                    </span>
+                  ) : (
+                    <span className="text-red-700 font-semibold text-xs">{t('hosts.col.never')}</span>
+                  )}
+                </td>
+                {canScan && (
+                  <td className={td}>{h.companyId != null && <ScanButton host={h.value} />}</td>
+                )}
               </tr>
               {open && (
                 <tr key={`${key}:detail`} className="bg-dark-900/40">
                   <td colSpan={cols} className="px-8 py-3">
-                    <ExpandedHost host={h} companyId={h.companyId} />
+                    <ExpandedHost host={h} companyId={h.companyId} alive={h.alive && h.alive.status !== 'unchecked' ? h.alive : undefined} />
                   </td>
                 </tr>
               )}

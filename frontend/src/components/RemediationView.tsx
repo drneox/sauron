@@ -19,7 +19,7 @@ import {
   Undo2,
 } from 'lucide-react'
 import { Company } from '../types/report'
-import { LinkifyText, PAGE_SIZE, Pager, RiskBadge, downloadCsv } from './ui'
+import { LinkifyText, PAGE_SIZE, Pager, RiskBadge, SkeletonTable, downloadCsv } from './ui'
 
 /** AI triage suggestion stored beside a finding. Only a suggestion: it never
  * changes the status or the score; a person accepts it or ignores it. */
@@ -64,13 +64,16 @@ export interface RemediationFinding {
 
 interface RemediationDomain {
   domain: string
+  /** Set in the all-companies list */
+  company_id?: number
+  company_name?: string
   counts: Record<string, number>
   findings: RemediationFinding[]
 }
 
 interface RemediationsResponse {
-  company_id: number
-  company_name: string
+  company_id: number | null
+  company_name: string | null
   generated_at: string
   totals: {
     open: number
@@ -99,12 +102,15 @@ const AI_STYLE: Record<AiVerdict, string> = {
 const aiVerdictOf = (r: { status: string; triage?: Triage | null }): AiVerdict | null =>
   r.status === 'open' && r.triage && (AI_VERDICTS as string[]).includes(r.triage.verdict) ? (r.triage.verdict as AiVerdict) : null
 const confirmedByAi = (r: { status: string; triage?: Triage | null }) => aiVerdictOf(r) === 'confirmed'
-const aiKeyOf = (r: { status: string; triage?: Triage | null }): string => aiVerdictOf(r) ?? 'none'
+// The filter groups by what the detail shows: a closed finding keeps the verdict the AI gave it
+const aiKeyOf = (r: { status: string; triage?: Triage | null }): string =>
+  r.triage && (AI_VERDICTS as string[]).includes(r.triage.verdict) ? r.triage.verdict : 'none'
 const suggestsDismissal = (r: { status: string; triage?: Triage | null }) =>
   r.status === 'open' && !!r.triage && (r.triage.verdict === 'public_by_design' || r.triage.verdict === 'noise')
 
 interface Props {
-  company: Company
+  /** null = every company at once */
+  company: Company | null
   readOnly?: boolean
   onBack: () => void
 }
@@ -252,7 +258,7 @@ interface FilterOption { key: string; label: string; count?: number; help?: stri
 
 /** One filter button with a menu of checkboxes. All boxes ticked (the default) shows everything;
  * unticking narrows it. The same control serves status, type, AI verdict and sorting. */
-function MultiFilter({ label, title, options, value, onChange, tone, clearLabel, ordered, defaults }: {
+function MultiFilter({ label, title, options, value, onChange, tone, clearLabel, noneLabel, ordered, defaults }: {
   label: string
   title?: string
   options: FilterOption[]
@@ -260,6 +266,8 @@ function MultiFilter({ label, title, options, value, onChange, tone, clearLabel,
   onChange: (next: string[]) => void
   tone: string
   clearLabel: string
+  /** When given, the menu also offers "untick all" so the filter can be built up from nothing */
+  noneLabel?: string
   /** The order the boxes were ticked matters (sorting): show it as 1, 2, 3… */
   ordered?: boolean
   /** What the boxes go back to (everything ticked, unless said otherwise) */
@@ -322,13 +330,25 @@ function MultiFilter({ label, title, options, value, onChange, tone, clearLabel,
               {o.count !== undefined && <span className="font-mono text-[10px] text-dark-500">{o.count}</span>}
             </label>
           ))}
-          {changed && (
-            <button
-              onClick={() => onChange(reset)}
-              className="w-full text-left px-3 py-1.5 text-xs text-dark-500 hover:bg-dark-900 border-t border-dark-800"
-            >
-              {clearLabel}
-            </button>
+          {(changed || noneLabel) && (
+            <div className="flex border-t border-dark-800">
+              {changed && (
+                <button
+                  onClick={() => onChange(reset)}
+                  className="flex-1 text-left px-3 py-1.5 text-xs text-dark-500 hover:bg-dark-900"
+                >
+                  {clearLabel}
+                </button>
+              )}
+              {noneLabel && value.length > 0 && (
+                <button
+                  onClick={() => onChange([])}
+                  className="flex-1 text-left px-3 py-1.5 text-xs text-dark-500 hover:bg-dark-900"
+                >
+                  {noneLabel}
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -337,7 +357,7 @@ function MultiFilter({ label, title, options, value, onChange, tone, clearLabel,
 }
 
 
-type Row = RemediationFinding & { domain: string }
+type Row = RemediationFinding & { domain: string; companyId?: number; company?: string }
 
 // The agent tags each finding with the tool that produced it ("[mine_js] JS
 // bundle exposes..."); split that off so the text reads naturally and the
@@ -425,7 +445,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     if (!silent) setLoading(true)
     setError('')
     try {
-      const { data } = await axios.get<RemediationsResponse>(`/api/companies/${company.id}/remediations`, { params: hostFilter ? { host: hostFilter } : {} })
+      const { data } = await axios.get<RemediationsResponse>(company ? `/api/companies/${company.id}/remediations` : '/api/remediations', { params: hostFilter ? { host: hostFilter } : {} })
       setData(data)
     } catch (err) {
       setError(axios.isAxiosError(err) ? err.response?.data?.detail || err.message : t('remediation.loadError'))
@@ -433,7 +453,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     setLoading(false)
   }
 
-  useEffect(() => { load() }, [company.id, hostFilter]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load() }, [company?.id, hostFilter]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     axios.get<{ leakcheck?: { configured: boolean }; ai?: { configured: boolean } }>('/api/settings')
@@ -450,7 +470,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     if (!triageRunning) return
     const timer = setInterval(() => { load(true) }, 3000)
     return () => clearInterval(timer)
-  }, [triageRunning, company.id]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [triageRunning, company?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // "Refresh" also asks for the CVE feed (CISA KEV, NVD, EPSS). It runs in the background and
   // ends by syncing the CVE findings, so follow it and reload the list when it is done.
@@ -474,7 +494,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
       load(true)
     }, 5000)
     return () => clearInterval(timer)
-  }, [feedBusy, company.id]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [feedBusy, company?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Per asset: re-read the version and the WAF of the host (queued like any scan). When it ends every CVE
   // crossing that host is recomputed, and a finding resolves itself if the version is no longer affected.
@@ -499,15 +519,20 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
   const startTriage = async () => {
     try {
       setTriageNotice('')
-      const { data: started } = await axios.post<{ started: boolean; running: boolean }>(`/api/companies/${company.id}/triage`)
-      if (!started.started && !started.running) setTriageNotice(t('remediation.triage.nothingToAnalyze'))
+      // One company, or (in the all-companies list) each one that has findings
+      const ids = company ? [company.id] : [...new Set((data?.domains ?? []).map((d) => d.company_id).filter((x): x is number => x != null))]
+      if (!company && !window.confirm(t('remediation.triage.confirmAll', { count: ids.length }))) return
+      const outs = await Promise.all(ids.map((id) =>
+        axios.post<{ started: boolean; running: boolean }>(`/api/companies/${id}/triage`).then((x) => x.data)))
+      if (!outs.some((o) => o.started || o.running)) setTriageNotice(t('remediation.triage.nothingToAnalyze'))
       await load(true)
     } catch (err) {
       alert(axios.isAxiosError(err) ? err.response?.data?.detail || err.message : t('remediation.triage.error'))
     }
   }
 
-  const [assetQuery, setAssetQuery] = useState('')
+  const [companyPick, setCompanyPick] = useState<string[] | null>(null)   // all-companies list: null = every company ticked
+  const [assetQuery, setAssetQuery] = useState(searchParams.get('cve') ?? '')   // ?cve=CVE-… (from the CVE alerts)
   const [sortBy, setSortBy] = useState<string[]>(SORT_DEFAULT)   // criteria in the order they were ticked; risk is always the last tie-break
   const rows = useMemo<Row[]>(() => {
     if (!data) return []
@@ -529,28 +554,54 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
       return 0
     }
     return data.domains
-      .flatMap((d) => d.findings.map((f) => ({ ...f, domain: d.domain })))
+      .flatMap((d) => d.findings.map((f) => ({ ...f, domain: d.domain, companyId: d.company_id, company: d.company_name })))
       .sort((a, b) => byChosen(a, b)
         || (rank[a.risk] ?? 9) - (rank[b.risk] ?? 9)
         || Number(a.status !== 'open') - Number(b.status !== 'open')
         || a.domain.localeCompare(b.domain) || a.text.localeCompare(b.text))
   }, [data, sortBy])
 
-  const aiCounts = rows.reduce<Record<string, number>>((acc, r) => {
-    acc[aiKeyOf(r)] += 1
-    return acc
-  }, { confirmed: 0, public_by_design: 0, noise: 0, none: 0 })
-  const aiTotal = aiCounts.confirmed + aiCounts.public_by_design + aiCounts.noise
   const assetNeedle = assetQuery.trim().toLowerCase()
   const assetOptions = useMemo(() => {
     const counts = new Map<string, number>()
     rows.forEach((r) => { const h = r.host ?? r.domain; counts.set(h, (counts.get(h) ?? 0) + 1) })
     return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 200).map(([h]) => h)
   }, [rows])
-  const filtered = rows.filter((r) => statusFilter.includes(r.status)
-    && (!assetNeedle || (r.host ?? r.domain).toLowerCase().includes(assetNeedle) || r.domain.toLowerCase().includes(assetNeedle))
-    && categoryFilter.includes(r.category)
-    && aiFilter.includes(aiKeyOf(r)))
+  // Every filter as a test on one row. The boxes of a filter count the rows that pass all the
+  // OTHER filters (a funnel): pick a company and the statuses, types and verdicts show that
+  // company's numbers, while the boxes of the company filter itself keep showing every company.
+  const passes = {
+    status: (r: Row) => statusFilter.includes(r.status),
+    company: (r: Row) => company != null || companyPick === null || companyPick.includes(String(r.companyId)),
+    asset: (r: Row) => !assetNeedle || (r.host ?? r.domain).toLowerCase().includes(assetNeedle)
+      || r.domain.toLowerCase().includes(assetNeedle) || r.text.toLowerCase().includes(assetNeedle),
+    category: (r: Row) => categoryFilter.includes(r.category),
+    ai: (r: Row) => aiFilter.includes(aiKeyOf(r)),
+  }
+  type Facet = keyof typeof passes
+  const facets = Object.keys(passes) as Facet[]
+  const without = (skip?: Facet): Row[] => rows.filter((r) => facets.every((k) => k === skip || passes[k](r)))
+  const countBy = (skip: Facet, keyOf: (r: Row) => string, init: string[] = []): Record<string, number> =>
+    without(skip).reduce<Record<string, number>>((acc, r) => { const k = keyOf(r); acc[k] = (acc[k] ?? 0) + 1; return acc },
+      Object.fromEntries(init.map((k) => [k, 0])))
+  const statusCounts = countBy('status', (r) => r.status, STATUS_KEYS)
+  const categoryCounts = countBy('category', (r) => r.category, CATEGORY_KEYS)
+  const aiCounts = countBy('ai', aiKeyOf, AI_KEYS)
+  const companyCounts = countBy('company', (r) => String(r.companyId))
+  const aiAny = rows.some((r) => aiKeyOf(r) !== 'none')
+  const companyOptions: FilterOption[] = useMemo(() => {
+    const names = new Map<string, string>()
+    rows.forEach((r) => { if (r.companyId != null) names.set(String(r.companyId), r.company ?? '') })
+    return [...names.entries()].sort((a, b) => a[1].localeCompare(b[1])).map(([k, name]) => ({ key: k, label: name }))
+  }, [rows]).map((o) => ({ ...o, count: companyCounts[o.key] ?? 0 }))
+  const companyTicked = companyPick ?? companyOptions.map((o) => o.key)
+  const filtered = without()
+  // Open findings by risk (the chips in the header): the server's totals, until a filter other
+  // than the status narrows the list; then the same funnel as the boxes.
+  const narrowed = without('status').length !== rows.length
+  const openByRisk = (r: string): number => narrowed
+    ? without('status').filter((x) => x.status === 'open' && x.risk === r).length
+    : (data?.totals.by_risk[r] ?? 0)
 
   // Accepts every AI-suggested dismissal at once, keeping the AI's reason as
   // the note so the decision stays explainable.
@@ -566,10 +617,6 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     await load(true)
     setBusy(null)
   }
-  const categoryCounts = rows.reduce<Record<string, number>>((acc, r) => {
-    if (statusFilter.includes(r.status)) acc[r.category] = (acc[r.category] ?? 0) + 1
-    return acc
-  }, {})
   const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
 
   useEffect(() => {
@@ -578,7 +625,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     if (index < 0) return
     focusedRef.current = focusId
     // Clear every filter so the finding is in the list, then land on its page.
-    setStatusFilter(STATUS_KEYS); setCategoryFilter(CATEGORY_KEYS); setAiFilter(AI_KEYS); setAssetQuery('')
+    setStatusFilter(STATUS_KEYS); setCategoryFilter(CATEGORY_KEYS); setAiFilter(AI_KEYS); setAssetQuery(''); setCompanyPick(null)
     setPage(Math.floor(index / PAGE_SIZE) + 1)
     setExpanded(focusId)
     window.setTimeout(() => document.getElementById(`finding-${focusId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 150)
@@ -625,7 +672,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
   const statusOptions: FilterOption[] = STATUS_KEYS.map((k) => ({
     key: k,
     label: t(`remediation.status.${k}`),
-    count: data ? ((data.totals as unknown as Record<string, number>)[k] ?? 0) : undefined,
+    count: statusCounts[k] ?? 0,
   }))
   const categoryOptions: FilterOption[] = CATEGORY_KEYS.map((k) => ({
     key: k,
@@ -652,11 +699,12 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     }
     const ai = (r: RemediationFinding) => (r.triage ? t(`remediation.triage.verdict.${r.triage.verdict}`) : '')
     downloadCsv(
-      `${t('remediation.csv.file')}-${company.name}-${day}.csv`.replace(/[^\w.-]+/g, '_'),
-      ['domain', 'host', 'risk', 'category', 'status', 'module', 'finding', 'cve', 'technology', 'version', 'alive', 'waf', 'cvss', 'kev', 'kevSince', 'epss',
+      `${t('remediation.csv.file')}-${company?.name ?? t('remediation.allCompanies')}-${day}.csv`.replace(/[^\w.-]+/g, '_'),
+      [...(company ? [] : ['company']), 'domain', 'host', 'risk', 'category', 'status', 'module', 'finding', 'cve', 'technology', 'version', 'alive', 'waf', 'cvss', 'kev', 'kevSince', 'epss',
         'ai', 'aiReason', 'notes', 'firstSeen', 'lastSeen', 'fixedAt']
         .map((k) => t(`remediation.csv.${k}`)),
       filtered.map((r) => [
+        ...(company ? [] : [r.company ?? '']),
         r.domain, r.host ?? '', r.risk, t(`remediation.category.${r.category}`, { defaultValue: r.category }),
         t(`remediation.status.${r.status}`), r.module, r.text, ...cveCols(r),
         ai(r), r.triage?.reason ?? '', r.notes,
@@ -677,7 +725,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
         <div className="flex-1 min-w-[200px]">
           <h2 className="text-xl font-semibold tracking-tight text-dark-100 flex items-center gap-2">
             <ClipboardCheck className="w-5 h-5 text-cyber-600" />
-            {t('remediation.title', { name: company.name })}
+            {company ? t('remediation.title', { name: company.name }) : t('remediation.titleAll')}
           </h2>
           {hostFilter && (
             <button
@@ -703,7 +751,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
             {(['critical', 'high', 'medium', 'low', 'info'] as const).map((r) => (
               <span key={r} className="inline-flex items-center gap-1.5 text-xs" title={t('remediation.openByRisk')}>
                 <RiskBadge risk={r} />
-                <span className="font-mono font-semibold text-dark-200">{data.totals.by_risk[r] ?? 0}</span>
+                <span className="font-mono font-semibold text-dark-200">{openByRisk(r)}</span>
               </span>
             ))}
           </div>
@@ -763,6 +811,17 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
             {assetOptions.map((h) => <option key={h} value={h} />)}
           </datalist>
         </div>
+        {!company && companyOptions.length > 1 && (
+          <MultiFilter
+            label={t('remediation.filterCompany')}
+            options={companyOptions}
+            value={companyTicked}
+            onChange={(v) => { setCompanyPick(v.length === companyOptions.length ? null : v); setPage(1) }}
+            tone="bg-cyber-50 border-cyber-400 text-cyber-700"
+            clearLabel={t('remediation.filterClear')}
+            noneLabel={t('remediation.filterNone')}
+          />
+        )}
         <MultiFilter
           label={t('remediation.filterStatus')}
           options={statusOptions}
@@ -779,7 +838,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
           tone="bg-violet-50 border-violet-400 text-violet-700"
           clearLabel={t('remediation.filterClear')}
         />
-        {aiTotal > 0 && (
+        {aiAny && (
           <div className="flex items-center gap-1.5">
             <MultiFilter
               label={t('remediation.triage.filter')}
@@ -833,7 +892,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
       </div>
 
       {loading && !data && (
-        <div className="card text-center text-dark-500 py-12 text-sm animate-pulse">{t('common.loading')}</div>
+        <div className="card"><SkeletonTable rows={10} cols={5} /></div>
       )}
 
       {data && filtered.length === 0 && !loading && (
@@ -997,6 +1056,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                         {row.host && row.host !== row.domain ? (
                           <span title={t('remediation.hostVsDomain', { domain: row.domain })}>{row.host}</span>
                         ) : row.domain}
+                        {!company && row.company && <div className="text-[10px] text-dark-500 font-sans">{row.company}</div>}
                       </td>
                       <td className="px-3 py-2">
                         <div className="flex flex-wrap gap-1">

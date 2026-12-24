@@ -26,7 +26,6 @@ import {
   X,
   type LucideIcon,
   ShieldAlert,
-  Skull,
 } from 'lucide-react'
 
 const errorMessage = (err: unknown, fallback: string) =>
@@ -268,6 +267,23 @@ export default function SettingsView() {
     } catch (err) {
       setSettings(prev)
       setError(errorMessage(err, t('settings.fanoutError')))
+    }
+  }
+
+  const saveCoverage = async (patch: Partial<Pick<AppSettings,
+    'coverage_auto_enabled' | 'coverage_window_start' | 'coverage_window_end' | 'coverage_timezone'
+    | 'coverage_daily_cap' | 'coverage_batch' | 'coverage_stale_days' | 'coverage_include_ips'
+    | 'coverage_recheck_down_days' | 'coverage_company_cap'>>) => {
+    if (!settings) return
+    const prev = settings
+    setSettings({ ...settings, ...patch } as AppSettings)
+    try {
+      const { data } = await axios.put<AppSettings>('/api/settings', patch)
+      setSettings(data)
+      setError('')
+    } catch (err) {
+      setSettings(prev)
+      setError(errorMessage(err, t('settings.coverageError')))
     }
   }
 
@@ -696,6 +712,69 @@ export default function SettingsView() {
             </div>
           </SectionCard>
 
+          {/* Automatic coverage scan: host scans for what never had one, in the maintenance window */}
+          <SectionCard title={t('settings.coverageTitle')} icon={<Radar />}>
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <Switch
+                  checked={settings.coverage_auto_enabled ?? false}
+                  onChange={(next) => saveCoverage({ coverage_auto_enabled: next })}
+                />
+                <span className="text-sm text-dark-200">{t('settings.coverageToggle')}</span>
+              </div>
+              <p className="text-xs text-dark-500 leading-relaxed">{t('settings.coverageDesc')}</p>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="text-sm text-dark-500" htmlFor="coverage-start">{t('settings.coverageWindow')}</label>
+                <input
+                  id="coverage-start" type="time" defaultValue={settings.coverage_window_start ?? '22:00'}
+                  onBlur={(e) => { if (e.target.value) saveCoverage({ coverage_window_start: e.target.value }) }}
+                  className="bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-100 font-mono focus:outline-none focus:border-cyber-500"
+                />
+                <span className="text-sm text-dark-500">{t('settings.coverageTo')}</span>
+                <input
+                  id="coverage-end" type="time" defaultValue={settings.coverage_window_end ?? '06:00'}
+                  onBlur={(e) => { if (e.target.value) saveCoverage({ coverage_window_end: e.target.value }) }}
+                  className="bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-100 font-mono focus:outline-none focus:border-cyber-500"
+                />
+                <input
+                  id="coverage-tz" type="text" spellCheck={false} defaultValue={settings.coverage_timezone ?? 'UTC'}
+                  onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== settings.coverage_timezone) saveCoverage({ coverage_timezone: v }) }}
+                  title={t('settings.coverageTimezoneHint')}
+                  className="w-48 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-100 font-mono focus:outline-none focus:border-cyber-500"
+                />
+                <span className="text-xs text-dark-500">{t('settings.coverageWindowHint')}</span>
+              </div>
+              {([
+                ['coverage_daily_cap', 1, 5000, 150, 'coverageDailyCap'],
+                ['coverage_batch', 1, 30, 3, 'coverageBatch'],
+                ['coverage_stale_days', 1, 365, 30, 'coverageStaleDays'],
+                ['coverage_recheck_down_days', 1, 90, 7, 'coverageRecheckDown'],
+                ['coverage_company_cap', 0, 5000, 0, 'coverageCompanyCap'],
+              ] as const).map(([key, min, max, fallback, label]) => (
+                <div key={key} className="flex flex-wrap items-center gap-3">
+                  <label className="text-sm text-dark-500" htmlFor={`cov-${key}`}>{t(`settings.${label}`)}</label>
+                  <input
+                    id={`cov-${key}`} type="number" min={min} max={max} defaultValue={settings[key] ?? fallback}
+                    onBlur={(e) => {
+                      const n = Math.round(Number(e.target.value))
+                      if (Number.isFinite(n) && n >= min && n <= max) saveCoverage({ [key]: n })
+                    }}
+                    className="w-24 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-100 font-mono focus:outline-none focus:border-cyber-500 focus:ring-2 focus:ring-cyber-500/20"
+                  />
+                  <span className="text-xs text-dark-500">{t(`settings.${label}Hint`)}</span>
+                </div>
+              ))}
+              <div className="flex flex-wrap items-center gap-3">
+                <Switch
+                  checked={settings.coverage_include_ips ?? false}
+                  onChange={(next) => saveCoverage({ coverage_include_ips: next })}
+                />
+                <span className="text-sm text-dark-200">{t('settings.coverageIps')}</span>
+              </div>
+              <p className="text-xs text-dark-500 leading-relaxed">{t('settings.coverageIpsDesc')}</p>
+            </div>
+          </SectionCard>
+
           {/* Scanner identity: the User-Agent sent to scanned targets */}
           <SectionCard title={t('settings.userAgentTitle')} icon={<Fingerprint />}>
             <p className="text-xs text-dark-500 leading-relaxed mb-3">{t('settings.userAgentDesc')}</p>
@@ -901,51 +980,46 @@ export default function SettingsView() {
                     )
                   })}
                 </div>
-                <p className="text-xs text-dark-500 mt-4 leading-relaxed border-t border-dark-800 pt-3">
-                  {t('settings.breachIntelxNote', {
-                    state: (settings.intelx_enabled ?? true) ? t('settings.breachOn') : t('settings.breachOff'),
-                  })}
-                </p>
+                {/* IntelX has its own switch: it also completes the inventory and powers "View credentials", which do not depend on the module */}
+                <div className="mt-4 border-t border-dark-800 pt-3">
+                  <h4 className="text-sm font-medium text-dark-100 mb-1.5">{t('settings.intelxTitle')}</h4>
+                  <p className="text-xs text-dark-500 mb-4 leading-relaxed">{t('settings.intelxDesc')}</p>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Switch checked={settings.intelx_enabled ?? true} onChange={(v) => saveIntelx({ intelx_enabled: v })} />
+                    <span className="text-sm text-dark-200">{t('settings.intelxToggle')}</span>
+                    <StatusChip
+                      ok={!!settings.intelx?.configured}
+                      okLabel={t('settings.configured')}
+                      badLabel={t('settings.notConfigured')}
+                    />
+                    {!settings.intelx?.configured && (
+                      <span className="text-xs text-dark-500">{t('settings.intelxSetKey')}</span>
+                    )}
+                  </div>
+                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                    <label className="text-sm text-dark-500" htmlFor="intelx-max-emails">
+                      {t('settings.intelxMax')}
+                    </label>
+                    <input
+                      id="intelx-max-emails"
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={settings.intelx_max_emails ?? 20}
+                      disabled={!(settings.intelx_enabled ?? true)}
+                      onChange={(e) => setSettings({ ...settings, intelx_max_emails: Number(e.target.value) })}
+                      onBlur={(e) => {
+                        const n = Math.min(100, Math.max(1, Math.round(Number(e.target.value) || 20)))
+                        saveIntelx({ intelx_max_emails: n })
+                      }}
+                      className="w-24 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-200 focus:outline-none focus:border-cyber-500 transition-colors duration-150 disabled:opacity-50"
+                    />
+                  </div>
+                  <p className="text-xs text-dark-500 mt-1 leading-relaxed">{t('settings.intelxMaxHint')}</p>
+                </div>
               </SectionCard>
             )
           })()}
-
-          {/* Leaked emails (IntelX) in the domain breach report */}
-          <SectionCard title={t('settings.intelxTitle')} icon={<Skull />}>
-            <p className="text-xs text-dark-500 mb-4 leading-relaxed">{t('settings.intelxDesc')}</p>
-            <div className="flex flex-wrap items-center gap-3">
-              <Switch checked={settings.intelx_enabled ?? true} onChange={(v) => saveIntelx({ intelx_enabled: v })} />
-              <span className="text-sm text-dark-200">{t('settings.intelxToggle')}</span>
-              <StatusChip
-                ok={!!settings.intelx?.configured}
-                okLabel={t('settings.configured')}
-                badLabel={t('settings.notConfigured')}
-              />
-              {!settings.intelx?.configured && (
-                <span className="text-xs text-dark-500">{t('settings.intelxSetKey')}</span>
-              )}
-            </div>
-            <div className="mt-4 flex flex-wrap items-center gap-3">
-              <label className="text-sm text-dark-500" htmlFor="intelx-max-emails">
-                {t('settings.intelxMax')}
-              </label>
-              <input
-                id="intelx-max-emails"
-                type="number"
-                min={1}
-                max={100}
-                value={settings.intelx_max_emails ?? 20}
-                disabled={!(settings.intelx_enabled ?? true)}
-                onChange={(e) => setSettings({ ...settings, intelx_max_emails: Number(e.target.value) })}
-                onBlur={(e) => {
-                  const n = Math.min(100, Math.max(1, Math.round(Number(e.target.value) || 20)))
-                  saveIntelx({ intelx_max_emails: n })
-                }}
-                className="w-24 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-200 focus:outline-none focus:border-cyber-500 transition-colors duration-150 disabled:opacity-50"
-              />
-            </div>
-            <p className="text-xs text-dark-500 mt-1 leading-relaxed">{t('settings.intelxMaxHint')}</p>
-          </SectionCard>
 
           {/* Audit log retention */}
           <SectionCard title={t('settings.auditTitle')} icon={<ScrollText />}>
