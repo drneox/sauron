@@ -31,7 +31,7 @@ import {
 import { HostTable, HostFilter, TaggedHost, ScanFilter } from './hostTable'
 import { NewVulnStrip, VulnAlertFocus, VulnAlertPanel, hostsFor, hostsOf, useNewVulns, useVulnAlerts } from './VulnAlerts'
 import DashSection, { SectionBadge } from './DashSection'
-import ReportsSection from './ReportsSection'
+import ReportMenu from './ReportMenu'
 import DashNav, { NavItem } from './DashNav'
 import { DashboardSkeleton, LinkifyText, RiskBadge, SkeletonTable, SkeletonTiles } from './ui'
 import AddAppModal from './AddAppModal'
@@ -1076,7 +1076,6 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
     { id: 'rating', tone: 'amber', label: t('dashboard.nav.rating') },
     { id: 'overview', tone: 'blue', label: t('dashboard.nav.overview') },
     { id: 'detail', tone: 'neutral', label: t('dashboard.nav.detail') },
-    { id: 'reports', tone: 'blue', label: t('dashboard.nav.reports') },
     ...(activeCompany ? [{ id: 'compliance', tone: 'green' as const, label: t('dashboard.nav.compliance') }] : []),
   ]
 
@@ -1116,10 +1115,11 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
             {t('dashboard.report')}
           </button>
         )}
-        {activeCompany && onOpenRemediation && (
-          <button onClick={() => onOpenRemediation(activeCompany)} className="btn-secondary">
+        {onOpenRemediation && (
+          <button onClick={() => (activeCompany ? onOpenRemediation(activeCompany) : navigate('/remediations'))} className="btn-secondary"
+                  title={activeCompany ? undefined : t('dashboard.remediationAllTitle')}>
             <ClipboardCheck className="w-3.5 h-3.5" />
-            {t('dashboard.remediation')}
+            {activeCompany ? t('dashboard.remediation') : t('dashboard.remediationAll')}
           </button>
         )}
         <ExportMenu company={activeCompany} />
@@ -1459,6 +1459,9 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                     <option value="stale">{t('hosts.scanFilter.stale', { days: 30 })}</option>
                   </select>
                 )}
+                {category !== 'companies' && category !== 'domains' && (
+                  <ReportMenu category={category} companyId={selectedCompany?.id ?? null} companyName={selectedCompany?.name ?? null} />
+                )}
                 {!readOnly && MODULE_RESCAN[category] && (
                   <button
                     onClick={() => rescanModule(MODULE_RESCAN[category]!)}
@@ -1527,10 +1530,6 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
             </div>
           )}
           </section>
-
-          <DashSection id="reports" title={t('dashboard.section.reports')} defaultOpen={false}>
-            <ReportsSection companyId={selectedCompany?.id ?? null} companyName={selectedCompany?.name ?? null} />
-          </DashSection>
 
           {/* Compliance coverage — only in single-company context */}
           {activeCompany && (

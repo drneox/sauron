@@ -14,6 +14,7 @@ Validation strategy per HTTP status:
 import hashlib
 import httpx
 import asyncio
+import json
 import logging
 import re
 from typing import Any
@@ -77,6 +78,26 @@ _LOGIN_SIGNALS: list[bytes] = [
     b"actuator", b"Spring Boot",
 ]
 
+# What only a real login / admin tool shows. A page made of nothing but the loose
+# words above ("login", "dashboard", "admin panel") is not enough once it is big:
+# a single-page app shell carries them in its bundle and renders the form later.
+_STRONG_SIGNALS: list[bytes] = [
+    b'type="password"', b"type='password'", b"type=password",
+    b'name="password"', b"name='password'",
+    b"phpmyadmin", b"grafana", b"kibana", b"jenkins", b"portainer",
+    b"swagger-ui", b"graphiql", b"spring boot", b"wp-login",
+]
+# Above this many bytes a 200 must show a strong signal to count as a panel
+BIG_PAGE = 20_000
+# Actuator endpoints that hand over data or control, not just a liveness answer
+_ACTUATOR_SENSITIVE = frozenset({
+    "env", "heapdump", "beans", "configprops", "mappings", "threaddump", "loggers",
+    "httptrace", "httpexchanges", "jolokia", "shutdown", "caches", "scheduledtasks",
+    "conditions", "sessions", "auditevents", "metrics", "prometheus", "logfile", "flyway", "liquibase",
+})
+# Same status and near-identical size on this many paths = one rule of the host
+UNIFORM_CLUSTER = 3
+
 _LOGIN_REDIRECT_RE = re.compile(
     r"/(login|signin|sign-in|auth|admin|wp-admin|wp-login|dashboard|portal|console)",
     re.IGNORECASE,
@@ -124,6 +145,54 @@ def drop_catch_all(found: list[dict]) -> tuple[list[dict], int]:
 def _has_login_signal(body: bytes) -> bool:
     body_lower = body.lower()
     return any(sig.lower() in body_lower for sig in _LOGIN_SIGNALS)
+
+
+def _has_strong_signal(body: bytes) -> bool:
+    low = body.lower()
+    return any(sig in low for sig in _STRONG_SIGNALS)
+
+
+def _title_of(body: bytes) -> str:
+    m = re.search(rb"<title[^>]*>(.*?)</title>", body[:20000], re.IGNORECASE | re.DOTALL)
+    return " ".join(m.group(1).decode("utf-8", "replace").split())[:60] if m else ""
+
+
+def _snippet(body: bytes) -> str:
+    """What a reader (or the AI triage) needs to tell a real login from a shell: the
+    title, whether there is a password field and a form, and a bit of visible text.
+    Kept short: the finding stores at most 200 characters of it."""
+    low = body.lower()
+    password = b"type=\"password\"" in low or b"type='password'" in low or b"type=password" in low
+    text = re.sub(rb"<(script|style)[^>]*>.*?</\1>", b" ", body[:60000], flags=re.IGNORECASE | re.DOTALL)
+    text = " ".join(re.sub(rb"<[^>]+>", b" ", text).decode("utf-8", "replace").split())
+    return f"title={_title_of(body)!r}; password_field={password}; forms={low.count(b'<form')}; text={text[:70]}"
+
+
+def actuator_exposure(body: bytes) -> str | None:
+    """"sensitive" when the actuator index lists endpoints that hand over data or
+    control, "limited" when it only offers health/info, None when it is not the index."""
+    try:
+        links = json.loads(body.decode("utf-8", "replace")).get("_links")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(links, dict):
+        return None
+    return "sensitive" if _ACTUATOR_SENSITIVE & {str(k).lower() for k in links} else "limited"
+
+
+def demote_uniform(found: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Paths that all answer 401 with near-identical bodies are one rule of the host
+    (everything sits behind a login or a VPN), not that many admin panels. Returns
+    (kept, demoted); the demoted ones become informational notes."""
+    asking = [f for f in found if f.get("status") == 401]
+    doomed: set[int] = set()
+    for f in asking:
+        group = [g for g in asking if _near(f["size"], g["size"])]
+        if len(group) >= UNIFORM_CLUSTER:
+            doomed.update(id(g) for g in group)
+    kept = [f for f in found if id(f) not in doomed]
+    demoted = [{**f, "severity": "info", "restricted": True, "uniform": True} for f in found if id(f) in doomed]
+    return kept, demoted
 
 
 def _redirect_looks_real(location: str, base_url: str) -> bool:
@@ -258,9 +327,17 @@ async def _probe(client: httpx.AsyncClient, base_url: str, path: str, baseline: 
             return None
         if not _has_login_signal(body):
             return None
-        return {"path": path, "url": url, "status": status,
+        # A big page with only loose words is an app shell, not a login
+        if len(body) > BIG_PAGE and not _has_strong_signal(body):
+            return None
+        item = {"path": path, "url": url, "status": status,
                 "severity": _severity(path, status), "content_type": ct,
-                "size": len(body), "redirect_to": None}
+                "size": len(body), "redirect_to": None, "snippet": _snippet(body)}
+        if "/actuator" in path.lower():
+            kind = actuator_exposure(body)
+            if kind == "limited":    # health / info only: reachable, but nothing to take
+                item.update(severity="info", restricted=True, limited=True)
+        return item
 
     return None
 
@@ -293,6 +370,10 @@ async def _run_async(base_url: str) -> tuple[list[dict], list[dict]]:
     deduped.sort(key=lambda x: {"critical": 0, "high": 1, "medium": 2, "info": 3}.get(x["severity"], 99))
     found      = [i for i in deduped if not i.get("restricted")]
     restricted = [i for i in deduped if i.get("restricted")]
+    found, demoted = demote_uniform(found)
+    restricted = restricted + demoted
+    if demoted:
+        logger.info(f"[admin] {base_url}: {len(demoted)} paths answer 401 alike (host-wide protection)")
     found, dropped = drop_catch_all(found)
     if dropped:
         logger.info(f"[admin] {base_url}: dropped {dropped} near-identical 200 responses (catch-all)")
@@ -335,8 +416,13 @@ def run(domain: str) -> dict[str, Any]:
     if medium:
         risk = risk if risk in ("critical", "high") else "medium"
         findings.append(f"{len(medium)} path(s) redirecting to auth/admin endpoints")
+    limited = [f for f in restricted if f.get("limited")]
+    restricted = [f for f in restricted if not f.get("limited")]
     if restricted:
         findings.append(f"{len(restricted)} path(s) blocked or redirected to login (protected, not exposed): " + ", ".join(f["path"] for f in restricted[:5]))
+    if limited:
+        # Reachable but it only offers health/info: worth knowing, low impact
+        findings.append(f"[LOW] {len(limited)} actuator endpoint(s) reachable, limited to health/info: " + ", ".join(f["path"] for f in limited[:5]))
 
     return {
         "status":           "ok",

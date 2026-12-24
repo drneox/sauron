@@ -31,6 +31,7 @@ const en = {
     agentScan: 'Agent Scan',
     agentScanDesc: 'AI investigates the results',
     dashboard: 'Dashboard',
+    remediation: 'Remediation',
     companies: 'Companies',
     history: 'History',
     historyDesc: 'All past and running scans',
@@ -421,7 +422,6 @@ const en = {
     breachNoKey: 'No key needed',
     breachOn: 'on',
     breachOff: 'off',
-    breachIntelxNote: 'IntelX (currently {{state}}) is managed in its own card because it also completes the inventory with hosts named by leaks and powers “View credentials”, which do not depend on this module.',
     breachSrc: {
       hibp: { name: 'Have I Been Pwned', desc: 'Public breaches that include the domain. Receives: the domain. Needs HIBP_API_KEY.' },
       hunter: { name: 'Hunter.io', desc: 'Emails publicly associated with the domain. Receives: the domain. Needs HUNTER_API_KEY (25 searches/month on the free plan).' },
@@ -676,6 +676,8 @@ const en = {
     live: 'Live — scan in progress, inventory updates every 10s',
     report: 'Report',
     remediation: 'Remediation',
+    remediationAll: 'Remediation (all)',
+    remediationAllTitle: 'The findings of every company in one list',
     compare: 'Compare',
     exportAllCsv: 'Export all (CSV)',
     exportMenu: 'Export all',
@@ -950,9 +952,9 @@ const en = {
     },
   },
   categoryHelp: {
-    vulnerability: 'A confirmed or directly exploitable problem (valid secret, public bucket, exposed .env, known-exploited CVE). Counts in full toward the score.',
-    misconfiguration: 'A hardening gap in something that is set up wrong (missing security headers, weak TLS, no SPF/DMARC, a risky service exposed such as an open database or remote-access port). Counts 60% toward the score.',
-    exposure: 'Notable attack surface that is not a flaw by itself (admin panel or API docs reachable, no WAF/CDN, emails found). Counts 25% toward the score.',
+    vulnerability: 'A known flaw in software, identified by a CVE or a known template (an outdated library, an actively exploited CVE). Counts in full toward the score.',
+    misconfiguration: 'A hardening gap: something set up wrong or a control that is missing (security headers, weak TLS, no SPF/DMARC, a risky open service, no WAF/CDN fingerprint). Counts 60% toward the score.',
+    exposure: 'Data or surface that is reachable and should not be, without being a software flaw (exposed .env or .git, leaked secrets, public bucket, admin panel, API docs). Weighs by its severity: 25% when low or medium, up to 100% when critical.',
     info: 'Neutral inventory or context (subdomains, technologies, the plain list of open ports, WAF detected). Never affects the score. Only risky open ports are scored, as misconfigurations.',
   },
   nodeMap: {
@@ -1017,6 +1019,9 @@ const en = {
   reports: {
     scopeOne: 'Reports for {{name}}: one per asset type. Look at the rows here or download them all as CSV.',
     scopeAll: 'Reports for all companies: one per asset type. Pick a company on the dashboard to narrow them.',
+    menu: 'Report', menuTitle: 'Download this list or any other asset report',
+    scopeShortOne: 'Scope: {{name}}', scopeShortAll: 'Scope: all companies',
+    thisList: '{{kind}} — this list (CSV)',
     pdf: 'Company PDF', pdfTitle: 'The full report of this company, with its CVE section',
     kind: { hosts: 'Hosts', ips: 'IPs', technologies: 'Technologies', ports: 'Open ports', endpoints: 'Endpoints',
             admin_panels: 'Admin panels', exposed_files: 'Exposed files', apps: 'Mobile apps', cves: 'CVE' },
@@ -1048,7 +1053,7 @@ const en = {
     category: {
       vulnerability: 'Vulnerabilities',
       misconfiguration: 'Misconfigurations',
-      exposure: 'Exposure',
+      exposure: 'Data/asset exposure',
       info: 'Info',
     },
   },
@@ -1056,6 +1061,9 @@ const en = {
     hostFilter: 'Host: {{host}}',
     hostFilterClear: 'Show all hosts',
     title: 'Remediation — {{name}}',
+    titleAll: 'Remediation — all companies',
+    allCompanies: 'all-companies',
+    filterCompany: 'Company',
     counts: 'Open {{open}} · Accepted {{accepted}} · Auto-fixed this week {{fixed}}',
     openByRisk: 'Open findings by severity',
     loadError: 'Could not load remediations',
@@ -1065,6 +1073,7 @@ const en = {
     filterStatus: 'Status',
     filterType: 'Type',
     filterClear: 'Select all',
+    filterNone: 'Clear all',
     assetSearch: 'Search asset or CVE…',
     assetSearchTitle: 'Only the findings whose asset (host or domain) or text (a CVE id, for instance) contains this; it combines with the other filters',
     alive: {
@@ -1091,6 +1100,7 @@ const en = {
     exportCsvTitle: 'Download the findings left by the current filters (all pages) as a CSV file',
     csv: {
       file: 'remediation',
+      company: 'Company',
       domain: 'Domain', host: 'Host', risk: 'Risk', category: 'Type', status: 'Status', module: 'Module',
       finding: 'Finding', cve: 'CVE', technology: 'Technology', version: 'Version', alive: 'Host status', waf: 'WAF', cvss: 'CVSS',
       kev: 'Exploited (KEV)', kevSince: 'In KEV since', epss: 'EPSS', ai: 'AI verdict', aiReason: 'AI reason', notes: 'Notes',
@@ -1116,7 +1126,7 @@ const en = {
     category: {
       vulnerability: 'vulnerability',
       misconfiguration: 'misconfiguration',
-      exposure: 'exposure',
+      exposure: 'data/asset exposure',
       info: 'info',
     },
     col: {
@@ -1149,6 +1159,7 @@ const en = {
       none: 'Not analyzed by the AI',
       nothingToAnalyze: 'Nothing to analyze: every open path finding of the company was already reviewed (the rest are summary notes with no response to judge). The analysis covers the whole company, not just the host filter.',
       acceptAll: 'Mark the {{count}} suggestions as false positive',
+      confirmAll: 'Analyze the findings of {{count}} companies with the AI? Short redacted snippets are sent to the provider.',
       confirmAcceptAll: 'Mark {{count}} findings as false positive, keeping the AI reason as the note?\n\nThey leave the open backlog, the reports and the PDF; the score does not change.',
       acceptAllPartial: '{{failed}} finding(s) could not be updated.',
       suggestionOnly: 'suggestion only',
@@ -1779,6 +1790,7 @@ const es: typeof en = {
     agentScan: 'Escaneo con agente',
     agentScanDesc: 'La IA investiga los resultados',
     dashboard: 'Panel',
+    remediation: 'Remediación',
     companies: 'Empresas',
     history: 'Historial',
     historyDesc: 'Todos los escaneos pasados y en curso',
@@ -2169,7 +2181,6 @@ const es: typeof en = {
     breachNoKey: 'No requiere clave',
     breachOn: 'encendido',
     breachOff: 'apagado',
-    breachIntelxNote: 'IntelX (ahora {{state}}) se gestiona en su propia tarjeta porque además completa el inventario con los hosts que nombran las filtraciones y habilita «Ver credenciales», que no dependen de este módulo.',
     breachSrc: {
       hibp: { name: 'Have I Been Pwned', desc: 'Brechas públicas que incluyen el dominio. Recibe: el dominio. Requiere HIBP_API_KEY.' },
       hunter: { name: 'Hunter.io', desc: 'Correos asociados públicamente al dominio. Recibe: el dominio. Requiere HUNTER_API_KEY (25 búsquedas al mes en el plan gratuito).' },
@@ -2424,6 +2435,8 @@ const es: typeof en = {
     live: 'En vivo — escaneo en curso, el inventario se actualiza cada 10s',
     report: 'Informe',
     remediation: 'Remediación',
+    remediationAll: 'Remediación (todas)',
+    remediationAllTitle: 'Los hallazgos de todas las empresas en una sola lista',
     compare: 'Comparar',
     exportAllCsv: 'Exportar todo (CSV)',
     exportMenu: 'Exportar todo',
@@ -2698,9 +2711,9 @@ const es: typeof en = {
     },
   },
   categoryHelp: {
-    vulnerability: 'Un problema confirmado o directamente explotable (secreto válido, bucket público, .env expuesto, CVE explotado activamente). Cuenta completo en el puntaje.',
-    misconfiguration: 'Una brecha de endurecimiento en algo mal configurado (cabeceras de seguridad ausentes, TLS débil, sin SPF/DMARC, un servicio riesgoso expuesto como una base de datos o un acceso remoto abiertos). Cuenta 60 % en el puntaje.',
-    exposure: 'Superficie de ataque destacable que no es un fallo por sí sola (panel de administración o documentación de API accesibles, sin WAF/CDN, correos encontrados). Cuenta 25 % en el puntaje.',
+    vulnerability: 'Un fallo conocido del software, identificado por un CVE o una plantilla conocida (una librería desactualizada, un CVE explotado activamente). Cuenta completo en el puntaje.',
+    misconfiguration: 'Una brecha de endurecimiento: algo mal configurado o un control que falta (cabeceras de seguridad, TLS débil, sin SPF/DMARC, un servicio riesgoso abierto, sin huella de WAF/CDN). Cuenta 60 % en el puntaje.',
+    exposure: 'Datos o superficie alcanzables que no deberían serlo, sin ser un fallo del software (.env o .git expuestos, secretos filtrados, bucket público, panel de administración, documentación de API). Pesa según su severidad: 25 % si es baja o media, hasta 100 % si es crítica.',
     info: 'Inventario o contexto neutro (subdominios, tecnologías, la simple lista de puertos abiertos, WAF detectado). Nunca afecta el puntaje. Solo los puertos abiertos riesgosos puntúan, como malas configuraciones.',
   },
   nodeMap: {
@@ -2765,6 +2778,9 @@ const es: typeof en = {
   reports: {
     scopeOne: 'Reportes de {{name}}: uno por tipo de activo. Mira las filas aquí o descárgalas todas en CSV.',
     scopeAll: 'Reportes de todas las empresas: uno por tipo de activo. Elige una empresa en el panel para acotarlos.',
+    menu: 'Reporte', menuTitle: 'Descarga este listado o el reporte de cualquier otro tipo de activo',
+    scopeShortOne: 'Alcance: {{name}}', scopeShortAll: 'Alcance: todas las empresas',
+    thisList: '{{kind}} — este listado (CSV)',
     pdf: 'PDF de la empresa', pdfTitle: 'El reporte completo de esta empresa, con su sección de CVE',
     kind: { hosts: 'Hosts', ips: 'IPs', technologies: 'Tecnologías', ports: 'Puertos abiertos', endpoints: 'Endpoints',
             admin_panels: 'Paneles de administración', exposed_files: 'Archivos expuestos', apps: 'Apps móviles', cves: 'CVE' },
@@ -2796,7 +2812,7 @@ const es: typeof en = {
     category: {
       vulnerability: 'Vulnerabilidades',
       misconfiguration: 'Misconfiguraciones',
-      exposure: 'Exposición',
+      exposure: 'Exposición de datos/activos',
       info: 'Info',
     },
   },
@@ -2804,6 +2820,9 @@ const es: typeof en = {
     hostFilter: 'Host: {{host}}',
     hostFilterClear: 'Mostrar todos los hosts',
     title: 'Remediación — {{name}}',
+    titleAll: 'Remediación — todas las empresas',
+    allCompanies: 'todas-las-empresas',
+    filterCompany: 'Empresa',
     counts: 'Abiertos {{open}} · Aceptados {{accepted}} · Auto-resueltos esta semana {{fixed}}',
     openByRisk: 'Hallazgos abiertos por severidad',
     loadError: 'No se pudieron cargar las remediaciones',
@@ -2813,6 +2832,7 @@ const es: typeof en = {
     filterStatus: 'Estado',
     filterType: 'Tipo',
     filterClear: 'Marcar todo',
+    filterNone: 'Desmarcar todo',
     assetSearch: 'Buscar activo o CVE…',
     assetSearchTitle: 'Solo los hallazgos cuyo activo (host o dominio) o texto (un id de CVE, por ejemplo) contenga esto; se combina con los demás filtros',
     alive: {
@@ -2839,6 +2859,7 @@ const es: typeof en = {
     exportCsvTitle: 'Descarga como CSV los hallazgos que dejan los filtros actuales (todas las páginas)',
     csv: {
       file: 'remediacion',
+      company: 'Empresa',
       domain: 'Dominio', host: 'Host', risk: 'Riesgo', category: 'Tipo', status: 'Estado', module: 'Módulo',
       finding: 'Hallazgo', cve: 'CVE', technology: 'Tecnología', version: 'Versión', alive: 'Estado del host', waf: 'WAF', cvss: 'CVSS',
       kev: 'Explotada (KEV)', kevSince: 'En KEV desde', epss: 'EPSS', ai: 'Veredicto IA', aiReason: 'Razón IA', notes: 'Notas',
@@ -2864,7 +2885,7 @@ const es: typeof en = {
     category: {
       vulnerability: 'vulnerabilidad',
       misconfiguration: 'misconfiguración',
-      exposure: 'exposición',
+      exposure: 'exposición de datos/activos',
       info: 'info',
     },
     col: {
@@ -2897,6 +2918,7 @@ const es: typeof en = {
       none: 'Sin análisis de IA',
       nothingToAnalyze: 'Nada que analizar: todos los hallazgos de rutas abiertos de la empresa ya fueron revisados (el resto son notas de resumen sin una respuesta que evaluar). El análisis cubre toda la empresa, no solo el filtro de host.',
       acceptAll: 'Marcar las {{count}} sugerencias como falso positivo',
+      confirmAll: '¿Analizar con la IA los hallazgos de {{count}} empresas? Se envían fragmentos cortos y redactados al proveedor.',
       confirmAcceptAll: '¿Marcar {{count}} hallazgos como falso positivo, guardando la razón de la IA como nota?\n\nSalen del backlog abierto, de los reportes y del PDF; la calificación no cambia.',
       acceptAllPartial: 'No se pudieron actualizar {{failed}} hallazgo(s).',
       suggestionOnly: 'solo sugerencia',

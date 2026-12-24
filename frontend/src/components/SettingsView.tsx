@@ -26,7 +26,6 @@ import {
   X,
   type LucideIcon,
   ShieldAlert,
-  Skull,
 } from 'lucide-react'
 
 const errorMessage = (err: unknown, fallback: string) =>
@@ -981,51 +980,46 @@ export default function SettingsView() {
                     )
                   })}
                 </div>
-                <p className="text-xs text-dark-500 mt-4 leading-relaxed border-t border-dark-800 pt-3">
-                  {t('settings.breachIntelxNote', {
-                    state: (settings.intelx_enabled ?? true) ? t('settings.breachOn') : t('settings.breachOff'),
-                  })}
-                </p>
+                {/* IntelX has its own switch: it also completes the inventory and powers "View credentials", which do not depend on the module */}
+                <div className="mt-4 border-t border-dark-800 pt-3">
+                  <h4 className="text-sm font-medium text-dark-100 mb-1.5">{t('settings.intelxTitle')}</h4>
+                  <p className="text-xs text-dark-500 mb-4 leading-relaxed">{t('settings.intelxDesc')}</p>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Switch checked={settings.intelx_enabled ?? true} onChange={(v) => saveIntelx({ intelx_enabled: v })} />
+                    <span className="text-sm text-dark-200">{t('settings.intelxToggle')}</span>
+                    <StatusChip
+                      ok={!!settings.intelx?.configured}
+                      okLabel={t('settings.configured')}
+                      badLabel={t('settings.notConfigured')}
+                    />
+                    {!settings.intelx?.configured && (
+                      <span className="text-xs text-dark-500">{t('settings.intelxSetKey')}</span>
+                    )}
+                  </div>
+                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                    <label className="text-sm text-dark-500" htmlFor="intelx-max-emails">
+                      {t('settings.intelxMax')}
+                    </label>
+                    <input
+                      id="intelx-max-emails"
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={settings.intelx_max_emails ?? 20}
+                      disabled={!(settings.intelx_enabled ?? true)}
+                      onChange={(e) => setSettings({ ...settings, intelx_max_emails: Number(e.target.value) })}
+                      onBlur={(e) => {
+                        const n = Math.min(100, Math.max(1, Math.round(Number(e.target.value) || 20)))
+                        saveIntelx({ intelx_max_emails: n })
+                      }}
+                      className="w-24 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-200 focus:outline-none focus:border-cyber-500 transition-colors duration-150 disabled:opacity-50"
+                    />
+                  </div>
+                  <p className="text-xs text-dark-500 mt-1 leading-relaxed">{t('settings.intelxMaxHint')}</p>
+                </div>
               </SectionCard>
             )
           })()}
-
-          {/* Leaked emails (IntelX) in the domain breach report */}
-          <SectionCard title={t('settings.intelxTitle')} icon={<Skull />}>
-            <p className="text-xs text-dark-500 mb-4 leading-relaxed">{t('settings.intelxDesc')}</p>
-            <div className="flex flex-wrap items-center gap-3">
-              <Switch checked={settings.intelx_enabled ?? true} onChange={(v) => saveIntelx({ intelx_enabled: v })} />
-              <span className="text-sm text-dark-200">{t('settings.intelxToggle')}</span>
-              <StatusChip
-                ok={!!settings.intelx?.configured}
-                okLabel={t('settings.configured')}
-                badLabel={t('settings.notConfigured')}
-              />
-              {!settings.intelx?.configured && (
-                <span className="text-xs text-dark-500">{t('settings.intelxSetKey')}</span>
-              )}
-            </div>
-            <div className="mt-4 flex flex-wrap items-center gap-3">
-              <label className="text-sm text-dark-500" htmlFor="intelx-max-emails">
-                {t('settings.intelxMax')}
-              </label>
-              <input
-                id="intelx-max-emails"
-                type="number"
-                min={1}
-                max={100}
-                value={settings.intelx_max_emails ?? 20}
-                disabled={!(settings.intelx_enabled ?? true)}
-                onChange={(e) => setSettings({ ...settings, intelx_max_emails: Number(e.target.value) })}
-                onBlur={(e) => {
-                  const n = Math.min(100, Math.max(1, Math.round(Number(e.target.value) || 20)))
-                  saveIntelx({ intelx_max_emails: n })
-                }}
-                className="w-24 bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-sm text-dark-200 focus:outline-none focus:border-cyber-500 transition-colors duration-150 disabled:opacity-50"
-              />
-            </div>
-            <p className="text-xs text-dark-500 mt-1 leading-relaxed">{t('settings.intelxMaxHint')}</p>
-          </SectionCard>
 
           {/* Audit log retention */}
           <SectionCard title={t('settings.auditTitle')} icon={<ScrollText />}>

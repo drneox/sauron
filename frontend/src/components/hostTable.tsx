@@ -365,14 +365,14 @@ export function HostTable({ hosts, filter, search, showCompany = false, scanFilt
                 className="hover:bg-dark-800/40 cursor-pointer"
                 title={t(open ? 'dashboard.collapse' : 'dashboard.expand')}
               >
-                <td className="px-3 py-2">
+                <td className="px-3 py-2 min-w-[18rem]">
                   <div className="flex items-center gap-2">
                     <ChevronDown className={clsx('w-3.5 h-3.5 text-dark-500 shrink-0 transition-transform duration-150', !open && '-rotate-90')} />
                     {detailTo ? (
                       <Link
                         to={detailTo}
                         onClick={(e) => e.stopPropagation()}
-                        className="text-cyber-700 hover:text-cyber-800 font-medium font-mono text-xs hover:underline underline-offset-2 break-all"
+                        className="text-cyber-700 hover:text-cyber-800 font-medium font-mono text-xs hover:underline underline-offset-2 [overflow-wrap:anywhere]"
                       >
                         {h.value}
                       </Link>

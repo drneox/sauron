@@ -99,6 +99,18 @@ FINDING_CATEGORIES = {"vulnerability", "misconfiguration", "exposure", "info"}
 # exposure 25%, info nothing.
 CATEGORY_SCORE_WEIGHT = {"vulnerability": 1.0, "misconfiguration": 0.6, "exposure": 0.25, "info": 0.0}
 
+# What an exposure weighs depends on how bad it is. Exposure is a kind (data or surface that
+# is reachable and should not be), not a size: a `.env` with credentials or a verified live
+# secret must hurt as much as a vulnerability, while an API doc page or a missing WAF must not.
+EXPOSURE_WEIGHT_BY_RISK = {"critical": 1.0, "high": 0.6, "medium": 0.25, "low": 0.25}
+
+
+def score_weight(category: str, risk: str) -> float:
+    """Weight of one finding (or of a module's risk) in the score."""
+    if category == "exposure":
+        return EXPOSURE_WEIGHT_BY_RISK.get(risk, CATEGORY_SCORE_WEIGHT["exposure"])
+    return CATEGORY_SCORE_WEIGHT.get(category, 0.0)
+
 # Default category of a module's findings (keyed by module name as stored in
 # results). Criterion: pure inventory modules are `info`; the module maps to
 # the category of the findings it actually emits — e.g. port_scan NEVER emits
@@ -112,7 +124,7 @@ MODULE_FINDING_CATEGORY: dict[str, str] = {
     "dns": "info",               # refined per-finding: AXFR allowed is a real misconfiguration
     "subdomains": "info",        # enumeration results, incl. sensitive-looking names
     "tech": "info",              # fingerprinting; cookie flags are also reported by cookies
-    "waf": "exposure",           # refined per-finding: "WAF detected" is a note, a missing WAF is an exposure
+    "waf": "misconfiguration",   # refined per-finding: "WAF detected" is a note, a missing WAF is a hardening gap
     "reverse_ip": "info",        # co-hosted neighbors
     "mobile_apps": "info",       # refined per-finding: brand impersonation is exposure
     "subdomain_eval": "info",    # refined per-finding: forwarded secrets are vulnerabilities
@@ -130,18 +142,19 @@ MODULE_FINDING_CATEGORY: dict[str, str] = {
     "cookies": "misconfiguration",
     "email": "misconfiguration",
     "ports": "misconfiguration",   # only risky/unauthenticated services reach findings
-    # Vulnerability — real problems
-    "js_secrets": "vulnerability",
-    "secret_verification": "vulnerability",  # refined per-finding: noise notes are info
-    "exposed": "vulnerability",
-    "breach": "vulnerability",
-    "blacklist": "vulnerability",
+    # Vulnerability — a flaw in software, identified (CVE, KEV, a known template)
     "frontend_cve": "vulnerability",
     "nuclei": "vulnerability",
     "kev": "vulnerability",          # only version-verified, actively exploited CVEs reach findings
-    "wayback": "vulnerability",  # refined per-finding: merely-archived sensitive URLs are exposure
-    "cloud_storage": "vulnerability",  # only public buckets reach findings
     "agent": "vulnerability",          # agent-confirmed issues
+    # Exposure — data or surface reachable that should not be (its weight follows its severity)
+    "js_secrets": "exposure",        # refined per-finding: endpoint inventory and dev references are info
+    "secret_verification": "exposure",  # refined per-finding: noise notes are info
+    "exposed": "exposure",           # .env, .git, dumps...
+    "breach": "exposure",            # leaked records and credentials
+    "blacklist": "exposure",         # listed on a DNS blocklist
+    "wayback": "exposure",           # archived sensitive URLs or secrets
+    "cloud_storage": "exposure",     # only public buckets reach findings
 }
 
 # Per-finding refinements for mixed modules. Each rule receives the raw finding
@@ -154,8 +167,6 @@ def _dns_finding_category(finding) -> str:
 
 def _smart_fuzz_finding_category(finding) -> str:
     s = str(finding)
-    if s.startswith(("[CRITICAL]", "[HIGH]")):
-        return "vulnerability"   # sensitive path confirmed reachable (e.g. /.git)
     if s.startswith("[INFO]"):
         return "info"            # scanner-side notes (WAF blocking, etc.)
     return "exposure"
@@ -163,8 +174,10 @@ def _smart_fuzz_finding_category(finding) -> str:
 
 def _secret_verification_finding_category(finding) -> str:
     s = str(finding).lower()
-    if "verified as valid" in s or s.startswith("jwt issue"):
-        return "vulnerability"
+    if "verified as valid" in s:
+        return "exposure"        # a live credential is reachable
+    if s.startswith("jwt issue"):
+        return "misconfiguration"  # a token that never expires: a hardening gap
     # rejected / inconclusive / nothing-to-verify notes are scanner noise
     return "info"
 
@@ -180,6 +193,15 @@ def _api_exposure_finding_category(finding) -> str:
 
 def _mobile_apps_finding_category(finding) -> str:
     return "exposure" if "impersonation" in str(finding).lower() else "info"
+
+
+def _js_secrets_finding_category(finding) -> str:
+    s = str(finding)
+    # What the bundle merely lists or mentions is inventory; only a secret or a readable source
+    # map is an exposure.
+    if s.startswith(("JS bundle exposes", "References to non-production")):
+        return "info"
+    return "exposure"
 
 
 def _is_unversioned_tech_disclosure(s: str) -> bool:
@@ -199,7 +221,7 @@ def _subdomain_eval_finding_category(finding) -> str:
             or _is_unversioned_tech_disclosure(s)):
         return "info"            # summaries / notices / recon notes, not defects
     if "secret" in s:
-        return "vulnerability"   # forwarded js_secrets / secret-verification hits
+        return "exposure"        # forwarded js_secrets / secret-verification hits
     return "misconfiguration"    # forwarded headers/tech findings from the live host
 
 
@@ -222,14 +244,12 @@ def _email_finding_category(finding) -> str:
 
 def _blacklist_finding_category(finding) -> str:
     # A refused DNSBL query is an inconclusive check, not a listing.
-    return "info" if "inconclusive" in str(finding) else "vulnerability"
+    return "info" if "inconclusive" in str(finding) else "exposure"
 
 
 def _wayback_finding_category(finding) -> str:
     s = str(finding)
-    if "in archived snapshot of" in s:
-        return "vulnerability"   # a secret pattern was actually matched in archived content
-    return "exposure"            # a sensitive-looking URL merely appeared in the archive — unconfirmed
+    return "exposure"            # a secret in archived content, or a sensitive-looking URL in the archive
 
 
 def _breach_finding_category(finding) -> str:
@@ -240,13 +260,13 @@ def _breach_finding_category(finding) -> str:
         return "info"            # crt.sh-style email inventory
     if "hunter.io" in s:
         return "exposure"        # publicly enumerable emails
-    return "vulnerability"       # actual breaches / leaked combos / leaked records
+    return "exposure"            # actual breaches / leaked combos / leaked records
 
 
 def _waf_finding_category(finding) -> str:
-    # Only the absence of any WAF/CDN in front of the origin is a finding; a
-    # detected WAF is a note about the posture.
-    return "exposure" if str(finding).startswith("No WAF") else "info"
+    # Only the absence of any WAF/CDN in front of the origin is a finding, and a hardening gap
+    # like a missing header (a compensating control, not an error); a detected WAF is a note.
+    return "misconfiguration" if str(finding).startswith("No WAF") else "info"
 
 
 def _admin_finding_category(finding) -> str | None:
@@ -260,6 +280,7 @@ def _admin_finding_category(finding) -> str | None:
 
 FINDING_CATEGORY_RULES = {
     "admin": _admin_finding_category,
+    "js_secrets": _js_secrets_finding_category,
     "waf": _waf_finding_category,
     "whois": _whois_finding_category,
     "dns": _dns_finding_category,
@@ -344,7 +365,7 @@ def overall_score(results: dict, dismissed: dict | None = None) -> dict:
     # levels from modules (e.g. "info") — an exotic value must never crash the
     # aggregation of the other 28.
     avg = sum(
-        weights.get(r, 0) * CATEGORY_SCORE_WEIGHT.get(MODULE_FINDING_CATEGORY.get(name, DEFAULT_FINDING_CATEGORY), 0.0)
+        weights.get(r, 0) * score_weight(MODULE_FINDING_CATEGORY.get(name, DEFAULT_FINDING_CATEGORY), r)
         for name, r in zip(module_names, module_risks)
     ) / len(module_risks)
     base = 100 - avg
@@ -369,7 +390,7 @@ def overall_score(results: dict, dismissed: dict | None = None) -> dict:
             lr = line_risk(r, finding)
             if cat == "info" or lr not in counts:
                 continue
-            weighted[lr] += CATEGORY_SCORE_WEIGHT[cat]
+            weighted[lr] += score_weight(cat, lr)
             if worst is None or RISK_ORDER[lr] > RISK_ORDER[worst]:
                 worst = lr
         # The displayed count is "modules affected" by their worst scored
