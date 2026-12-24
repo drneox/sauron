@@ -20,7 +20,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { SectionCard, CategoryAxisTick, CategoryChartTooltip } from './ui'
+import { SectionCard, CategoryAxisTick, CategoryChartTooltip, SkeletonCard } from './ui'
 import { BarChart3 } from 'lucide-react'
 
 const SEV_COLORS: Record<string, string> = {
@@ -66,7 +66,11 @@ interface Analytics {
 
 const pct = (n: number, total: number) => (total > 0 ? Math.round((n / total) * 100) : 0)
 
-function CoverageBar({ label, hint, value, total, color }: { label: string; hint?: string; value: number; total: number; color: string }) {
+function CoverageBar({ label, hint, value, total, color, action }: {
+  label: string; hint?: string; value: number; total: number; color: string
+  /** A link under the bar: opens the list of what the bar leaves out */
+  action?: { text: string; onClick: () => void }
+}) {
   const p = pct(value, total)
   return (
     <div title={hint}>
@@ -79,26 +83,91 @@ function CoverageBar({ label, hint, value, total, color }: { label: string; hint
       <div className="h-2 rounded-full bg-dark-900 overflow-hidden mt-1" role="progressbar" aria-valuenow={p} aria-valuemin={0} aria-valuemax={100} aria-label={label}>
         <div className="h-full rounded-full" style={{ width: `${p}%`, background: color }} />
       </div>
+      {action && (
+        <button onClick={action.onClick} className="mt-1 text-[11px] text-cyber-700 hover:underline">{action.text}</button>
+      )}
     </div>
   )
 }
 
 const chartText = { fontSize: 11, fill: '#64748b' }
 
-export default function DashboardAnalytics({ companyId, domain = null }: { companyId: number | null; domain?: string | null }) {
+interface AutoCoverage {
+  enabled: boolean
+  in_window: boolean
+  window: { start: string; end: string; timezone: string }
+  today: number
+  daily_cap: number
+  pending: { never: number; stale: number; unprobed: number; down: number; fresh: number }
+  to_scan: number
+  eta_hours: number
+  last_host: string | null
+  last_at: string | null
+}
+
+/** One line under the coverage bars: is the automatic scan on, what is left, what ran last. */
+function AutoCoverageLine({ canControl }: { canControl: boolean }) {
+  const { t } = useTranslation()
+  const [auto, setAuto] = useState<AutoCoverage | null>(null)
+  const [busy, setBusy] = useState(false)
+  const load = () => axios.get<AutoCoverage>('/api/coverage/auto').then(({ data }) => setAuto(data)).catch(() => setAuto(null))
+  useEffect(() => { load() }, [])
+  if (!auto) return null
+  const toggle = async () => {
+    setBusy(true)
+    try {
+      await axios.put('/api/settings', { coverage_auto_enabled: !auto.enabled })
+      await load()
+    } catch { /* only an admin can change it: the line stays as it was */ } finally { setBusy(false) }
+  }
+  const p = auto.pending
+  return (
+    <div className="md:col-span-2 text-xs text-dark-400 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-dark-800 pt-2">
+      <span className={auto.enabled ? 'text-emerald-700 font-semibold' : 'text-dark-500 font-semibold'}>
+        {t(auto.enabled ? (auto.in_window ? 'analytics.auto.running' : 'analytics.auto.waiting') : 'analytics.auto.off')}
+      </span>
+      {auto.enabled && (
+        <span>{t('analytics.auto.window', { start: auto.window.start, end: auto.window.end, tz: auto.window.timezone })}</span>
+      )}
+      <span>{t('analytics.auto.today', { done: auto.today, cap: auto.daily_cap })}</span>
+      <span>
+        {t('analytics.auto.pending', { n: auto.to_scan, never: p.never, stale: p.stale })}
+        {auto.to_scan > 0 && auto.eta_hours > 0 && <> · {t('analytics.auto.eta', { hours: auto.eta_hours })}</>}
+      </span>
+      {(p.unprobed > 0 || p.down > 0) && <span>{t('analytics.auto.probe', { unprobed: p.unprobed, down: p.down })}</span>}
+      {auto.last_host && (
+        <span>{t('analytics.auto.last', { host: auto.last_host, at: auto.last_at ? new Date(auto.last_at).toLocaleString() : '' })}</span>
+      )}
+      {canControl && (
+        <button onClick={toggle} disabled={busy} className="btn-secondary ml-auto disabled:opacity-50">
+          {t(auto.enabled ? 'analytics.auto.pause' : 'analytics.auto.enable')}
+        </button>
+      )}
+    </div>
+  )
+}
+
+export default function DashboardAnalytics({ companyId, domain = null, onShowHosts, canControl = false }: {
+  companyId: number | null
+  domain?: string | null
+  onShowHosts?: (mode: 'never' | 'stale', kind?: 'hosts' | 'ips') => void
+  canControl?: boolean
+}) {
   const { t } = useTranslation()
   const [data, setData] = useState<Analytics | null>(null)
+  const [failed, setFailed] = useState(false)
 
   useEffect(() => {
     setData(null)
+    setFailed(false)
     axios.get<Analytics>('/api/dashboard/analytics', {
       params: { ...(companyId ? { company_id: companyId } : {}), ...(domain ? { domain } : {}) },
     })
       .then(({ data }) => setData(data))
-      .catch(() => setData(null))
+      .catch(() => { setData(null); setFailed(true) })
   }, [companyId, domain])
 
-  if (!data) return null
+  if (!data) return failed ? null : <SkeletonCard lines={4} />
 
   const sevData = Object.entries(data.findings_by_severity)
     .filter(([, v]) => v > 0)
@@ -148,17 +217,27 @@ export default function DashboardAnalytics({ companyId, domain = null }: { compa
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-3">
               <CoverageBar label={t('analytics.coverage.hosts')} hint={t('analytics.coverage.hostsHint')}
-                value={cov.hosts.scanned} total={cov.hosts.total} color="#7c3aed" />
+                value={cov.hosts.scanned} total={cov.hosts.total} color="#7c3aed"
+                action={onShowHosts && cov.hosts.scanned < cov.hosts.total
+                  ? { text: t('analytics.coverage.showNever', { count: cov.hosts.total - cov.hosts.scanned }), onClick: () => onShowHosts('never') }
+                  : undefined} />
               <CoverageBar label={t('analytics.coverage.hostsRecent', { days: cov.days })}
-                value={cov.hosts.recent} total={cov.hosts.total} color="#059669" />
+                value={cov.hosts.recent} total={cov.hosts.total} color="#059669"
+                action={onShowHosts && cov.hosts.recent < cov.hosts.total
+                  ? { text: t('analytics.coverage.showStale', { days: cov.days }), onClick: () => onShowHosts('stale') }
+                  : undefined} />
               {cov.ips.total > 0 && (
                 <CoverageBar label={t('analytics.coverage.ips')} hint={t('analytics.coverage.ipsHint')}
-                  value={cov.ips.scanned} total={cov.ips.total} color="#0891b2" />
+                  value={cov.ips.scanned} total={cov.ips.total} color="#0891b2"
+                  action={onShowHosts && cov.ips.scanned < cov.ips.total
+                    ? { text: t('analytics.coverage.showIps', { count: cov.ips.total - cov.ips.scanned }), onClick: () => onShowHosts('never', 'ips') }
+                    : undefined} />
               )}
               {cov.ips.loose > 0 && (
                 <CoverageBar label={t('analytics.coverage.loose')} hint={t('analytics.coverage.looseHint')}
                   value={cov.ips.loose_scanned} total={cov.ips.loose} color="#d97706" />
               )}
+              <AutoCoverageLine canControl={canControl} />
             </div>
           </div>
         )}
