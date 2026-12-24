@@ -42,6 +42,7 @@ import vuln_alerts
 import domain_merge
 import finding_fingerprint
 import learned_paths
+import coverage_auto
 from scoring import (
     CATEGORY_SCORE_WEIGHT,
     DEFAULT_FINDING_CATEGORY,
@@ -598,7 +599,10 @@ SETTINGS_KEYS = ("enabled_modules", "agent_default_steps", "default_interval_hou
                  "browser_detect_enabled",
                  "audit_retention_days", "triage_enabled", "learned_auto_approve",
                  "vuln_feed_interval_hours", "vuln_verify_enabled", "vuln_verify_auto",
-                 "intelx_enabled", "intelx_max_emails", "breach_sources")
+                 "intelx_enabled", "intelx_max_emails", "breach_sources",
+                 "coverage_auto_enabled", "coverage_window_start", "coverage_window_end",
+                 "coverage_timezone", "coverage_daily_cap", "coverage_batch", "coverage_stale_days",
+                 "coverage_include_ips", "coverage_recheck_down_days", "coverage_company_cap")
 DEFAULT_AGENT_STEPS = 15
 DEFAULT_INTERVAL_HOURS = 24
 DEFAULT_AUDIT_RETENTION_DAYS = 90
@@ -616,6 +620,15 @@ DEFAULT_FANOUT_MAX = 5
 MODULE_CONCURRENCY = int(os.getenv("MODULE_CONCURRENCY", "6"))
 DEFAULT_SMART_FUZZ_MAX_REQUESTS = 2000
 SMART_FUZZ_MAX_REQUESTS_CAP = 10000
+
+
+def _int_in(value: Any, low: int, high: int, default: int) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high else default
+
+
+def _default_timezone() -> str:
+    name = os.getenv("TZ", "").strip()
+    return name if name and coverage_auto.valid_timezone(name) else "UTC"
 
 
 def _default_enabled_modules() -> dict[str, bool]:
@@ -716,6 +729,22 @@ def _merge_settings(stored: dict[str, Any]) -> dict[str, Any]:
             name: not (isinstance(stored.get("breach_sources"), dict)
                        and stored["breach_sources"].get(name) is False)
             for name in breach_check.SOURCES},
+        # Automatic coverage scan: in the maintenance window, host scans for the hosts that
+        # never had one (or not for a while). Off: it queues scans by itself.
+        "coverage_auto_enabled": stored.get("coverage_auto_enabled") is True,
+        "coverage_window_start": stored.get("coverage_window_start")
+            if coverage_auto.valid_hhmm(stored.get("coverage_window_start")) else coverage_auto.DEFAULT_WINDOW_START,
+        "coverage_window_end": stored.get("coverage_window_end")
+            if coverage_auto.valid_hhmm(stored.get("coverage_window_end")) else coverage_auto.DEFAULT_WINDOW_END,
+        "coverage_timezone": stored.get("coverage_timezone")
+            if coverage_auto.valid_timezone(stored.get("coverage_timezone")) else _default_timezone(),
+        "coverage_daily_cap": _int_in(stored.get("coverage_daily_cap"), 1, 5000, coverage_auto.DEFAULT_DAILY_CAP),
+        "coverage_batch": _int_in(stored.get("coverage_batch"), 1, 30, coverage_auto.DEFAULT_BATCH),
+        "coverage_stale_days": _int_in(stored.get("coverage_stale_days"), 1, 365, coverage_auto.DEFAULT_STALE_DAYS),
+        "coverage_include_ips": stored.get("coverage_include_ips") is True,
+        "coverage_recheck_down_days": _int_in(stored.get("coverage_recheck_down_days"), 1, 90,
+                                              coverage_auto.DEFAULT_RECHECK_DOWN_DAYS),
+        "coverage_company_cap": _int_in(stored.get("coverage_company_cap"), 0, 5000, 0),
         # "" = the built-in default; anything invalid also falls back to it
         "user_agent": clean_user_agent(stored.get("user_agent")) or "",
         **{f"tools_{name}": flag for name, flag in tools.items()},
@@ -2427,6 +2456,10 @@ async def _persist_completed_scan(scan_id: str, domain: str, domain_id: int | No
     # Fan-out — best-effort, must never break the pipeline. Runs after
     # persistence so the AssetHistory rows for "changed" detection exist.
     try:
+        await _record_alive_from_scan(result)
+    except Exception:
+        logger.exception(f"[{scan_id}] Recording the host status failed")
+    try:
         await _fanout_host_scans(scan_id, dom, result)
     except Exception:
         logger.exception(f"[{scan_id}] Fan-out step failed")
@@ -2545,6 +2578,195 @@ _last_audit_purge: datetime | None = None
 _last_domain_merge: datetime | None = None
 
 
+# ── Automatic coverage scan ───────────────────────────────────────────────────
+# A background pass that, inside the maintenance window, probes the hosts nobody has
+# looked at and queues host scans for the ones that answer and never had one (or not
+# for coverage_stale_days). Everything it needs is a setting; the planning rules live
+# in coverage_auto.py. Its only memory is two small AppSetting rows (today's counters
+# and the last alive/down verdict per host), so a restart simply resumes.
+COVERAGE_STATE_KEY = "coverage_auto_state"
+COVERAGE_ALIVE_KEY = "coverage_alive"
+COVERAGE_PROBE_CONCURRENCY = 8
+_coverage_lock = asyncio.Lock()
+
+
+def _scan_workers() -> int:
+    try:
+        return max(1, int(os.getenv("SCAN_WORKERS", "1")))
+    except ValueError:
+        return 1
+
+
+async def _coverage_json(key: str) -> dict:
+    row = await AppSetting.get_or_none(key=key)
+    value = row.value if row else None
+    return value if isinstance(value, dict) else {}
+
+
+async def _coverage_save(key: str, value: dict) -> None:
+    await AppSetting.update_or_create(key=key, defaults={"value": value})
+
+
+async def _record_alive_verdicts(verdicts: dict[str, dict]) -> None:
+    """Remember the latest up/down verdict of hosts (host -> alive-module result)."""
+    if not verdicts:
+        return
+    async with _coverage_lock:
+        stored = await _coverage_json(COVERAGE_ALIVE_KEY)
+        for host, res in verdicts.items():
+            stored[host.lower()] = {"alive": bool(res.get("alive")), "at": res.get("checked_at")
+                                    or datetime.now(timezone.utc).isoformat(),
+                                    "reason": res.get("reason"), "http_status": res.get("http_status")}
+        await _coverage_save(COVERAGE_ALIVE_KEY, stored)
+
+
+async def _record_alive_from_scan(result: dict) -> None:
+    """A finished host scan that ran the alive module also tells whether the host is up."""
+    alive_res = (result.get("modules") or {}).get("alive")
+    host = (result.get("domain") or "").strip().lower()
+    if result.get("kind") == "host" and host and isinstance(alive_res, dict) and alive_res.get("status") == "ok":
+        await _record_alive_verdicts({host: alive_res})
+
+
+async def _coverage_inventory(include_ips: bool) -> list[dict]:
+    """Subdomains (and the IPs no hostname points to, when asked) of every company's domains."""
+    domains = {d.id: d for d in _real(await Domain.filter(company_id__not_isnull=True))}
+    if not domains:
+        return []
+    out: dict[str, dict] = {}
+    ip_names: dict[str, int] = {}
+    ip_rows: list[Asset] = []
+    for a in await Asset.filter(domain_id__in=list(domains), type__in=["subdomain", "ip"]):
+        dom = domains.get(a.domain_id)
+        if dom is None:
+            continue
+        key = a.value.strip().lower()
+        if a.type == "subdomain":
+            if key != dom.domain.lower():
+                out.setdefault(key, {"value": key, "kind": "subdomain", "company_id": dom.company_id,
+                                     "domain_id": dom.id})
+        else:
+            ip_names[key] = ip_names.get(key, 0) + len((a.metadata or {}).get("domains") or [])
+            ip_rows.append(a)
+    if include_ips:
+        for a in ip_rows:
+            key = a.value.strip().lower()
+            if ip_names.get(key, 0) == 0:
+                out.setdefault(key, {"value": key, "kind": "ip", "company_id": domains[a.domain_id].company_id,
+                                     "domain_id": a.domain_id})
+    return list(out.values())
+
+
+def _in_flight_hosts() -> set[str]:
+    return {(s.get("domain") or "").lower() for s in SCANS.values() if s.get("status") in ("queued", "running")}
+
+
+async def _average_host_scan_seconds() -> float:
+    rows = await Scan.filter(kind="host", status="completed", started_at__not_isnull=True,
+                             completed_at__not_isnull=True).order_by("-completed_at").limit(200) \
+        .values_list("started_at", "completed_at")
+    secs = sorted((c - st).total_seconds() for st, c in rows if c and st and c > st)
+    return secs[len(secs) // 2] if secs else 600.0
+
+
+async def _coverage_auto_tick(settings: dict, now: datetime | None = None) -> dict | None:
+    """One pass of the automatic coverage scan; returns what it did (None when idle)."""
+    if not settings.get("coverage_auto_enabled"):
+        return None
+    now = now or datetime.now(timezone.utc)
+    start, end, tz = settings["coverage_window_start"], settings["coverage_window_end"], settings["coverage_timezone"]
+    if not coverage_auto.in_window(now, start, end, tz):
+        return None
+    async with _coverage_lock:
+        state = await _coverage_json(COVERAGE_STATE_KEY)
+    day = coverage_auto.window_day(now, start, end, tz)
+    if state.get("day") != day:
+        state = {**state, "day": day, "count": 0, "by_company": {}}
+
+    inventory = await _coverage_inventory(settings["coverage_include_ips"])
+    if not inventory:
+        return None
+    alive = await _coverage_json(COVERAGE_ALIVE_KEY)
+    host_done, _apex = await _scan_done_maps(list({h["domain_id"] for h in inventory}))
+    flight = _in_flight_hosts()
+    queued = sum(1 for s in SCANS.values() if s.get("status") == "queued")
+    running = sum(1 for s in SCANS.values() if s.get("status") == "running")
+    cap_left = max(0, settings["coverage_daily_cap"] - int(state.get("count") or 0))
+    # Top up idle workers only: never pile work behind what people or schedules queued
+    slots = 0 if queued else max(0, min(settings["coverage_batch"], _scan_workers() - running))
+    by_company = {int(k): v for k, v in (state.get("by_company") or {}).items()}
+    decision = coverage_auto.plan(
+        inventory, alive=alive, done=host_done, now=now,
+        stale_days=settings["coverage_stale_days"], recheck_days=settings["coverage_recheck_down_days"],
+        in_flight=flight, include_ips=settings["coverage_include_ips"],
+        by_company=by_company, company_cap=settings["coverage_company_cap"],
+        scan_budget=min(slots, cap_left),
+    )
+
+    if decision["probe"]:
+        sem = asyncio.Semaphore(COVERAGE_PROBE_CONCURRENCY)
+
+        async def probe(host: str) -> tuple[str, dict]:
+            async with sem:
+                return host, await asyncio.to_thread(alive_probe.run, host)
+
+        results = await asyncio.gather(*(probe(h) for h in decision["probe"]), return_exceptions=True)
+        await _record_alive_verdicts({h: r for h, r in (x for x in results if not isinstance(x, BaseException))})
+
+    by_value = {h["value"]: h for h in inventory}
+    queued_now: list[str] = []
+    for host in decision["scan"]:
+        info = by_value[host]
+        scan_id = _create_scan_entry(host, info["domain_id"], kind="host")
+        await _insert_queued_scan(scan_id, host, info["domain_id"])
+        await scan_queue.enqueue(scan_id, host, info["domain_id"])
+        queued_now.append(host)
+        cid = str(info["company_id"])
+        state["by_company"][cid] = int(state["by_company"].get(cid, 0)) + 1
+    if queued_now:
+        state["count"] = int(state.get("count") or 0) + len(queued_now)
+        state["last_host"], state["last_at"] = queued_now[-1], now.isoformat()
+        logger.info(f"Coverage auto: queued {len(queued_now)} host scan(s) "
+                    f"({state['count']}/{settings['coverage_daily_cap']} today, {decision['pending']['never']} never scanned)")
+    async with _coverage_lock:
+        await _coverage_save(COVERAGE_STATE_KEY, state)
+    return {"probed": len(decision["probe"]), "queued": queued_now}
+
+
+@app.get("/api/coverage/auto")
+async def coverage_auto_status():
+    """State of the automatic coverage scan: the schedule, today's progress and what is left."""
+    settings = await _load_settings()
+    now = datetime.now(timezone.utc)
+    start, end, tz = settings["coverage_window_start"], settings["coverage_window_end"], settings["coverage_timezone"]
+    state = await _coverage_json(COVERAGE_STATE_KEY)
+    day = coverage_auto.window_day(now, start, end, tz)
+    today = int(state.get("count") or 0) if state.get("day") == day else 0
+    inventory = await _coverage_inventory(settings["coverage_include_ips"])
+    alive = await _coverage_json(COVERAGE_ALIVE_KEY)
+    host_done, _apex = await _scan_done_maps(list({h["domain_id"] for h in inventory})) if inventory else ({}, {})
+    decision = coverage_auto.plan(
+        inventory, alive=alive, done=host_done, now=now, stale_days=settings["coverage_stale_days"],
+        recheck_days=settings["coverage_recheck_down_days"], include_ips=settings["coverage_include_ips"],
+        scan_budget=0, probe_budget=0)
+    pending = decision["pending"]
+    to_scan = pending["never"] + pending["stale"]
+    avg = await _average_host_scan_seconds()
+    return {
+        "enabled": settings["coverage_auto_enabled"],
+        "in_window": coverage_auto.in_window(now, start, end, tz),
+        "window": {"start": start, "end": end, "timezone": tz},
+        "today": today,
+        "daily_cap": settings["coverage_daily_cap"],
+        "pending": pending,
+        "to_scan": to_scan,
+        "avg_scan_seconds": round(avg),
+        "eta_hours": coverage_auto.eta_hours(to_scan, _scan_workers(), avg),
+        "last_host": state.get("last_host"),
+        "last_at": state.get("last_at"),
+    }
+
+
 async def _scheduler_loop() -> None:
     global _last_audit_purge, _last_domain_merge
     while True:
@@ -2577,6 +2799,12 @@ async def _scheduler_loop() -> None:
                     await _insert_queued_scan(scan_id, sched.domain.domain, sched.domain.id)
                     await scan_queue.enqueue(scan_id, sched.domain.domain, sched.domain.id)
                     logger.info(f"Scheduler enqueued scan {scan_id} for {sched.domain.domain}")
+            try:
+                await _coverage_auto_tick(settings, now)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Coverage auto tick failed")
             if settings.get("discovery_enabled", True):
                 due_discover = await Schedule.filter(
                     discover_enabled=True,
@@ -4714,13 +4942,8 @@ async def company_rating_history(company_id: int):
 COVERAGE_DAYS = 30
 
 
-async def _scan_coverage(domains: list, subdomains: set[str], ip_hostnames: dict[str, int]) -> dict:
-    """How much of the inventory has actually been scanned, in two ways: ever, and
-    within COVERAGE_DAYS. A domain counts through its latest completed full scan;
-    a subdomain or an IP only through a completed host scan aimed at it (the light
-    chained evaluation of a full scan does not count: no ports, no nuclei)."""
-    since = datetime.now(timezone.utc) - timedelta(days=COVERAGE_DAYS)
-    domain_ids = [d.id for d in domains]
+async def _scan_done_maps(domain_ids: list[int]) -> tuple[dict[str, datetime], dict[int, datetime]]:
+    """Latest completed host scan per target name, and latest completed full scan per domain."""
     host_done: dict[str, datetime] = {}
     for target, done_at in await Scan.filter(
         domain_id__in=domain_ids, kind="host", status="completed",
@@ -4733,6 +4956,17 @@ async def _scan_coverage(domains: list, subdomains: set[str], ip_hostnames: dict
     ).values_list("domain_id", "completed_at"):
         if done_at and (dom_id not in apex_done or done_at > apex_done[dom_id]):
             apex_done[dom_id] = done_at
+    return host_done, apex_done
+
+
+async def _scan_coverage(domains: list, subdomains: set[str], ip_hostnames: dict[str, int]) -> dict:
+    """How much of the inventory has actually been scanned, in two ways: ever, and
+    within COVERAGE_DAYS. A domain counts through its latest completed full scan;
+    a subdomain or an IP only through a completed host scan aimed at it (the light
+    chained evaluation of a full scan does not count: no ports, no nuclei)."""
+    since = datetime.now(timezone.utc) - timedelta(days=COVERAGE_DAYS)
+    domain_ids = [d.id for d in domains]
+    host_done, apex_done = await _scan_done_maps(domain_ids)
 
     # Hosts: the apex domains plus their subdomains, each counted once by name
     hosts: dict[str, datetime | None] = {d.domain.lower(): apex_done.get(d.id) for d in _real(domains)}
@@ -4900,9 +5134,16 @@ async def company_report_pdf(company_id: int, host: str | None = None):
         logger.warning(f"Company PDF: ATT&CK analysis unavailable for company {company_id}: {e}")
         attack = None
     try:
+        cve_report = await _cve_report([company])
+        if host:        # a one-host report lists only its own CVEs
+            cve_report = _cve_report_for_host(cve_report, host)
+    except Exception as e:
+        logger.warning(f"Company PDF: CVE section unavailable for company {company_id}: {e}")
+        cve_report = None
+    try:
         pdf_bytes = pdf_report.generate_company_pdf(
             f"{company.name} — {host}" if host else company.name,
-            findings_payload["domains"], assets_summary, assets_detail, attack,
+            findings_payload["domains"], assets_summary, assets_detail, attack, cve_report,
         )
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{company.name}_{host}" if host else company.name).strip("_") or "company"
         return Response(
@@ -4913,6 +5154,208 @@ async def company_report_pdf(company_id: int, host: str | None = None):
     except Exception as e:
         logger.error(f"Company PDF generation error for {company_id}: {e}")
         raise HTTPException(status_code=500, detail="PDF generation failed")
+
+
+# ── CVE report: how far every CVE is, per company ────────────────────────────
+CVE_CSV_COLUMNS = ["company_id", "company_name", "cve", "title", "cvss", "epss", "kev", "kev_added",
+                   "host", "technology", "version", "state", "status"]
+
+
+async def _cve_export_rows(companies: list[Company]) -> list[dict]:
+    return _cve_report_rows(await _cve_report(companies), companies)
+
+
+async def _cve_report(companies: list[Company]) -> dict:
+    """The CVE findings of these companies grouped by CVE: counts by status, progress, and the
+    hosts behind each one. Progress counts what is fixed out of what ever applied (a false
+    positive is not an affected host, so it is left out of the total)."""
+    ids = [c.id for c in companies]
+    domains = {d.id: d for d in await Domain.filter(company_id__in=ids)} if ids else {}
+    names = {c.id: c.name for c in companies}
+    alerts = {a.cve_id: a for a in await VulnAlert.all()}
+    by_cve: dict[str, dict] = {}
+    for f in await Finding.filter(module=VULN_ALERT_MODULE, domain_id__in=list(domains)):
+        ev = f.evidence or {}
+        cve = ev.get("cve")
+        if not cve:
+            continue
+        alert = alerts.get(cve)
+        entry = by_cve.setdefault(cve, {
+            "cve_id": cve, "title": (alert.title if alert else cve),
+            "cvss": alert.cvss if alert else ev.get("cvss"), "epss": alert.epss if alert else ev.get("epss"),
+            "kev": bool(alert.kev) if alert else bool(ev.get("exploited")),
+            "kev_added": (alert.kev_added if alert and alert.kev else ev.get("kev_added")),
+            "open": 0, "accepted": 0, "fixed": 0, "false_positive": 0, "affected_open": 0, "hosts": [],
+        })
+        status = f.status if f.status in ("open", "accepted", "fixed", "false_positive") else "open"
+        entry[status] += 1
+        if status == "open" and ev.get("state") == "affected":
+            entry["affected_open"] += 1
+        cid = domains[f.domain_id].company_id
+        entry["hosts"].append({
+            "company_id": cid, "company": names.get(cid, ""), "host": f.host or "",
+            "technology": ev.get("technology") or "", "version": ev.get("version") or "",
+            "state": ev.get("state") or "", "status": status,
+        })
+    cves = []
+    for e in by_cve.values():
+        total = e["open"] + e["accepted"] + e["fixed"]
+        e["total"] = total
+        e["progress"] = round(100 * e["fixed"] / total) if total else None
+        cves.append(e)
+    cves.sort(key=lambda e: (not (e["kev"] and e["open"]), -(e["open"] > 0), -(e["cvss"] or 0), e["cve_id"]))
+    open_n, accepted, fixed = (sum(e[k] for e in cves) for k in ("open", "accepted", "fixed"))
+    total = open_n + accepted + fixed
+    return {
+        "totals": {
+            "cves": len(cves), "findings": total, "open": open_n, "accepted": accepted, "fixed": fixed,
+            "false_positive": sum(e["false_positive"] for e in cves),
+            "kev_open": sum(1 for e in cves if e["kev"] and e["open"]),
+            "affected_open": sum(e["affected_open"] for e in cves),
+            "progress": round(100 * fixed / total) if total else None,
+        },
+        "cves": cves,
+    }
+
+
+def _cve_report_for_host(report: dict, host: str) -> dict:
+    """The same report narrowed to one host (counts recomputed from its rows)."""
+    key = host.strip().lower()
+    cves = []
+    for e in report["cves"]:
+        mine = [h for h in e["hosts"] if h["host"].lower() == key]
+        if not mine:
+            continue
+        n = {**e, "hosts": mine, **{k: 0 for k in ("open", "accepted", "fixed", "false_positive", "affected_open")}}
+        for h in mine:
+            n[h["status"]] += 1
+            if h["status"] == "open" and h["state"] == "affected":
+                n["affected_open"] += 1
+        total = n["open"] + n["accepted"] + n["fixed"]
+        n["total"], n["progress"] = total, (round(100 * n["fixed"] / total) if total else None)
+        cves.append(n)
+    open_n, accepted, fixed = (sum(e[k] for e in cves) for k in ("open", "accepted", "fixed"))
+    total = open_n + accepted + fixed
+    return {"totals": {"cves": len(cves), "findings": total, "open": open_n, "accepted": accepted, "fixed": fixed,
+                       "false_positive": sum(e["false_positive"] for e in cves),
+                       "kev_open": sum(1 for e in cves if e["kev"] and e["open"]),
+                       "affected_open": sum(e["affected_open"] for e in cves),
+                       "progress": round(100 * fixed / total) if total else None}, "cves": cves}
+
+
+def _cve_report_rows(report: dict, companies: list[Company]) -> list[dict]:
+    rows = []
+    for e in report["cves"]:
+        for h in e["hosts"]:
+            rows.append({
+                "company_id": h["company_id"], "company_name": h["company"], "cve": e["cve_id"], "title": e["title"],
+                "cvss": e["cvss"] if e["cvss"] is not None else "",
+                "epss": e["epss"] if e["epss"] is not None else "",
+                "kev": "true" if e["kev"] else "false", "kev_added": e["kev_added"] or "",
+                "host": h["host"], "technology": h["technology"], "version": h["version"],
+                "state": h["state"], "status": h["status"],
+            })
+    return rows
+
+
+@app.get("/api/companies/{company_id}/cve-report")
+async def company_cve_report(company_id: int, host: str | None = None):
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    report = await _cve_report([company])
+    if host:
+        report = _cve_report_for_host(report, host)
+    return {"company_id": company.id, "company_name": company.name, **report}
+
+
+# ── Reports: one dataset per asset type, for every company or one ─────────────
+APP_CSV_COLUMNS = ["company_id", "company_name", "value", "store", "os", "version", "developer",
+                   "url", "suspicious", "official_developer"]
+REPORT_KINDS = {
+    # kind -> (summary key in the asset payload, asset type in the asset rows)
+    "technologies": ("technologies", "technology"), "ports": ("open_ports", "port"),
+    "endpoints": ("endpoints", "endpoint"), "admin_panels": ("admin_panels", "admin_panel"),
+    "exposed_files": ("exposed_files", "exposed_file"),
+}
+REPORT_ORDER = ["hosts", "ips", "technologies", "ports", "endpoints", "admin_panels", "exposed_files", "apps", "cves"]
+
+
+async def _report_companies(company_id: int | None) -> list[Company]:
+    if company_id is None:
+        return await Company.all().order_by("name")
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    return [company]
+
+
+@app.get("/api/reports/catalog")
+async def reports_catalog(company_id: int | None = Query(default=None),
+                          user=Depends(require_role("viewer", "operator", "admin"))):
+    """How many rows each report has in this scope (one company, or all of them)."""
+    companies = await _report_companies(company_id)
+    counts = {k: 0 for k in REPORT_ORDER}
+    for company in companies:
+        summary = (await _build_company_assets(company))["summary"]
+        hosts_summary = (await _build_company_hosts(company))["summary"]
+        counts["hosts"] += hosts_summary["hosts"] - hosts_summary["ips"]
+        counts["ips"] += hosts_summary["ips"]
+        for kind, (key, _t) in REPORT_KINDS.items():
+            counts[kind] += summary.get(key, 0)
+        counts["apps"] += summary.get("apps", 0)
+    counts["cves"] = (await _cve_report(companies))["totals"]["cves"]
+    return {"company_id": company_id, "counts": counts, "order": REPORT_ORDER}
+
+
+async def _report_dataset(kind: str, companies: list[Company]) -> tuple[list[str], list[dict]]:
+    if kind in ("hosts", "ips"):
+        rows = await _hosts_export_rows(companies)
+        names = kind == "hosts"
+        return HOSTS_CSV_COLUMNS, [r for r in rows if (r.get("kind") in NAME_KINDS) == names]
+    if kind == "cves":
+        return CVE_CSV_COLUMNS, _cve_report_rows(await _cve_report(companies), companies)
+    rows: list[dict] = []
+    for company in companies:
+        payload = await _build_company_assets(company)
+        if kind == "apps":
+            for a in payload["assets"].get("apps", []):
+                rows.append({"company_id": company.id, "company_name": company.name,
+                             **{k: a.get(k, "") if a.get(k) is not None else "" for k in APP_CSV_COLUMNS[2:]}})
+        else:
+            atype = REPORT_KINDS[kind][1]
+            rows.extend({"company_id": company.id, "company_name": company.name, **r}
+                        for r in _assets_csv_rows(payload) if r["type"] == atype)
+    return (APP_CSV_COLUMNS if kind == "apps" else ALL_ASSETS_CSV_COLUMNS), rows
+
+
+@app.get("/api/reports/{kind}")
+async def report_dataset(kind: str, req: Request, company_id: int | None = Query(default=None),
+                         format: str = Query(default="json"), limit: int = Query(default=100, ge=1, le=1000),
+                         user=Depends(require_role("viewer", "operator", "admin")),
+                         filters: list[str] = Query(default=[], alias="filter")):
+    """One report: `format=json` is a preview (first `limit` rows and the total), `format=csv`
+    the whole dataset as a download."""
+    if kind not in REPORT_ORDER:
+        raise HTTPException(status_code=404, detail="Unknown report")
+    if format not in ("json", "csv"):
+        raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
+    companies = await _report_companies(company_id)
+    filters = filters if isinstance(filters, list) else []          # a direct call leaves the Query default
+    columns, rows = await _report_dataset(kind, companies)
+    rows = _apply_filters(rows, _parse_filters(filters, columns))       # `filter=column:op:value`, as in the other exports
+    if format == "json":
+        return {"kind": kind, "company_id": company_id, "columns": columns, "total": len(rows), "rows": rows[:limit]}
+    await audit_log.record(
+        "export.download", user, target=f"company:{company_id}" if company_id else "all_companies",
+        detail={"dataset": f"report_{kind}", "format": "csv", "via": "reports",
+                "filters": [f[:100] for f in filters[:MAX_FILTERS]] or None}, ip=_client_ip(req))
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    scope = re.sub(r"[^A-Za-z0-9._-]+", "_", companies[0].name).strip("_") if company_id else "all"
+    return _csv_response(buf.getvalue(), f"{scope}_{kind}.csv")
 
 
 # ── Company asset inventory ────────────────────────────────────────────────────
@@ -5289,6 +5732,7 @@ async def _collect_company_hosts(company: Company) -> dict:
                 "risk": "low",
                 "grade": None,
                 "graded_at": None,
+                "scanned_at": None,
             }
             if domain_id is not None:
                 host_domain[key] = domain_id
@@ -5477,6 +5921,24 @@ async def _collect_company_hosts(company: Company) -> dict:
             # An IP scan runs two modules: its letter would say nothing.
             if host is not None and host["kind"] != "ip" and host["grade"] is None and grade:
                 host["grade"], host["graded_at"] = grade, sc["completed_at"]
+    # When each host was last really scanned: same rule as the coverage figure
+    # (a completed host scan aimed at it, the full scan for the apex).
+    if dom_names:
+        host_done, apex_done = await _scan_done_maps(list(dom_names))
+        for key, host in hosts.items():
+            done = host_done.get(key)
+            if host["kind"] == "domain":
+                dom_id = host_domain.get(key)
+                if dom_id is not None and apex_done.get(dom_id) and (done is None or apex_done[dom_id] > done):
+                    done = apex_done[dom_id]
+            host["scanned_at"] = done.isoformat() if done else None
+    # Up / down and the HTTP status come from the same probe: the enumeration never asks HTTP,
+    # so without it the status column was empty for every host
+    remembered = await _coverage_json(COVERAGE_ALIVE_KEY)
+    for key, host in hosts.items():
+        host["alive"] = _alive_from_record(remembered.get(key)) if host["kind"] != "ip" else None
+        if host["http_status"] is None and host["alive"] and host["alive"]["status"] == "up":
+            host["http_status"] = host["alive"]["http_status"]
     ordered = sorted(hosts.values(), key=lambda h: (-risk_rank.get(h["value"].lower(), 0), h["value"]))
 
     open_port_count = len({(ip, p["port"]) for ip, ports in ip_ports.items() for p in ports})
@@ -5793,7 +6255,19 @@ async def _attach_alert_findings(alerts: list[dict]) -> None:
     """Link every host row of the serialized alerts to its remediation finding, and
     leave out the hosts a person closed as a false positive: they count as not affected."""
     recs = {(r.domain_id, r.fingerprint): r for r in await Finding.filter(module=VULN_ALERT_MODULE)}
+    # How far each CVE is, per company: findings by status (a fixed one is no longer in `hosts`)
+    company_of = {d.id: (d.company.name if d.company else "")
+                  for d in await Domain.all().prefetch_related("company")}
+    progress: dict[str, dict[str, dict[str, int]]] = {}
+    for r in recs.values():
+        cve = (r.evidence or {}).get("cve")
+        if not cve:
+            continue
+        bucket = progress.setdefault(cve, {}).setdefault(
+            company_of.get(r.domain_id, ""), {"open": 0, "accepted": 0, "fixed": 0, "false_positive": 0})
+        bucket[r.status if r.status in bucket else "open"] += 1
     for a in alerts:
+        a["progress"] = progress.get(a["cve_id"], {})
         text = vuln_alerts.finding_text(a["cve_id"], a["title"])
         kept: list[dict] = []
         a["closed_hosts"] = []      # kept apart so the alert can still reopen them
@@ -5905,11 +6379,45 @@ def _alive_verdict(mod: dict, started) -> dict | None:
             "at": mod.get("checked_at") or (started.isoformat() if started else None)}
 
 
+def _alive_from_record(rec: dict | None) -> dict | None:
+    """The same verdict shape out of what the coverage pass (or a finished scan) remembered."""
+    if not isinstance(rec, dict) or rec.get("at") is None:
+        return None
+    return {"status": "up" if rec.get("alive") else "down", "reason": rec.get("reason"),
+            "http_status": rec.get("http_status"), "scheme": None, "at": rec.get("at")}
+
+
 async def _alive_states(hosts) -> dict[str, dict]:
-    """Up / down per host from its latest scan that ran the `alive` probe; "unchecked" when none did.
+    """Up / down per host from its latest scan that ran the `alive` probe, or from the last
+    probe the coverage pass made, whichever is newer; "unchecked" when neither exists.
     "down" is only a mark: nothing is resolved or removed because of it."""
-    return await _latest_module_verdicts(hosts, "alive", _alive_verdict, WAF_SCANS_PER_HOST,
-                                         {"status": "unchecked", "reason": None, "http_status": None, "at": None})
+    out = await _latest_module_verdicts(hosts, "alive", _alive_verdict, WAF_SCANS_PER_HOST,
+                                        {"status": "unchecked", "reason": None, "http_status": None, "at": None})
+    blob = await _coverage_json(COVERAGE_ALIVE_KEY)
+    for host, state in out.items():
+        remembered = _alive_from_record(blob.get(host))
+        if remembered and (state["status"] == "unchecked" or (remembered["at"] or "") > (state["at"] or "")):
+            out[host] = remembered
+    return out
+
+
+async def _backfill_alive_from_scans() -> int:
+    """Remember, for every host that has a scan with the alive probe, its latest verdict (what the
+    host lists read). Safe to repeat; run it once after this arrives, then scans and the coverage pass keep it current."""
+    names = {a.value.strip().lower() for a in await Asset.filter(type="subdomain")}
+    names |= {d.domain.strip().lower() for d in await Domain.all()}
+    states = {h: st for h, st in (await _latest_module_verdicts(
+        names, "alive", _alive_verdict, WAF_SCANS_PER_HOST, {})).items() if st.get("status")}
+    async with _coverage_lock:
+        stored = await _coverage_json(COVERAGE_ALIVE_KEY)
+        for host, st in states.items():
+            current = _alive_from_record(stored.get(host))
+            if current and (current["at"] or "") >= (st["at"] or ""):
+                continue
+            stored[host] = {"alive": st["status"] == "up", "at": st["at"], "reason": st["reason"],
+                            "http_status": st["http_status"]}
+        await _coverage_save(COVERAGE_ALIVE_KEY, stored)
+    return len(states)
 
 
 async def _waf_states(hosts) -> dict[str, dict]:
@@ -7291,6 +7799,16 @@ class SettingsUpdateRequest(BaseModel):
     fanout_max_targets: int | None = None
     fanout_scope: str | None = None
     fanout_ips_with_host: bool | None = None
+    coverage_auto_enabled: bool | None = None
+    coverage_window_start: str | None = None
+    coverage_window_end: str | None = None
+    coverage_timezone: str | None = None
+    coverage_daily_cap: int | None = None
+    coverage_batch: int | None = None
+    coverage_stale_days: int | None = None
+    coverage_include_ips: bool | None = None
+    coverage_recheck_down_days: int | None = None
+    coverage_company_cap: int | None = None
     ai_domain_suggestions: bool | None = None
     mobile_apps_by_name: bool | None = None
     browser_detect_enabled: bool | None = None
@@ -7343,6 +7861,49 @@ class SettingsUpdateRequest(BaseModel):
     def validate_chain_scope(cls, v: str | None) -> str | None:
         if v is not None and v not in ("new", "all"):
             raise ValueError("chain_eval_scope must be 'new' or 'all'")
+        return v
+
+    @field_validator("coverage_window_start", "coverage_window_end")
+    @classmethod
+    def validate_coverage_time(cls, v: str | None) -> str | None:
+        if v is not None and not coverage_auto.valid_hhmm(v):
+            raise ValueError("the coverage window needs HH:MM times")
+        return v.strip() if v else v
+
+    @field_validator("coverage_timezone")
+    @classmethod
+    def validate_coverage_tz(cls, v: str | None) -> str | None:
+        if v is not None and not coverage_auto.valid_timezone(v):
+            raise ValueError("coverage_timezone must be an IANA name such as America/Santiago")
+        return v
+
+    @field_validator("coverage_daily_cap", "coverage_company_cap")
+    @classmethod
+    def validate_coverage_caps(cls, v: int | None, info) -> int | None:
+        low = 1 if info.field_name == "coverage_daily_cap" else 0
+        if v is not None and not (low <= v <= 5000):
+            raise ValueError(f"{info.field_name} must be {low}..5000")
+        return v
+
+    @field_validator("coverage_batch")
+    @classmethod
+    def validate_coverage_batch(cls, v: int | None) -> int | None:
+        if v is not None and not (1 <= v <= 30):
+            raise ValueError("coverage_batch must be 1..30")
+        return v
+
+    @field_validator("coverage_stale_days")
+    @classmethod
+    def validate_coverage_stale(cls, v: int | None) -> int | None:
+        if v is not None and not (1 <= v <= 365):
+            raise ValueError("coverage_stale_days must be 1..365")
+        return v
+
+    @field_validator("coverage_recheck_down_days")
+    @classmethod
+    def validate_coverage_recheck(cls, v: int | None) -> int | None:
+        if v is not None and not (1 <= v <= 90):
+            raise ValueError("coverage_recheck_down_days must be 1..90")
         return v
 
     @field_validator("fanout_max_targets")
@@ -7438,6 +7999,16 @@ async def update_settings(request: SettingsUpdateRequest, user=Depends(require_r
         "fanout_max_targets": request.fanout_max_targets,
         "fanout_scope": request.fanout_scope,
         "fanout_ips_with_host": request.fanout_ips_with_host,
+        "coverage_auto_enabled": request.coverage_auto_enabled,
+        "coverage_window_start": request.coverage_window_start,
+        "coverage_window_end": request.coverage_window_end,
+        "coverage_timezone": request.coverage_timezone,
+        "coverage_daily_cap": request.coverage_daily_cap,
+        "coverage_batch": request.coverage_batch,
+        "coverage_stale_days": request.coverage_stale_days,
+        "coverage_include_ips": request.coverage_include_ips,
+        "coverage_recheck_down_days": request.coverage_recheck_down_days,
+        "coverage_company_cap": request.coverage_company_cap,
         "ai_domain_suggestions": request.ai_domain_suggestions,
         "mobile_apps_by_name": request.mobile_apps_by_name,
         "browser_detect_enabled": request.browser_detect_enabled,
@@ -7740,6 +8311,7 @@ EXPORT_SETS = {
     "findings": ("findings", FINDINGS_CSV_COLUMNS, _findings_export_rows),
     "scans": ("scans", SCANS_CSV_COLUMNS, _scans_export_rows),
     "emails": ("emails", EMAILS_CSV_COLUMNS, _emails_export_rows),
+    "cves": ("reports/cves", CVE_CSV_COLUMNS, _cve_export_rows),
 }
 
 
@@ -7750,6 +8322,7 @@ PREVIEW_COLUMNS = {
     "findings": ["host", "module", "risk", "status", "finding"],
     "scans": ["domain", "target", "kind", "status", "grade", "started_at"],
     "emails": ["email", "in_leak", "leak_records"],
+    "cves": ["company_name", "cve", "cvss", "kev", "host", "technology", "version", "status"],
 }
 PREVIEW_ROWS = 10
 
@@ -7773,7 +8346,10 @@ async def _chat_export(dataset: str, company: Company | None, raw_filters: list[
         route, _columns, build = spec
         everything = await build(companies)
         selected = _apply_filters(everything, wanted)
-        base = f"/api/companies/{company.id}/{route}/export" if company else f"/api/companies/{route}/export"
+        if dataset == "cves":
+            base = f"/api/reports/cves{f'?company_id={company.id}' if company else ''}"
+        else:
+            base = f"/api/companies/{company.id}/{route}/export" if company else f"/api/companies/{route}/export"
         name = _filtered_name(f"{safe}_{dataset}", wanted) + ".csv"
         result |= {"rows": len(selected), "rows_before_filters": len(everything)}
         if dataset == "hosts":
@@ -7805,6 +8381,9 @@ async def _chat_export(dataset: str, company: Company | None, raw_filters: list[
                                    for c, _op, _v in wanted}
         return out
     query = "&".join(["format=csv"] + [f"filter={quote(f'{c}:{o}:{v}', safe='')}" for c, o, v in wanted])
+    if "?" in base:        # the report URL already carries its company
+        base, _, own = base.partition("?")
+        query = f"{own}&{query}"
     label = f"{dataset} · {scope}" + (f" · {', '.join(result['filters'])}" if wanted else "")
     result |= {"ready": True, "note": "A download button is shown to the user. Do not write the file's "
                                        "contents in the chat; say what it contains and how many rows."}

@@ -110,6 +110,91 @@ const gradeChipBig = (g: string | null) =>
     !g && 'bg-dark-900 text-dark-500 border-dark-800',
   )
 
+interface CveReport {
+  totals: { cves: number; findings: number; open: number; accepted: number; fixed: number; false_positive: number
+            kev_open: number; affected_open: number; progress: number | null }
+  cves: { cve_id: string; title: string; cvss: number | null; epss: number | null; kev: boolean
+          open: number; accepted: number; fixed: number; false_positive: number; progress: number | null }[]
+}
+
+// CVEs that touch the company's hosts: how many, how far remediation is, the worst ones first
+function CveSection({ companyId, host }: { companyId: number; host: string }) {
+  const { t } = useTranslation()
+  const [report, setReport] = useState<CveReport | null>(null)
+  const [all, setAll] = useState(false)
+  useEffect(() => {
+    axios.get<CveReport>(`/api/companies/${companyId}/cve-report`, { params: host ? { host } : {} })
+      .then(({ data }) => setReport(data))
+      .catch(() => setReport(null))
+  }, [companyId, host])
+  if (!report || report.totals.cves === 0) return null
+  const tt = report.totals
+  const shown = all ? report.cves : report.cves.slice(0, 10)
+  const tile = (label: string, value: string | number, tone = 'text-dark-100') => (
+    <div className="rounded-lg border border-dark-800 bg-dark-900/40 px-3 py-2.5">
+      <div className="text-[11px] text-dark-500">{label}</div>
+      <div className={clsx('text-lg font-bold font-mono mt-0.5', tone)}>{value}</div>
+    </div>
+  )
+  return (
+    <div className="card space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <ShieldAlert className="w-4 h-4 text-red-600" />
+        <h3 className="text-[15px] font-semibold tracking-tight text-dark-100 flex-1">{t('companyReport.cve.title')}</h3>
+        <Link to={`/companies/${companyId}/remediations`} className="text-xs text-cyber-700 hover:underline">
+          {t('companyReport.cve.openRemediation')}
+        </Link>
+      </div>
+      <p className="text-xs text-dark-500">{t('companyReport.cve.hint')}</p>
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        {tile(t('companyReport.cve.cves'), tt.cves)}
+        {tile(t('companyReport.cve.open'), tt.open, tt.open ? 'text-red-700' : 'text-dark-100')}
+        {tile(t('companyReport.cve.kevOpen'), tt.kev_open, tt.kev_open ? 'text-red-700' : 'text-dark-100')}
+        {tile(t('companyReport.cve.fixed'), tt.fixed, 'text-emerald-700')}
+        {tile(t('companyReport.cve.progress'), tt.progress != null ? `${tt.progress}%` : '—')}
+      </div>
+      <table className="w-full text-sm">
+        <thead>
+          <tr className="text-left text-[10px] uppercase tracking-wider text-dark-500">
+            <th className="px-2 py-1.5">CVE</th><th className="px-2 py-1.5">CVSS</th><th className="px-2 py-1.5">EPSS</th>
+            <th className="px-2 py-1.5">{t('companyReport.cve.status')}</th><th className="px-2 py-1.5">{t('companyReport.cve.progress')}</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-dark-800">
+          {shown.map((e) => (
+            <tr key={e.cve_id}>
+              <td className="px-2 py-1.5">
+                <Link to={`/companies/${companyId}/remediations?cve=${encodeURIComponent(e.cve_id)}`}
+                      className="font-mono text-xs text-cyber-700 hover:underline">{e.cve_id}</Link>
+                {e.kev && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded-full font-semibold border bg-red-600 text-white border-red-600">KEV</span>}
+                <div className="text-xs text-dark-400 line-clamp-1">{e.title}</div>
+              </td>
+              <td className="px-2 py-1.5 font-mono text-xs">{e.cvss != null ? e.cvss.toFixed(1) : '—'}</td>
+              <td className="px-2 py-1.5 font-mono text-xs">{e.epss != null ? `${(e.epss * 100).toFixed(1)}%` : '—'}</td>
+              <td className="px-2 py-1.5 text-xs text-dark-300 whitespace-nowrap">
+                {t('companyReport.cve.counts', { open: e.open, accepted: e.accepted, fixed: e.fixed })}
+              </td>
+              <td className="px-2 py-1.5">
+                <div className="flex items-center gap-2">
+                  <div className="h-1.5 w-24 rounded-full bg-dark-800 overflow-hidden">
+                    <div className="h-full bg-emerald-500" style={{ width: `${e.progress ?? 0}%` }} />
+                  </div>
+                  <span className="text-xs font-mono text-dark-300">{e.progress != null ? `${e.progress}%` : '—'}</span>
+                </div>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {report.cves.length > 10 && (
+        <button onClick={() => setAll((v) => !v)} className="text-xs text-cyber-700 hover:underline">
+          {all ? t('vulnAlerts.less') : t('vulnAlerts.more', { count: report.cves.length })}
+        </button>
+      )}
+    </div>
+  )
+}
+
 function CategoryBreakdownCard({ totals }: { totals: CategoryTotals }) {
   const { t } = useTranslation()
   const labelOf = (key: string) => t(`companyReport.category.${key}`)
@@ -319,6 +404,7 @@ export default function CompanyReportView({ company, onBack, onOpenReport }: Pro
       )}
 
       {data && scanned.length > 0 && <CategoryBreakdownCard totals={data.category_totals} />}
+      {data && <CveSection companyId={company.id} host={hostFilter} />}
 
       {/* Per-domain cards */}
       {data?.domains.map((d) => {

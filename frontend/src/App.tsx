@@ -23,6 +23,7 @@ import SettingsView from './components/SettingsView'
 import AuditView from './components/AuditView'
 import ChangePasswordModal from './components/ChangePasswordModal'
 import ErrorBoundary from './components/ErrorBoundary'
+import { SkeletonCard, SkeletonTiles } from './components/ui'
 import axios from 'axios'
 import clsx from 'clsx'
 import {
@@ -75,8 +76,9 @@ function useCompany(companyId: string | undefined): CompanyState {
 function ResolvingCompany() {
   const { t } = useTranslation()
   return (
-    <div className="flex items-center justify-center py-24 text-sm text-dark-500 animate-pulse">
-      {t('nav.resolvingCompany')}
+    <div className="space-y-4" role="status" aria-label={t('nav.resolvingCompany')}>
+      <SkeletonCard lines={2} />
+      <SkeletonTiles />
     </div>
   )
 }
@@ -165,8 +167,9 @@ function ReportPage({ readOnly }: { readOnly: boolean }) {
   }
   if (!report) {
     return (
-      <div className="flex items-center justify-center py-24 text-sm text-dark-500 animate-pulse">
-        {t('nav.reportLoading')}
+      <div className="space-y-4" role="status" aria-label={t('nav.reportLoading')}>
+        <SkeletonCard lines={2} />
+        <SkeletonCard lines={5} />
       </div>
     )
   }
