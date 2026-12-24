@@ -140,12 +140,9 @@ def run(domain: str, raw: dict | None = None) -> dict[str, Any]:
         for issue in j["issues"]:
             findings.append(f"JWT issue ({j['key']}): {issue}")
 
-    if valid_count:
-        risk = "critical"
-    elif candidates:
-        risk = "high"
-    else:
-        risk = "low"
+    # Only a key the gateway accepted is a finding of weight; the rest are notes (a rejected key,
+    # a token without expiry) and must not inherit the module's worst risk.
+    risk = "critical" if valid_count else "low"
 
     return {
         "status": "ok",

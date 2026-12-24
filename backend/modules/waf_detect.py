@@ -200,11 +200,71 @@ def _check_waf(headers: dict, body: str, status_code: int) -> list[dict]:
     return detected
 
 
+# Behavioural probe: a WAF that wears no mark still answers an attack-looking request differently
+# from an ordinary one. The control carries the same parameter shape with a harmless value; the
+# attacks are inert strings (nothing is executed or exploited on the target), sent as plain GETs.
+BLOCK_STATUSES = frozenset({403, 406, 429, 501})
+BEHAVIOR_MIN_BLOCKED = 2          # kinds of attack that must be refused, with the control let through
+BEHAVIOR_TIMEOUT = 6
+CONTROL_PATH = "/?q=hello"
+ATTACK_PROBES: list[tuple[str, str]] = [
+    ("sqli", "/?id=1'%20OR%201=1--"),
+    ("xss", "/?q=%3Cscript%3Ealert(1)%3C/script%3E"),
+    ("traversal", "/?file=../../../../etc/passwd"),
+]
+SCANNER_UA = "sqlmap/1.7.2 (https://sqlmap.org)"
+
+
+def behavior_verdict(base_status: int | None, control_status: int | None,
+                     attack_statuses: dict[str, int | None]) -> dict | None:
+    """A detection when the host lets ordinary requests through but refuses at least two
+    kinds of attack. None when it blocks everything (the control included: rate limiting, a
+    wall for scanners) or when it did not answer: there is nothing to compare."""
+    if base_status is None or control_status is None:
+        return None
+    if base_status in BLOCK_STATUSES or control_status in BLOCK_STATUSES:
+        return None
+    refused = sorted(k for k, st in attack_statuses.items() if st in BLOCK_STATUSES)
+    if len(refused) < BEHAVIOR_MIN_BLOCKED:
+        return None
+    return {"name": "Unidentified WAF", "category": "WAF", "confidence": 60,
+            "signals": [f"behavior:{'+'.join(refused)}"], "source": "behavior"}
+
+
+def _behavior_probe(client, origin: str, base_status: int) -> list[dict]:
+    """The detections the behaviour gives away: a vendor when a block page names one, otherwise
+    an unidentified WAF. Never raises."""
+    statuses: dict[str, int | None] = {}
+    vendors: list[dict] = []
+
+    def get(path: str, headers: dict | None = None):
+        try:
+            return fetch(origin.rstrip("/") + path, client=client, timeout=BEHAVIOR_TIMEOUT,
+                         headers=headers or {"User-Agent": user_agent()})
+        except Exception:
+            return None
+
+    control = get(CONTROL_PATH)
+    control_status = control.status_code if control is not None else None
+    probes = [(kind, get(path)) for kind, path in ATTACK_PROBES]
+    probes.append(("scanner_ua", get(CONTROL_PATH, {"User-Agent": SCANNER_UA})))
+    for kind, resp in probes:
+        statuses[kind] = resp.status_code if resp is not None else None
+        if resp is not None and resp.status_code in BLOCK_STATUSES:
+            vendors += _check_waf(dict(resp.headers), resp.text, resp.status_code)
+    verdict = behavior_verdict(base_status, control_status, statuses)
+    if verdict is None:
+        return []
+    named = {v["name"]: v for v in vendors if v["category"] in ("WAF", "CDN/WAF")}
+    return list(named.values()) or [verdict]
+
+
 def run(domain: str) -> dict[str, Any]:
     findings: list[str] = []
     detected: list[dict] = []
     risk = "low"
     answered = False      # did the host answer at all? Without an answer there is no verdict
+    origin, base_status = None, None
     refresh_edge_ranges()    # the vendors' published ranges, for the DNS reconciliation afterwards
 
     # Normal request
@@ -216,6 +276,7 @@ def run(domain: str) -> dict[str, Any]:
                              headers={"User-Agent": user_agent()})
                 answered = True
                 if resp.status_code < 500:
+                    origin, base_status = url, resp.status_code
                     cands = _check_waf(dict(resp.headers), resp.text, resp.status_code)
                     for c in cands:
                         if c not in detected:
@@ -239,6 +300,12 @@ def run(domain: str) -> dict[str, Any]:
                     detected.append(c)
         except Exception:
             pass
+
+        # No mark anywhere: ask how it behaves under attack-looking requests
+        if origin and not any(d["category"] in ("WAF", "CDN/WAF") for d in detected):
+            for entry in _behavior_probe(client, origin, base_status):
+                if all(d["name"] != entry["name"] for d in detected):
+                    detected.append(entry)
 
     # Sort by confidence
     detected.sort(key=lambda x: x["confidence"], reverse=True)

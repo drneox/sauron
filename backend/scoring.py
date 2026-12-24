@@ -196,7 +196,7 @@ def _mobile_apps_finding_category(finding) -> str:
 
 
 def _js_secrets_finding_category(finding) -> str:
-    s = str(finding)
+    s = _LINE_TAG.sub("", str(finding)).strip()
     # What the bundle merely lists or mentions is inventory; only a secret or a readable source
     # map is an exposure.
     if s.startswith(("JS bundle exposes", "References to non-production")):

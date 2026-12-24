@@ -1464,9 +1464,9 @@ def _breach_evidence(text: str, mod: dict) -> dict | None:
 
 
 _JS_SECRET_LINES = (
-    (re.compile(r"^\d+ critical secret\(s\) found in JS files"), "critical"),
-    (re.compile(r"^\d+ high-severity secret\(s\) found in JS files"), "high"),
-    (re.compile(r"^\d+ potential secret\(s\) \(medium\) found in JS files"), "medium"),
+    (re.compile(r"^(?:\[[A-Z]+\]\s*)?\d+ critical secret\(s\) found in JS files"), "critical"),
+    (re.compile(r"^(?:\[[A-Z]+\]\s*)?\d+ high-severity secret\(s\) found in JS files"), "high"),
+    (re.compile(r"^(?:\[[A-Z]+\]\s*)?\d+ potential secret\(s\) \(medium\) found in JS files"), "medium"),
 )
 MAX_SECRET_EVIDENCE = 25
 

@@ -2,6 +2,8 @@ import ipaddress
 import unittest
 from unittest import mock
 
+import httpx
+
 from tortoise import Tortoise
 
 import main
@@ -156,3 +158,73 @@ class SharedFrontTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BehaviorTests(unittest.TestCase):
+    ATTACKS = ("sqli", "xss", "traversal", "scanner_ua")
+
+    def verdict(self, base=200, control=200, **attacks):
+        statuses = {k: attacks.get(k, 200) for k in self.ATTACKS}
+        return waf_detect.behavior_verdict(base, control, statuses)
+
+    def test_two_kinds_of_attack_refused_while_the_control_passes_is_a_waf(self):
+        v = self.verdict(sqli=403, xss=403)
+        self.assertEqual((v["name"], v["category"], v["source"]), ("Unidentified WAF", "WAF", "behavior"))
+        self.assertEqual(v["signals"], ["behavior:sqli+xss"])
+
+    def test_one_refusal_alone_is_not_enough(self):
+        self.assertIsNone(self.verdict(sqli=403))
+
+    def test_a_host_that_blocks_the_control_too_says_nothing(self):
+        self.assertIsNone(self.verdict(control=403, sqli=403, xss=403, traversal=403))
+        self.assertIsNone(self.verdict(control=429, sqli=429, xss=429))
+
+    def test_a_host_that_blocks_a_plain_request_says_nothing(self):
+        self.assertIsNone(self.verdict(base=403, sqli=403, xss=403))
+
+    def test_a_host_that_did_not_answer_says_nothing(self):
+        self.assertIsNone(waf_detect.behavior_verdict(None, 200, {"sqli": 403, "xss": 403}))
+        self.assertIsNone(waf_detect.behavior_verdict(200, None, {"sqli": 403, "xss": 403}))
+        self.assertIsNone(self.verdict(sqli=None, xss=None))
+
+    def test_ordinary_error_statuses_are_not_a_block(self):
+        self.assertIsNone(self.verdict(sqli=404, xss=400, traversal=500))
+
+
+class BehaviorProbeTests(unittest.TestCase):
+    def fake(self, blocked_markers, body="blocked", headers=None):
+        def fetch(url, **kw):
+            ua = (kw.get("headers") or {}).get("User-Agent", "")
+            hit = any(m in url for m in blocked_markers) or ("sqlmap" in ua and "scanner_ua" in blocked_markers)
+            return httpx.Response(403 if hit else 200, text=body if hit else "ok", headers=headers or {})
+        return fetch
+
+    def test_an_unmarked_waf_is_found_by_how_it_answers(self):
+        with mock.patch.object(waf_detect, "fetch", self.fake(["id=1", "%3Cscript"])):
+            out = waf_detect._behavior_probe(None, "https://x.example", 200)
+        self.assertEqual([d["name"] for d in out], ["Unidentified WAF"])
+
+    def test_a_block_page_that_names_the_vendor_wins_over_the_generic_verdict(self):
+        fake = self.fake(["id=1", "%3Cscript"], headers={"x-sucuri-id": "123"})
+        with mock.patch.object(waf_detect, "fetch", fake):
+            out = waf_detect._behavior_probe(None, "https://x.example", 200)
+        self.assertEqual([d["name"] for d in out], ["Sucuri"])
+
+    def test_a_site_that_answers_everything_alike_finds_nothing(self):
+        with mock.patch.object(waf_detect, "fetch", self.fake([])):
+            self.assertEqual(waf_detect._behavior_probe(None, "https://x.example", 200), [])
+
+    def test_a_failing_host_never_raises(self):
+        with mock.patch.object(waf_detect, "fetch", side_effect=httpx.ConnectError("down")):
+            self.assertEqual(waf_detect._behavior_probe(None, "https://x.example", 200), [])
+
+    def test_run_skips_the_probes_when_a_vendor_already_showed(self):
+        calls = []
+
+        def fetch(url, **kw):
+            calls.append(url)
+            return httpx.Response(200, text="ok", headers={"cf-ray": "abc", "server": "cloudflare"})
+        with mock.patch.object(waf_detect, "fetch", fetch):
+            out = waf_detect.run("app.example.com")
+        self.assertTrue(out["waf_found"])
+        self.assertFalse([u for u in calls if "q=hello" in u or "%3Cscript" in u])
