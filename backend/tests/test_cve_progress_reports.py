@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from tortoise import Tortoise
@@ -97,6 +98,13 @@ class CveProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(url.startswith(f"/api/reports/cves?company_id={self.company.id}&format=csv&filter="), url)
         self.assertEqual((await main._chat_export("cves", None, ["status:eq:fixed"]))["ready"], False)
 
+    async def test_the_hosts_report_is_one_row_per_host_and_the_ips_one_per_address(self):
+        ips = await main.report_dataset("ips", REQ, None, "json", 100, USER)
+        self.assertEqual(ips["columns"][2], "ip")
+        hosts = await main.report_dataset("hosts", REQ, self.company.id, "json", 100, USER)
+        names = [r["host"] for r in hosts["rows"]]
+        self.assertEqual(len(names), len(set(names)))
+
     async def test_an_unknown_report_is_refused(self):
         from fastapi import HTTPException
         with self.assertRaises(HTTPException):
@@ -105,3 +113,26 @@ class CveProgressTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AllRemediationsTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        main.SCANS.clear()
+        await Tortoise.init(db_url="sqlite://:memory:", modules={"models": ["db"]})
+        await Tortoise.generate_schemas()
+        for name, host in (("Acme", "a.acme.com"), ("Beta", "b.beta.com")):
+            c = await Company.create(name=name)
+            d = await Domain.create(company=c, domain=host.split(".", 1)[1])
+            await Finding.create(domain=d, fingerprint=host, module="headers", text=f"issue on {host}", host=host,
+                                 risk="high", category="misconfiguration", status="open",
+                                 first_seen_scan_id="s", last_seen_scan_id="s",
+                                 first_seen_at=datetime.now(timezone.utc), last_seen_at=datetime.now(timezone.utc))
+
+    async def asyncTearDown(self):
+        await Tortoise.close_connections()
+
+    async def test_the_all_companies_list_tags_each_group_and_sums_the_totals(self):
+        out = await main.all_remediations(None, USER)
+        self.assertEqual({d["company_name"] for d in out["domains"]}, {"Acme", "Beta"})
+        self.assertEqual((out["totals"]["open"], out["totals"]["by_risk"]["high"]), (2, 2))
+        self.assertIsNone(out["company_id"])
