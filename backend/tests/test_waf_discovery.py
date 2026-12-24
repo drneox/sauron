@@ -31,6 +31,65 @@ class CnameTests(unittest.TestCase):
         self.assertEqual(waf_detect.front_door_detections(["acme.mail.protection.outlook.com"], []), [])
 
 
+class EdgePlatformTests(unittest.TestCase):
+    def test_vercel_seen_by_the_probe_is_a_cdn_with_a_low_no_waf_finding(self):
+        resp = httpx.Response(200, text="ok", headers={"x-vercel-id": "gru1::abc", "server": "Vercel"})
+        with mock.patch.object(waf_detect, "fetch", return_value=resp):
+            out = waf_detect.run("site.example.com")
+        self.assertFalse(out["waf_found"])
+        self.assertTrue(out["cdn_found"])
+        self.assertEqual(out["cdn_names"], ["Vercel"])
+        self.assertEqual(len(out["findings"]), 1)
+        self.assertTrue(out["findings"][0].startswith("No WAF fingerprint detected behind Vercel"))
+        self.assertEqual(out["risk"], "low")
+
+    def test_a_cname_to_vercel_or_netlify_is_a_front_door(self):
+        names = {d["name"] for d in waf_detect.front_door_detections(["cname.vercel-dns.com.", "x.netlify.app"], [])}
+        self.assertEqual(names, {"Vercel", "Netlify"})
+
+    def test_the_fingerprint_names_them_too(self):
+        self.assertEqual(waf_detect.tech_vendor("Vercel")[0], "Vercel")
+        self.assertEqual(waf_detect.tech_vendor("Netlify")[1], "CDN/Hosting")
+
+
+class SeparateVerdictsTests(unittest.TestCase):
+    def verdict(self, **kw):
+        base = {"answered": True, "waf_found": False, "cdn_found": False, "cdn_names": [], "findings": []}
+        base.update(kw)
+        waf_detect.refresh_no_waf_finding(base)
+        return base
+
+    def test_nothing_in_front_is_medium(self):
+        v = self.verdict()
+        self.assertEqual(v["risk"], "medium")
+        self.assertTrue(v["findings"][0].startswith(waf_detect.NO_WAF_FINDING))
+
+    def test_a_cdn_without_a_waf_is_low_and_says_where(self):
+        v = self.verdict(cdn_found=True, cdn_names=["AWS CloudFront", "Fastly"])
+        self.assertEqual(v["risk"], "low")
+        self.assertIn("behind AWS CloudFront, Fastly", v["findings"][0])
+
+    def test_a_waf_means_no_finding_whatever_the_cdn(self):
+        for cdn in (False, True):
+            v = self.verdict(waf_found=True, cdn_found=cdn)
+            self.assertEqual((v["risk"], v["findings"]), ("low", []))
+
+    def test_a_host_that_never_answered_has_no_verdict(self):
+        v = self.verdict(answered=False)
+        self.assertEqual((v["risk"], v["findings"]), ("low", []))
+
+    def test_both_wordings_map_to_the_hardening_gap_and_to_pci(self):
+        import scoring
+        from modules import compliance
+        for text in (waf_detect.NO_WAF_FINDING + " — x", "No WAF fingerprint detected behind Vercel — x"):
+            self.assertEqual(scoring.finding_category("waf", text), "misconfiguration")
+            self.assertIn("PCI-DSS", compliance.frameworks_for("waf", text))
+
+    def test_other_findings_survive_a_refresh(self):
+        v = self.verdict(findings=["WAF detected: Cloudflare (confidence 80%)", "No WAF old text"], waf_found=True)
+        self.assertEqual(v["findings"], ["WAF detected: Cloudflare (confidence 80%)"])
+
+
 class IpRangeTests(unittest.TestCase):
     def test_an_ip_inside_a_published_range_names_the_vendor(self):
         nets = [("Cloudflare", "CDN/WAF", ipaddress.ip_network("104.16.0.0/13")),
@@ -60,12 +119,13 @@ class ReconcileDnsTests(unittest.TestCase):
         self.assertEqual(waf["findings"], ["WAF detected: Azure Front Door (DNS front door)"])
         self.assertEqual(waf["detected"][0]["source"], "dns")
 
-    def test_a_cdn_alone_clears_the_finding_without_claiming_a_waf(self):
+    def test_a_cdn_alone_leaves_a_low_finding_and_claims_no_waf(self):
         results = {"waf": unprotected(), "dns": {"records": {"CNAME": ["d111.cloudfront.net"]}}}
         waf_detect.reconcile_with_tech(results)
         self.assertFalse(results["waf"]["waf_found"])
         self.assertTrue(results["waf"]["cdn_found"])
-        self.assertEqual(results["waf"]["findings"], [])
+        self.assertEqual(len(results["waf"]["findings"]), 1)
+        self.assertEqual(results["waf"]["risk"], "low")
 
     def test_the_alive_probe_ips_count_too(self):
         nets = [("Fastly", "CDN", ipaddress.ip_network("151.101.0.0/16"))]
@@ -126,6 +186,24 @@ class SharedFrontTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(waf["detected"][0]["confidence"], 50)
         self.assertIn("www.acme.com", waf["detected"][0]["signals"][0])
         self.assertFalse([f for f in waf["findings"] if f.startswith(waf_detect.NO_WAF_FINDING)])
+
+    async def test_a_host_behind_a_cdn_still_inherits_the_waf_of_its_sibling(self):
+        await main._waf_shared_front(self.dom.id, "www.acme.com", self.protected())
+        results = self.bare()
+        results["waf"]["cdn_found"], results["waf"]["cdn_names"] = True, ["AWS CloudFront"]
+        waf_detect.refresh_no_waf_finding(results["waf"])
+        self.assertEqual(results["waf"]["risk"], "low")
+        await main._waf_shared_front(self.dom.id, "api.acme.com", results)
+        self.assertTrue(results["waf"]["waf_found"])
+        self.assertEqual(results["waf"]["findings"], ["WAF detected: Imperva / Incapsula (shared front door)"])
+
+    async def test_a_front_remembered_in_the_old_format_still_works(self):
+        from db import AppSetting
+        await AppSetting.create(key=main.WAF_FRONTS_KEY, value={str(self.dom.id): {
+            "ip:9.9.9.9": {"name": "Cloudflare", "category": "CDN/WAF", "host": "www.acme.com", "at": "2026-01-01T00:00:00+00:00"}}})
+        results = self.bare()
+        await main._waf_shared_front(self.dom.id, "api.acme.com", results)
+        self.assertEqual(results["waf"]["waf_names"], ["Cloudflare"])
 
     async def test_a_different_front_inherits_nothing(self):
         await main._waf_shared_front(self.dom.id, "www.acme.com", self.protected())

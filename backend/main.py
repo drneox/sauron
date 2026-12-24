@@ -6409,7 +6409,7 @@ def _waf_verdict(waf: dict, started) -> dict | None:
     # fingerprint, or both. Results saved before the fingerprint was folded in
     # have no `source` on their detections and were all the probe's.
     sources = {d.get("source") or "waf_probe" for d in (waf.get("detected") or [])
-               if isinstance(d, dict) and d.get("category") in ("WAF", "CDN/WAF", "CDN")}
+               if isinstance(d, dict) and d.get("category") in ("WAF", "CDN/WAF", "CDN", "CDN/Hosting")}
     source = None if not sources else ("both" if len(sources) > 1 else next(iter(sources)))
     return {"status": "yes" if waf.get("waf_found") else "no",
             "names": list(waf.get("waf_names") or [])[:4],
@@ -6436,26 +6436,33 @@ async def _waf_shared_front(domain_id: int | None, host: str, results: dict) -> 
         keys = waf_detect.front_keys(results)
         if not keys:
             return
-        protected = (waf.get("waf_found") or waf.get("cdn_found"))
         own = [d for d in (waf.get("detected") or []) if isinstance(d, dict)
-               and d.get("category") in ("WAF", "CDN/WAF", "CDN") and d.get("source") != "shared_front"]
+               and d.get("category") in ("WAF", "CDN/WAF", "CDN", "CDN/Hosting") and d.get("source") != "shared_front"]
         async with _waf_fronts_lock:
             row = await AppSetting.get_or_none(key=WAF_FRONTS_KEY)
             store = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
             mine = dict(store.get(str(domain_id)) or {})
             now = datetime.now(timezone.utc).isoformat()
             changed = False
-            if protected and own:
+            if own:
+                brief = [{"name": d["name"], "category": d["category"]} for d in own]
                 for k in keys:
-                    mine[k] = {"name": own[0]["name"], "category": own[0]["category"], "host": host, "at": now}
+                    mine[k] = {"seen": brief, "host": host, "at": now}
                 changed = True
-            elif not protected:
+            if not waf.get("waf_found"):
+                # WAF and CDN are separate verdicts: what a sibling on this front showed and this
+                # host did not, it inherits (a WAF is what is missing; a CDN only when none shows)
                 for k in keys:
                     hit = mine.get(k)
-                    if hit and hit.get("host") != host:
+                    if not hit or hit.get("host") == host:
+                        continue
+                    seen = hit.get("seen") or ([{"name": hit["name"], "category": hit["category"]}] if hit.get("name") else [])
+                    wanted = [d for d in seen if d["category"] in ("WAF", "CDN/WAF")
+                              or (not waf.get("cdn_found") and d["category"] in ("CDN", "CDN/Hosting"))]
+                    if wanted:
                         waf_detect.fold_in_detections(waf, [{
-                            "name": hit["name"], "category": hit["category"], "confidence": 50,
-                            "signals": [f"shared:{k} with {hit['host']}"], "source": "shared_front"}])
+                            "name": d["name"], "category": d["category"], "confidence": 50,
+                            "signals": [f"shared:{k} with {hit['host']}"], "source": "shared_front"} for d in wanted])
                         break
             if changed:
                 if len(mine) > WAF_FRONTS_PER_DOMAIN:
