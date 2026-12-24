@@ -1063,6 +1063,7 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
     # The technology fingerprint also knows WAFs and CDNs: a vendor it names
     # that the WAF probe missed must not leave the host reported as unprotected.
     waf_detect.reconcile_with_tech(results)
+    await _waf_shared_front(SCANS[scan_id].get("domain_id"), domain, results)
 
     # Aggregate summary — each step degrades independently instead of killing the scan
     all_findings = []
@@ -1463,9 +1464,9 @@ def _breach_evidence(text: str, mod: dict) -> dict | None:
 
 
 _JS_SECRET_LINES = (
-    (re.compile(r"^\d+ critical secret\(s\) found in JS files"), "critical"),
-    (re.compile(r"^\d+ high-severity secret\(s\) found in JS files"), "high"),
-    (re.compile(r"^\d+ potential secret\(s\) \(medium\) found in JS files"), "medium"),
+    (re.compile(r"^(?:\[[A-Z]+\]\s*)?\d+ critical secret\(s\) found in JS files"), "critical"),
+    (re.compile(r"^(?:\[[A-Z]+\]\s*)?\d+ high-severity secret\(s\) found in JS files"), "high"),
+    (re.compile(r"^(?:\[[A-Z]+\]\s*)?\d+ potential secret\(s\) \(medium\) found in JS files"), "medium"),
 )
 MAX_SECRET_EVIDENCE = 25
 
@@ -6408,13 +6409,69 @@ def _waf_verdict(waf: dict, started) -> dict | None:
     # fingerprint, or both. Results saved before the fingerprint was folded in
     # have no `source` on their detections and were all the probe's.
     sources = {d.get("source") or "waf_probe" for d in (waf.get("detected") or [])
-               if isinstance(d, dict) and d.get("category") in ("WAF", "CDN/WAF", "CDN")}
+               if isinstance(d, dict) and d.get("category") in ("WAF", "CDN/WAF", "CDN", "CDN/Hosting")}
     source = None if not sources else ("both" if len(sources) > 1 else next(iter(sources)))
     return {"status": "yes" if waf.get("waf_found") else "no",
             "names": list(waf.get("waf_names") or [])[:4],
             "cdn": list(waf.get("cdn_names") or [])[:4],
             "source": source,
             "at": started.isoformat() if started else None}
+
+
+WAF_FRONTS_KEY = "waf_fronts"
+WAF_FRONTS_PER_DOMAIN = 1500
+_waf_fronts_lock = asyncio.Lock()
+
+
+async def _waf_shared_front(domain_id: int | None, host: str, results: dict) -> None:
+    """Hosts of one company often sit behind the same front door (the same CNAME target or
+    IP), yet only some of them show it in their headers. Remember the front of every host where
+    a WAF or CDN was seen, and credit it to a sibling that answers from the same front without
+    showing anything, as an inference (source `shared_front`, confidence 50). Only what was
+    seen directly is remembered, never what was inferred. Never raises."""
+    try:
+        waf = results.get("waf")
+        if domain_id is None or not isinstance(waf, dict) or waf.get("status") != "ok":
+            return
+        keys = waf_detect.front_keys(results)
+        if not keys:
+            return
+        own = [d for d in (waf.get("detected") or []) if isinstance(d, dict)
+               and d.get("category") in ("WAF", "CDN/WAF", "CDN", "CDN/Hosting") and d.get("source") != "shared_front"]
+        async with _waf_fronts_lock:
+            row = await AppSetting.get_or_none(key=WAF_FRONTS_KEY)
+            store = dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+            mine = dict(store.get(str(domain_id)) or {})
+            now = datetime.now(timezone.utc).isoformat()
+            changed = False
+            if own:
+                brief = [{"name": d["name"], "category": d["category"]} for d in own]
+                for k in keys:
+                    mine[k] = {"seen": brief, "host": host, "at": now}
+                changed = True
+            if not waf.get("waf_found"):
+                # WAF and CDN are separate verdicts: what a sibling on this front showed and this
+                # host did not, it inherits (a WAF is what is missing; a CDN only when none shows)
+                for k in keys:
+                    hit = mine.get(k)
+                    if not hit or hit.get("host") == host:
+                        continue
+                    seen = hit.get("seen") or ([{"name": hit["name"], "category": hit["category"]}] if hit.get("name") else [])
+                    wanted = [d for d in seen if d["category"] in ("WAF", "CDN/WAF")
+                              or (not waf.get("cdn_found") and d["category"] in ("CDN", "CDN/Hosting"))]
+                    if wanted:
+                        waf_detect.fold_in_detections(waf, [{
+                            "name": d["name"], "category": d["category"], "confidence": 50,
+                            "signals": [f"shared:{k} with {hit['host']}"], "source": "shared_front"} for d in wanted])
+                        break
+            if changed:
+                if len(mine) > WAF_FRONTS_PER_DOMAIN:
+                    newest = sorted(mine.items(), key=lambda kv: kv[1].get("at") or "", reverse=True)
+                    mine = dict(newest[:WAF_FRONTS_PER_DOMAIN])
+                store[str(domain_id)] = mine
+                await AppSetting.update_or_create(key=WAF_FRONTS_KEY, defaults={"value": store})
+    except Exception:
+        logger.warning("Shared WAF front lookup failed", exc_info=True)
 
 
 WAF_OVERRIDES_KEY = "waf_overrides"

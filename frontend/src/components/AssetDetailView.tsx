@@ -1,16 +1,19 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router-dom'
-import { Company, HostDetail, ScanListItem } from '../types/report'
+import { Company, HostDetail, ScanListItem, ScanReport } from '../types/report'
 import { ExpandedHost, KindChip } from './hostTable'
 import { AttackBody } from './AttackSection'
 import { fmtShort, gradeChipColor, td, th } from './assetTable'
 import { aliveText } from './RemediationView'
-import { downloadFromApi, KeyValue, LinkifyText, RiskBadge, SectionCard } from './ui'
+import { downloadFromApi, KeyValue, LinkifyText, RiskBadge, SectionCard, SkeletonCard } from './ui'
+import ScoreCard from './sections/ScoreCard'
+import ScanSections from './ScanSections'
 import {
   ArrowLeft,
+  ChevronDown,
   Crosshair,
   FileDown,
   Fingerprint,
@@ -32,6 +35,74 @@ interface Props {
   hostValue: string
   readOnly?: boolean
   onBack: () => void
+}
+
+/** The latest finished scan of the host, with the same blocks as its scan report (grade, risks by
+ * module, technology fingerprint, WAF/CDN, ports, headers, TLS…), so the sheet does not send you
+ * to the report for the measured detail. The full report stays one click away. */
+function LastScanBlock({ scans }: { scans: ScanListItem[] }) {
+  const { t } = useTranslation()
+  const latest = useMemo(
+    () => scans
+      .filter((s) => s.status === 'completed' && s.kind !== 'discover' && s.kind !== 'agent')
+      .sort((a, b) => (b.started_at ?? '').localeCompare(a.started_at ?? ''))[0],
+    [scans],
+  )
+  const [report, setReport] = useState<ScanReport | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [open, setOpen] = useState(true)
+  const scanId = latest?.scan_id
+
+  useEffect(() => {
+    if (!scanId) { setReport(null); return }
+    let cancelled = false
+    setReport(null)
+    setFailed(false)
+    axios.get<ScanReport>(`/api/scan/${scanId}`)
+      .then(({ data }) => { if (!cancelled) setReport(data) })
+      .catch(() => { if (!cancelled) setFailed(true) })
+    return () => { cancelled = true }
+  }, [scanId])
+
+  if (!latest) return null
+  const when = latest.completed_at ?? latest.started_at
+  return (
+    <div className="space-y-4">
+      <div className="card flex flex-wrap items-center gap-3">
+        <button
+          onClick={() => setOpen((v) => !v)}
+          title={open ? t('dashboard.collapse') : t('dashboard.expand')}
+          className="flex items-center gap-2 text-left flex-1 min-w-0"
+        >
+          <ChevronDown className={clsx('w-4 h-4 text-dark-500 transition-transform duration-150', !open && '-rotate-90')} />
+          <h3 className="text-[15px] font-semibold tracking-tight text-dark-100">{t('hosts.detail.lastScan')}</h3>
+          {when && <span className="text-xs text-dark-500 font-mono">{fmtShort(when)}</span>}
+        </button>
+        {latest.grade && (
+          <span className={clsx('text-xs px-2 py-0.5 rounded-full font-semibold border', gradeChipColor(latest.grade))}>
+            {latest.grade}
+          </span>
+        )}
+        <Link to={`/report/${latest.scan_id}`} className="btn-secondary">
+          {t('hosts.detail.openReport')}
+        </Link>
+      </div>
+      {open && (failed ? (
+        <p className="text-xs text-dark-500 italic">{t('hosts.detail.lastScanError')}</p>
+      ) : !report ? (
+        <SkeletonCard lines={6} />
+      ) : (
+        <>
+          {report.scorecard && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <ScoreCard scorecard={report.scorecard} modules={report.modules} />
+            </div>
+          )}
+          <ScanSections modules={report.modules ?? ({} as ScanReport['modules'])} />
+        </>
+      ))}
+    </div>
+  )
 }
 
 export default function AssetDetailView({ company, hostValue, readOnly = false, onBack }: Props) {
@@ -182,6 +253,8 @@ export default function AssetDetailView({ company, hostValue, readOnly = false, 
           <SectionCard title={t('hosts.detail.attributes')} icon={<ScanSearch />}>
             <ExpandedHost host={host} companyId={detail.company_id} alive={detail.alive} />
           </SectionCard>
+
+          <LastScanBlock scans={hostScans} />
 
           <SectionCard title={t('hosts.detail.findings')} icon={<Siren />}>
             {(detail.related_findings ?? []).length === 0 ? (
