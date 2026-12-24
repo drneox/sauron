@@ -14,6 +14,9 @@ from modules.common import fetch, make_client, user_agent
 logger = logging.getLogger(__name__)
 
 NO_WAF_FINDING = "No WAF/CDN fingerprint detected"
+# An edge platform (Vercel, Netlify) is a CDN in front of the site, with its own DDoS mitigation:
+# it clears the "no WAF/CDN" finding like any CDN, without claiming a WAF.
+CDN_CATEGORIES = ("CDN", "CDN/Hosting")
 
 TIMEOUT = 10
 
@@ -200,6 +203,25 @@ def _check_waf(headers: dict, body: str, status_code: int) -> list[dict]:
     return detected
 
 
+def refresh_no_waf_finding(waf: dict) -> None:
+    """Write the "no WAF" finding, and the module's risk, from the verdict as it stands. WAF and
+    CDN are two separate verdicts: a CDN spreads and absorbs traffic, a WAF filters requests, so a
+    CDN does not stand in for one. With neither the origin has nothing in front (medium); behind a
+    CDN only, the gap is smaller (low); with a WAF there is no finding. The probe is passive
+    (headers, cookies, block pages): a transparent WAF leaves no trace, so this says "no
+    fingerprint", not "no WAF". A host that never answered has no web side to judge: no verdict."""
+    findings = [f for f in (waf.get("findings") or []) if not f.startswith("No WAF")]
+    waf["risk"] = "low"
+    if waf.get("answered", True) and not waf.get("waf_found"):
+        passive = " — passive checks only; a transparent WAF would not show"
+        if waf.get("cdn_found"):
+            findings.append(f"No WAF fingerprint detected behind {', '.join(waf.get('cdn_names') or [])}{passive}")
+        else:
+            findings.append(NO_WAF_FINDING + passive)
+            waf["risk"] = "medium"
+    waf["findings"] = findings
+
+
 # Behavioural probe: a WAF that wears no mark still answers an attack-looking request differently
 # from an ordinary one. The control carries the same parameter shape with a harmless value; the
 # attacks are inert strings (nothing is executed or exploited on the target), sent as plain GETs.
@@ -311,21 +333,13 @@ def run(domain: str) -> dict[str, Any]:
     detected.sort(key=lambda x: x["confidence"], reverse=True)
 
     waf_found = [d for d in detected if d["category"] in ("WAF", "CDN/WAF")]
-    cdn_found = [d for d in detected if d["category"] == "CDN"]
+    cdn_found = [d for d in detected if d["category"] in CDN_CATEGORIES]
     server_found = [d for d in detected if d["category"] == "Web Server"]
 
-    if not waf_found and not cdn_found:
-        # The probe is passive (headers, cookies, block pages): a transparent WAF leaves no trace,
-        # so this says "no fingerprint", not "no WAF". And a host that never answered (a nameserver,
-        # a dead host) has no web side to protect: no verdict at all.
-        if answered:
-            findings.append(NO_WAF_FINDING + " — passive checks only; a transparent WAF would not show")
-            risk = "medium"
-    else:
-        for w in waf_found:
-            findings.append(f"WAF detected: {w['name']} (confidence {w['confidence']}%)")
+    for w in waf_found:
+        findings.append(f"WAF detected: {w['name']} (confidence {w['confidence']}%)")
 
-    return {
+    result = {
         "status": "ok",
         "answered": answered,
         "detected": detected,
@@ -337,6 +351,8 @@ def run(domain: str) -> dict[str, Any]:
         "risk": risk,
         "findings": findings,
     }
+    refresh_no_waf_finding(result)
+    return result
 
 
 # WAFs and CDNs the technology fingerprint can name, as (pattern, name,
@@ -367,6 +383,8 @@ TECH_VENDORS: list[tuple[str, str, str]] = [
     (r"modsecurity|mod security", "ModSecurity", "WAF"),
     (r"stackpath", "StackPath", "CDN/WAF"),
     (r"alibaba cloud waf|aliyun waf", "Alibaba Cloud WAF", "WAF"),
+    (r"vercel", "Vercel", "CDN/Hosting"),
+    (r"netlify", "Netlify", "CDN/Hosting"),
     (r"cloudfront", "AWS CloudFront", "CDN"),
     (r"fastly", "Fastly", "CDN"),
     (r"azure cdn", "Azure CDN", "CDN"),
@@ -404,6 +422,8 @@ CNAME_FRONTS: list[tuple[str, str, str]] = [
     ("incapdns.net", "Imperva / Incapsula", "WAF"), ("impervadns.net", "Imperva / Incapsula", "WAF"),
     ("fastly.net", "Fastly", "CDN"),
     ("sucuri.net", "Sucuri", "WAF"),
+    ("vercel-dns.com", "Vercel", "CDN/Hosting"), ("netlify.com", "Netlify", "CDN/Hosting"),
+    ("netlify.app", "Netlify", "CDN/Hosting"),
     ("b-cdn.net", "BunnyCDN", "CDN"), ("cdn77.org", "CDN77", "CDN"), ("kxcdn.com", "KeyCDN", "CDN"),
     ("edgecastcdn.net", "Edgio", "CDN"), ("llnwd.net", "Edgio", "CDN"),
 ]
@@ -515,19 +535,19 @@ def fold_in_detections(waf: dict, entries: list[dict]) -> bool:
     if not added:
         return False
     waf_found = [d for d in detected if d["category"] in ("WAF", "CDN/WAF")]
-    cdn_found = [d for d in detected if d["category"] == "CDN"]
+    cdn_found = [d for d in detected if d["category"] in CDN_CATEGORIES]
     waf["waf_found"], waf["cdn_found"] = bool(waf_found), bool(cdn_found)
     waf["waf_names"] = [d["name"] for d in waf_found]
     waf["cdn_names"] = [d["name"] for d in cdn_found]
     # The verdict changed, so the findings written for the old one go
-    findings = [f for f in (waf.get("findings") or []) if not f.startswith(NO_WAF_FINDING)]
+    findings = [f for f in (waf.get("findings") or []) if not f.startswith("No WAF")]
     labels = {"technology_fingerprint": "technology fingerprint", "dns": "DNS front door",
-              "shared_front": "shared front door"}
+              "shared_front": "shared front door", "behavior": "behaviour"}
     for d in added:
         if d["category"] in ("WAF", "CDN/WAF"):
             findings.append(f"WAF detected: {d['name']} ({labels.get(d.get('source'), d.get('source'))})")
     waf["findings"] = findings
-    waf["risk"] = "low"
+    refresh_no_waf_finding(waf)
     return True
 
 

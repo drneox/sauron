@@ -84,12 +84,13 @@ class TechReconciliationTests(unittest.TestCase):
         self.assertEqual(waf["findings"], ["WAF detected: Imperva / Incapsula (technology fingerprint)"])
         self.assertEqual(waf["detected"][0]["signals"], ["technology:Imperva"])      # where it came from
 
-    def test_a_cdn_alone_clears_the_unprotected_finding_without_claiming_a_waf(self):
+    def test_a_cdn_alone_does_not_stand_in_for_a_waf_but_lowers_the_finding(self):
         results = {"waf": unprotected(), "tech": {"technologies": ["Amazon CloudFront"]}}
         waf_detect.reconcile_with_tech(results)
         waf = results["waf"]
         self.assertEqual((waf["waf_found"], waf["cdn_found"], waf["cdn_names"]), (False, True, ["AWS CloudFront"]))
-        self.assertEqual(waf["findings"], [])
+        self.assertEqual(len(waf["findings"]), 1)
+        self.assertTrue(waf["findings"][0].startswith("No WAF fingerprint detected behind AWS CloudFront"))
         self.assertEqual(waf["risk"], "low")
 
     def test_a_vendor_the_probe_already_found_is_not_counted_twice(self):

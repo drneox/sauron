@@ -909,6 +909,8 @@ const en = {
       ips: 'Resolved IPs',
       http: 'HTTP status',
       hostStatus: 'Host status',
+      lastScan: 'Last scan',
+      lastScanError: 'Could not load the details of the last scan.',
       firstSeen: 'First seen',
       lastSeen: 'Last seen',
       technologies: 'Technologies',
@@ -1438,6 +1440,7 @@ const en = {
       sev: { critical: 'critical', high: 'high', medium: 'medium' },
       discoveryPass: 'Discovery pass — inventory only, no rating',
       moduleRisks: 'Module Risks',
+      risk: { low: 'Low', medium: 'Medium', high: 'High', critical: 'Critical' },
     },
     findings: {
       title: 'Findings',
@@ -2668,6 +2671,8 @@ const es: typeof en = {
       ips: 'IPs resueltas',
       http: 'Estado HTTP',
       hostStatus: 'Estado del host',
+      lastScan: 'Último escaneo',
+      lastScanError: 'No se pudo cargar el detalle del último escaneo.',
       firstSeen: 'Primera vez visto',
       lastSeen: 'Última vez visto',
       technologies: 'Tecnologías',
@@ -3197,6 +3202,7 @@ const es: typeof en = {
       sev: { critical: 'crítico', high: 'alto', medium: 'medio' },
       discoveryPass: 'Pasada de descubrimiento — solo inventario, sin calificación',
       moduleRisks: 'Riesgos por módulo',
+      risk: { low: 'Bajo', medium: 'Medio', high: 'Alto', critical: 'Crítico' },
     },
     findings: {
       title: 'Hallazgos',
