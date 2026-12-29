@@ -21,9 +21,10 @@ const slot = () => new Promise((resolve) => {
 })
 const release = () => { running -= 1; const next = waiting.shift(); if (next) next() }
 
-// A browser that cannot even start (no process slots or memory left) will not recover on
-// its own: answer, then exit so Docker restarts the container clean.
-const FATAL_LAUNCH = /Failed to launch the browser process|Cannot fork|EAGAIN|ENOMEM/i
+// A browser that cannot start because the container ran out of process slots or memory will
+// not recover on its own: once no other request is in flight, exit so Docker restarts it clean.
+// Any other launch failure only fails that one request.
+const FATAL_LAUNCH = /Cannot fork|EAGAIN|ENOMEM/
 
 // Kill the whole browser, not only ask it to close: a page that hangs past the hard
 // timeout used to leave its Chromium (and its threads) behind for good.
@@ -84,8 +85,11 @@ const server = http.createServer(async (req, res) => {
     send(res, 200, { status: message === 'timeout' ? 'timeout' : 'error', error: message.slice(0, 200), technologies: [] })
     if (message === 'timeout' && driver) await dispose(driver)
     if (FATAL_LAUNCH.test(message)) {
-      console.error('browser cannot start; exiting so the container restarts clean')
-      setTimeout(() => process.exit(1), 100)
+      console.error('browser cannot start (no process slots or memory); restarting once idle')
+      const exitWhenIdle = () => (running <= 1 && waiting.length === 0 ? process.exit(1) : setTimeout(exitWhenIdle, 1000))
+      setTimeout(exitWhenIdle, 100)
+    } else if (message !== 'timeout') {
+      console.error(`detect failed: ${message.split('\n')[0].slice(0, 160)}`)
     }
   } finally {
     release()
