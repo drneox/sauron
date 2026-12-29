@@ -124,6 +124,20 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((rec.status, rec.status_before, rec.offline_since), ("accepted", None, None))
 
 
+class ModuleScanTests(unittest.TestCase):
+    def test_a_cve_rescan_records_the_host_status_and_brings_findings_back(self):
+        async def go():
+            _, dom = await _setup({"old.example.com": DOWN})
+            f = await _finding(dom, "old.example.com", "vuln_alert", "CVE-2025-0001 — x", category="vulnerability")
+            await main._sync_offline_findings()
+            held = (await Finding.get(id=f.id)).status
+            result = {"kind": "module", "domain": "old.example.com",
+                      "modules": {"alive": {"status": "ok", "alive": True, "checked_at": T1}}}
+            await main._record_alive_from_scan(result)
+            return held, (await Finding.get(id=f.id)).status
+        self.assertEqual(run(go), ("offline", "open"))
+
+
 class StatusTests(unittest.TestCase):
     def test_only_false_positive_while_offline(self):
         async def go():
