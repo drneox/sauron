@@ -7,6 +7,9 @@ ProjectDiscovery httpx's Wappalyzer-based detection when that tool is present.
 Result keys consumed elsewhere:
   technologies  sorted list of names (asset inventory, smart_fuzz hints, nuclei tags)
   versions      {name: version} for the ones whose version could be read
+  sources       {name: [who said it]}: header:<name>, cookie, html, generator, httpx, browser,
+                nuclei:<template> (shown with the technology, so a surprising one is explained)
+  status        "blocked" when the host answered with a WAF / bot challenge page: nothing read
 """
 import copy
 import httpx
@@ -16,8 +19,8 @@ import threading
 import time
 from typing import Any
 
-from modules import browser_detect, tools_runner
-from modules.common import SSRFBlocked, fetch, user_agent
+from modules import browser_detect, tools_runner, version_probe
+from modules.common import SSRFBlocked, fetch, is_challenge_page, user_agent
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +135,9 @@ _WP_CORE_VER_RE = re.compile(
 )
 _WP_PLUGIN_RE = re.compile(r"wp-content/plugins/([\w\-]+)/[^\"'\s>]*?\?ver=(\d+(?:\.\d+)+)", re.IGNORECASE)
 _WP_THEME_RE = re.compile(r"wp-content/themes/([\w\-]+)/[^\"'\s>]*?\?ver=(\d+(?:\.\d+)+)", re.IGNORECASE)
+# Plugins and themes the page loads, with or without ?ver= (their readme.txt / style.css may say it)
+_WP_PLUGIN_SLUG_RE = re.compile(r"wp-content/plugins/([\w\-]+)/", re.IGNORECASE)
+_WP_THEME_SLUG_RE = re.compile(r"wp-content/themes/([\w\-]+)/", re.IGNORECASE)
 MAX_WP_EXTENSIONS = 15
 
 # Wappalyzer (httpx -tech-detect) names → the names used above.
@@ -165,6 +171,18 @@ def _generators(html: str) -> list[tuple[str, str | None]]:
         if canonical:
             out.append((canonical, vm.group(2) if vm else None))
     return out
+
+
+def server_technology(server: str) -> tuple[str | None, str | None]:
+    """(technology, version) a Server header value names ("Apache/2.4.41 (Ubuntu)" →
+    ("Apache", "2.4.41")), with the same patterns as the web fingerprint."""
+    value = (server or "").lower()
+    name = next((t for t, src, pat in TECH_PATTERNS if src == "server" and re.search(pat, value)), None)
+    if not name:
+        return None, None
+    version = next((m.group(1) for t, src, pat in VERSION_PATTERNS
+                    if t == name and src == "server" and (m := re.search(pat, value))), None)
+    return name, version
 
 
 def extract_versions(headers_lower: dict[str, str], html: str) -> dict[str, str]:
@@ -223,6 +241,17 @@ def extract_wp_extensions(html: str) -> dict[str, str]:
             if name not in found and len(found) < MAX_WP_EXTENSIONS:
                 found[name] = ver
     return found
+
+
+def wp_extension_candidates(html: str, known: set[str]) -> list[str]:
+    """"<slug> (WP plugin|theme)" names the page loads that are not already known, capped."""
+    out: list[str] = []
+    for regex, label in ((_WP_PLUGIN_SLUG_RE, "WP plugin"), (_WP_THEME_SLUG_RE, "WP theme")):
+        for slug in regex.findall(html):
+            name = f"{slug.lower()} ({label})"
+            if name not in known and name not in out and len(out) < MAX_WP_EXTENSIONS:
+                out.append(name)
+    return out
 
 
 def generator_technologies(html: str) -> set[str]:
@@ -284,6 +313,17 @@ def _detect(domain: str) -> dict[str, Any]:
             headers_lower = {k.lower(): v.lower() for k, v in resp.headers.items()}
             html = resp.text[:200000]  # WordPress asset URLs can sit well past the first 50KB
 
+            # A WAF block or bot-challenge page is not the site: fingerprinting it would name the
+            # vendor's page stack (a PHP captcha in front of an ASP.NET site). Nothing is read.
+            challenge = is_challenge_page(resp.text)
+            if challenge:
+                result["status"] = "blocked"
+                result["blocked_by"] = challenge
+                result["findings"].append(
+                    f"[INFO] {url} answered with a WAF / bot challenge page ('{challenge}') — "
+                    "technologies not read this time")
+                break
+
             result["server"] = resp.headers.get("Server") or resp.headers.get("server")
             result["powered_by"] = resp.headers.get("X-Powered-By") or resp.headers.get("x-powered-by")
 
@@ -303,34 +343,43 @@ def _detect(domain: str) -> dict[str, Any]:
                 if not cookie_info["httponly"]:
                     result["findings"].append(f"Cookie '{cookie.name}' missing HttpOnly flag")
 
-            # Technology detection
-            detected = set()
+            # Technology detection. Every name keeps who said it, so a surprising one can be
+            # explained: header:<name>, cookie, html, generator, httpx, browser, nuclei:<template>.
+            detected: set[str] = set()
+            sources: dict[str, list[str]] = {}
+
+            def seen(name: str, source: str) -> None:
+                detected.add(name)
+                if source not in sources.setdefault(name, []):
+                    sources[name].append(source)
+
             html_lower = html[:50000].lower()
             cookies_text = " ".join(cookie_names)
             for tech, source, pattern in TECH_PATTERNS:
                 if source == "html":
-                    text = html_lower
+                    text, label = html_lower, "html"
                 elif source == "cookies":
-                    text = cookies_text
-                elif source in headers_lower:
-                    text = headers_lower[source]
+                    text, label = cookies_text, "cookie"
                 else:
-                    text = ""
+                    text, label = headers_lower.get(source, ""), f"header:{source}"
                 if text and re.search(pattern, text, re.IGNORECASE):
-                    detected.add(tech)
+                    seen(tech, label)
 
-            detected |= generator_technologies(html)
+            for name in generator_technologies(html):
+                seen(name, "generator")
             versions = extract_versions(headers_lower, html)
             for name, ver in extract_wp_extensions(html).items():
-                detected.add(name)
+                seen(name, "html")
                 versions[name] = ver
-            detected |= set(versions)
+            for name in versions:
+                if name not in detected:
+                    seen(name, "html")
 
             # Wappalyzer-based enrichment; header/HTML readings win on conflicts.
             enriched, httpx_status = _httpx_enrich(domain)
             result["httpx"] = httpx_status
             for name, ver in enriched.items():
-                detected.add(name)
+                seen(name, "httpx")
                 if ver and name not in versions:
                     versions[name] = ver
 
@@ -339,7 +388,7 @@ def _detect(domain: str) -> dict[str, Any]:
             if browser_status != "skipped":
                 result["browser"] = browser_status
             for name, ver in browser.items():
-                detected.add(name)
+                seen(name, "browser")
                 if ver and name not in versions:
                     versions[name] = ver
 
@@ -349,8 +398,22 @@ def _detect(domain: str) -> dict[str, Any]:
                     versions["WordPress"] = wp
                     result.setdefault("versions_from", {})["WordPress"] = "feed"
 
+            # Still no version: nuclei's own detection templates for exactly these technologies
+            # (a plugin's readme.txt, a product's version endpoint…). Fills in, never overrides;
+            # a plugin the page loads only joins the inventory when its version was read.
+            missing = [t for t in sorted(detected) if not versions.get(t)]
+            if "WordPress" in detected:
+                missing += wp_extension_candidates(html, set(detected))
+            probed, probe_status = version_probe.run(url, missing)
+            result["version_probe"] = probe_status
+            for name, hit in probed.items():
+                seen(name, f"nuclei:{hit['template']}")
+                versions[name] = hit["version"]
+                result.setdefault("versions_from", {})[name] = f"nuclei:{hit['template']}"
+
             result["technologies"] = sorted(detected)
             result["versions"] = versions
+            result["sources"] = {name: sources[name] for name in result["technologies"]}
 
             # Risk: exposing server version
             server = result["server"] or ""
