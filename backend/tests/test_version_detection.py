@@ -388,10 +388,12 @@ class AssetCandidateTests(unittest.IsolatedAsyncioTestCase):
             "exposed": {"exposed": [{"path": "/composer.lock", "packages": [
                 {"package": "laravel/framework", "version": "8.83.1", "ecosystem": "composer"}]}]},
         })
-        self.assertEqual(techs["OpenSSH"], {"category": "service", "version": "8.9p1", "source": "banner:22"})
-        self.assertEqual(techs["Postfix"], {"category": "service"})
+        self.assertEqual(techs["OpenSSH"], {"category": "service", "version": "8.9p1", "source": "banner:22",
+                                            "detected_by": ["banner:22"]})
+        self.assertEqual(techs["Postfix"], {"category": "service", "detected_by": ["banner:25"]})
         self.assertEqual(techs["laravel/framework (composer)"],
-                         {"category": "dependency", "version": "8.83.1", "source": "/composer.lock"})
+                         {"category": "dependency", "version": "8.83.1", "source": "/composer.lock",
+                          "detected_by": ["/composer.lock"]})
 
     async def test_a_banner_fills_in_but_never_replaces_the_web_version(self):
         techs = self.wanted({

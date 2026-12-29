@@ -211,6 +211,10 @@ export interface TechResult {
   status: string
   technologies: string[]
   versions?: Record<string, string>
+  /** Who said each technology: header:<name>, cookie, html, generator, httpx, browser, nuclei:<template> */
+  sources?: Record<string, string[]>
+  /** Set when the host answered with a WAF / bot challenge page (status "blocked") */
+  blocked_by?: string
   server: string | null
   powered_by: string | null
   cookies: { name: string; secure: boolean; httponly: boolean; samesite: string | null }[]
