@@ -810,6 +810,16 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
       if (out.not_queued) setRescanMsg(t('vulnAlerts.rescanAll.leftOut', { count: out.not_queued }))
     }
   }
+  // One host only: the same light scan, and the same progress bar shows its batch
+  const [rescanHost, setRescanHost] = useState<string | null>(null)
+  const rescanOne = async (host: string) => {
+    if (!window.confirm(t('vulnAlerts.rescan.confirmOne', { host }))) return
+    setRescanHost(host)
+    setRescanMsg('')
+    const out = await vulns.rescan(alert.cve_id, [], [host])
+    setRescanHost(null)
+    if (out) setRescanNonce((n) => n + 1)
+  }
   // Affected / not affected / automatic, by hand; "not affected" is the false positive of the finding
   const setState = async (h: VulnHost, pick: string) => {
     if (!h.finding) return
@@ -977,6 +987,11 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
                 )}
                 {!readOnly && (
                   <td className={td}>
+                    <div className="flex items-center gap-1">
+                      <button className={btn} disabled={rescanning || rescanHost !== null} onClick={() => rescanOne(h.host)}
+                              title={t('vulnAlerts.rescan.oneTitle')}>
+                        {rescanHost === h.host ? '…' : t('vulnAlerts.rescan.one')}
+                      </button>
                     {h.finding && (
                       <div className="flex items-center gap-1">
                         {h.finding.status === 'open' ? (
@@ -1004,6 +1019,7 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
                         )}
                       </div>
                     )}
+                    </div>
                   </td>
                 )}
               </tr>
