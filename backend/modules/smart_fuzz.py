@@ -68,6 +68,18 @@ _WALL_CHECK_MIN_PROBES = 40
 _WALL_SUPPRESS_RATIO = 0.9
 # A host that stops answering turns every probe into an 8 s timeout: 2,000
 # probes over 12 workers is ~22 minutes of waiting for nothing. Cut instead.
+# Same-run clusters the random-path baseline cannot see: a site that answers any word with a
+# page built from it (/<username> profiles, /<slug> catalogues) has no random-path catch-all,
+# but every dictionary word that is also a username is a real, templated, meaningless page.
+_ECHO_CLUSTER_MIN = 3        # hits whose title is one template with the requested word in it
+_TITLE_CLUSTER_MIN = 10      # HTML hits with exactly the same title (one app shell)
+_REDIRECT_CLUSTER_MIN = 5    # hits redirecting to one same target
+_TITLE_RE = re.compile(rb"<title[^>]*>(.{0,200}?)</title>", re.IGNORECASE | re.DOTALL)
+# Where an application sends a request it could not serve: not evidence the path exists
+_ERROR_TARGET_RE = re.compile(r"^(?:https?://[^/]+)?/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:50\d|40\d|50x|error|errors?/\S*|"
+                              r"not[-_]?found|page[-_]?not[-_]?found)(?:\.html?|\.php|\.aspx)?(?:[/?#].*)?$",
+                              re.IGNORECASE)
+
 _ERROR_CHECK_MIN_PROBES = 30
 _ERROR_RATIO = 0.5          # this share of the probes so far failed ...
 _ERROR_STREAK = 20          # ... or this many failed in a row
@@ -333,7 +345,12 @@ async def _probe_path(
             if not _content_validates(path, body_text):
                 return None
             evidence = body_text[:150].replace("\n", " ").strip()
-            return _make_hit(path, url, code, body_size, severity, directed, evidence)
+            hit = _make_hit(path, url, code, body_size, severity, directed, evidence)
+            if _is_html_response(content_type) or body_text.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
+                title = page_title(body)
+                if title:
+                    hit["_title"] = title     # internal, for the same-run template check
+            return hit
 
         # ── Redirects: record as informational (target may sit behind login) ──
         if code in (301, 302, 303, 307, 308):
@@ -354,9 +371,15 @@ async def _probe_path(
             if baseline.get("redirect_wall_target") and norm_location == baseline["redirect_wall_target"]:
                 stats["wall_redirect"] += 1
                 return None
+            # Sent to an error page (/500, /404, /error…): the app could not serve it
+            if _ERROR_TARGET_RE.match(location.strip()):
+                stats["error_redirect"] = stats.get("error_redirect", 0) + 1   # not a WAF: kept apart
+                return None
             if _base_severity(path) in ("critical", "high", "medium"):
-                return _make_hit(path, url, code, body_size, "low", directed,
-                                 f"redirect -> {location[:120]}")
+                hit = _make_hit(path, url, code, body_size, "low", directed,
+                                f"redirect -> {location[:120]}")
+                hit["_location"] = norm_location
+                return hit
             return None
 
         # ── 401 / 403: exists but protected — only meaningful if the server
@@ -390,6 +413,67 @@ async def _probe_path(
             return None
 
         return None
+
+
+def page_title(body: bytes) -> str | None:
+    """The page's <title>, whitespace collapsed."""
+    m = _TITLE_RE.search(body[:20000])
+    if not m:
+        return None
+    title = re.sub(r"\s+", " ", m.group(1).decode("utf-8", errors="replace")).strip()
+    return title or None
+
+
+def _template_of(path: str, title: str) -> str | None:
+    """The title with the requested word taken out, when the page repeats it ("Perfil | $bank"
+    for /bank → "perfil | ${word}"); None when the title does not contain the word."""
+    word = path.strip("/").rsplit("/", 1)[-1]
+    if len(word) < 1:
+        return None
+    lowered = title.lower()
+    w = word.lower()
+    if w not in lowered:
+        return None
+    return re.sub(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", "{word}", lowered)
+
+
+def drop_template_clusters(found: list[dict]) -> tuple[list[dict], list[str]]:
+    """(kept, notes). Hits that are one templated page answering any word, one app shell, or
+    one redirect target are the site's routing, not discovered paths."""
+    notes: list[str] = []
+    drop: set[int] = set()
+
+    echo: dict[str, list[int]] = {}
+    titles: dict[str, list[int]] = {}
+    targets: dict[str, list[int]] = {}
+    for i, f in enumerate(found):
+        title = f.get("_title")
+        if title:
+            template = _template_of(f["path"], title)
+            if template and "{word}" in template:
+                echo.setdefault(template, []).append(i)
+            titles.setdefault(title.lower(), []).append(i)
+        if f.get("_location"):
+            targets.setdefault(f["_location"], []).append(i)
+
+    for template, idx in echo.items():
+        if len(idx) >= _ECHO_CLUSTER_MIN:
+            drop.update(idx)
+            notes.append(f"[INFO] Ignored {len(idx)} path(s) answered with one page built from the requested "
+                         f"word ('{template[:80]}') — a dynamic route (profiles, slugs), not real paths")
+    for title, idx in titles.items():
+        rest = [i for i in idx if i not in drop]
+        if len(rest) >= _TITLE_CLUSTER_MIN:
+            drop.update(rest)
+            notes.append(f"[INFO] Ignored {len(rest)} path(s) answered with the same page "
+                         f"('{title[:80]}') — the application's shell, not real paths")
+    for target, idx in targets.items():
+        rest = [i for i in idx if i not in drop]
+        if len(rest) >= _REDIRECT_CLUSTER_MIN:
+            drop.update(rest)
+            notes.append(f"[INFO] Ignored {len(rest)} path(s) that all redirect to {target[:80]} — "
+                         "the site's default redirect, not real paths")
+    return [f for i, f in enumerate(found) if i not in drop], notes
 
 
 def _make_hit(path, url, status, size, severity, directed, evidence) -> dict:
@@ -469,7 +553,8 @@ async def _run_async(
 ) -> dict[str, Any]:
     base_url = f"https://{domain}"
     limits = httpx.Limits(max_connections=25, max_keepalive_connections=10)
-    stats = {"requests": 0, "errors": 0, "error_streak": 0, "waf_pages": 0, "wall_403": 0, "wall_redirect": 0}
+    stats = {"requests": 0, "errors": 0, "error_streak": 0, "waf_pages": 0, "wall_403": 0, "wall_redirect": 0,
+             "error_redirect": 0}
     async with make_async_client(
         timeout=httpx.Timeout(_PROBE_TIMEOUT),
         headers={"User-Agent": user_agent()},
@@ -510,8 +595,11 @@ async def _run_async(
     if suppressed_count:
         logger.info(f"[smart_fuzz] {domain}: suppressing {suppressed_count} 401/403 hit(s) sharing an identical body")
         found = [f for f in found if f.get("_hash") not in wall_hashes]
+    found, cluster_notes = drop_template_clusters(found)
     for f in found:
         f.pop("_hash", None)
+        f.pop("_title", None)
+        f.pop("_location", None)
 
     _conf_directed = {True: 0, False: 1}
     found.sort(key=lambda x: (-SEVERITY_ORDER.get(x["severity"], 0), _conf_directed[x["directed"]]))
@@ -537,6 +625,10 @@ async def _run_async(
             f"[INFO] Suppressed {suppressed_count} sensitive-path 401/403 hit(s) sharing an "
             "identical response body — WAF/catch-all wall, not confirmed paths"
         )
+    findings.extend(cluster_notes)
+    if stats["error_redirect"]:
+        findings.append(f"[INFO] Ignored {stats['error_redirect']} path(s) redirected to an error page "
+                        "(/500, /404, /error…) — the application could not serve them, they are not real paths")
     for f in found:
         if f["severity"] in ("critical", "high", "medium"):
             tag = " [LLM-directed]" if f["directed"] else ""
