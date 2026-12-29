@@ -27,6 +27,7 @@ import random
 import string
 from typing import Any
 
+from modules import manifests
 from modules.common import afetch, make_async_client, user_agent
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,8 @@ SENSITIVE_PATHS = [
     ("/.DS_Store",              ".DS_Store (file list leak)",          "medium"),
     ("/package.json",           "package.json exposed (deps)",         "medium"),
     ("/composer.json",          "composer.json exposed",               "medium"),
+    ("/composer.lock",          "composer.lock exposed (exact dependency versions)", "medium"),
+    ("/package-lock.json",      "package-lock.json exposed (exact dependency versions)", "medium"),
     ("/yarn.lock",              "yarn.lock exposed",                   "low"),
     ("/Makefile",               "Makefile exposed",                    "low"),
     ("/.well-known/security.txt", "security.txt (positive)",          "info"),
@@ -186,6 +189,8 @@ CONTENT_SIGNATURES: dict[str, list[str]] = {
     "/docker-compose.yaml": ["version:", "services:", "image:"],
     "/package.json":        ['"name"', '"version"', '"dependencies"', '"scripts"'],
     "/composer.json":       ['"name"', '"require"', '"autoload"'],
+    "/composer.lock":       ['"packages"', '"content-hash"'],
+    "/package-lock.json":   ['"lockfileVersion"', '"packages"', '"dependencies"'],
     "/appsettings.json":    ['"ConnectionStrings"', '"Logging"', '"AllowedHosts"', '"AppSettings"'],
     "/config.json":         ['{'],        # any JSON is better than HTML
     "/secrets.json":        ['{'],
@@ -227,6 +232,7 @@ _NON_HTML_PATHS = frozenset([
     "/.git/HEAD", "/.git/config", "/.git/COMMIT_EDITMSG", "/.git/logs/HEAD",
     "/.svn/entries", "/.svn/wc.db",
     "/Dockerfile", "/Makefile",
+    "/composer.lock", "/yarn.lock",
 ])
 
 # WAF / CDN response headers that indicate a platform-level 403 block
@@ -615,7 +621,7 @@ def _make_result(
     snippet = None
     if body_text and severity not in ("info",):
         snippet = body_text[:150].replace("\n", " ").strip() or None
-    return {
+    result = {
         "path": path,
         "url": url,
         "status": status,
@@ -626,6 +632,12 @@ def _make_result(
         "snippet": snippet,
         "confidence": confidence,
     }
+    # A dependency manifest also says which version of each package the site runs
+    if path in manifests.MANIFEST_PATHS and body_text:
+        packages = manifests.parse(path, body_text)
+        if packages:
+            result["packages"] = packages
+    return result
 
 
 # ─── Async orchestrator ───────────────────────────────────────────────────────
