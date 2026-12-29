@@ -355,7 +355,7 @@ const en = {
     conditions: 'Conditions',
     mitigation: 'Mitigation',
     aiNote: 'Summary written by AI from the advisory; check it before acting.',
-    status: 'Status',
+    status: 'Exposure',
     statusLabel: { affected: 'Vulnerable version', verify: 'To verify' },
     rescan: {
       button: 'Refresh data',
@@ -370,6 +370,7 @@ const en = {
       none: 'No host has a CVE to settle.',
       progress: 'Re-scanning the CVE hosts…',
       finished: 'CVE re-scan finished',
+      close: 'Close',
       detail: '{{running}} running · {{queued}} queued · {{completed}} done',
       failed: '{{count}} failed or interrupted',
       leftOut: '{{count}} host(s) left out by the per-click limit: click again when this batch ends.',
@@ -2151,7 +2152,7 @@ const es: typeof en = {
     conditions: 'Condiciones',
     mitigation: 'Mitigación',
     aiNote: 'Resumen redactado por IA a partir del aviso; verifícalo antes de actuar.',
-    status: 'Estado',
+    status: 'Afectación',
     statusLabel: { affected: 'Versión vulnerable', verify: 'Por verificar' },
     rescan: {
       button: 'Actualizar datos',
@@ -2166,6 +2167,7 @@ const es: typeof en = {
       none: 'Ningún host tiene CVE pendientes.',
       progress: 'Re-escaneando los hosts con CVE…',
       finished: 'Re-escaneo de CVE terminado',
+      close: 'Cerrar',
       detail: '{{running}} en curso · {{queued}} en cola · {{completed}} terminados',
       failed: '{{count}} fallidos o interrumpidos',
       leftOut: '{{count}} host(s) quedaron fuera por el límite por clic: vuelve a pulsar cuando termine esta tanda.',
