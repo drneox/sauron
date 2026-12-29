@@ -107,6 +107,7 @@ from modules import (
 
 from db import AppSetting, Asset, AssetHistory, AuditEvent, Company, Domain, Endpoint, Finding, LearnedPath, Scan, Schedule, Subdomain, User, VulnAlert, VulnCheckResult, close_db, init_db
 from modules import compliance
+from modules import manifests
 from modules import triage
 from modules.common import (
     DEFAULT_USER_AGENT, MAX_USER_AGENT_LEN, clean_user_agent, set_user_agent,
@@ -1935,6 +1936,8 @@ def _tech_category(name: str) -> str:
     """WordPress plugins/themes arrive as "<slug> (WP plugin)"."""
     if name.endswith((" (WP plugin)", " (WP theme)")):
         return "plugin"
+    if manifests.parse_tech(name):
+        return "dependency"
     return TECH_CATEGORIES.get(name, "other")
 
 
@@ -2057,9 +2060,12 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
 
     def add_tech(host: str, mod: dict, fallback: dict[str, str] | None = None) -> None:
         versions = mod.get("versions") or {}
+        sources = mod.get("sources") or {}
         for tech in mod.get("technologies") or []:
             if isinstance(tech, str) and tech:
                 meta = {"category": _tech_category(tech)}
+                if sources.get(tech):
+                    meta["detected_by"] = list(sources[tech])
                 # Only when known, so assets without a version keep their metadata unchanged.
                 # The fingerprint wins; what the page's JS files said fills in when it had none.
                 version = versions.get(tech) or (fallback or {}).get(_tech_key(tech))
@@ -2088,9 +2094,31 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
                 "description": exposed.get("description"),
             })
 
+    def add_versioned(host: str, name: str, version: str | None, category: str, source: str) -> None:
+        """A technology another module named (a service banner, a manifest); its version
+        fills in one the web fingerprint left empty, never replaces one it read."""
+        meta = wanted.setdefault(("technology", name, host), {"category": category})
+        if source not in meta.setdefault("detected_by", []):
+            meta["detected_by"].append(source)
+        if version and not meta.get("version"):
+            meta["version"] = version
+            meta["source"] = source
+
     add_tech(target_host, tech_mod, _frontend_versions(modules.get("frontend_cve")))
     add_admin(target_host, admin_mod)
     add_exposed(target_host, exposed_mod)
+    # What the open ports' services say about themselves (OpenSSH_8.9p1, Exim 4.94…)
+    for svc in ports_mod.get("services") or []:
+        if isinstance(svc, dict) and svc.get("product"):
+            category = _tech_category(svc["product"])
+            add_versioned(target_host, svc["product"], svc.get("version"),
+                          "service" if category == "other" else category, svc.get("source") or "banner")
+    # The exact dependency versions of a manifest the site serves (composer.lock, package-lock.json…)
+    for exposed in exposed_mod.get("exposed") or []:
+        for pkg in (exposed.get("packages") or []) if isinstance(exposed, dict) else []:
+            if isinstance(pkg, dict) and pkg.get("package"):
+                add_versioned(target_host, manifests.tech_name(pkg["package"], pkg.get("ecosystem") or "npm"),
+                              pkg.get("version"), "dependency", exposed.get("path") or "manifest")
     # The chained evaluation looks at other hosts than the scan's target.
     for entry in (modules.get("subdomain_eval") or {}).get("evaluated") or []:
         if not isinstance(entry, dict) or not entry.get("subdomain"):
@@ -2244,7 +2272,7 @@ async def _upsert_assets(dom: Domain, result: dict, scan_id: str) -> None:
                 changed_fields = {
                     f for f in set(rec.metadata or {}) | set(meta)
                     if (rec.metadata or {}).get(f) != meta.get(f)
-                } - {"ports_scanned"}
+                } - {"ports_scanned", "detected_by"}   # who saw a technology is not a change of it
                 if changed_fields:
                     await AssetHistory.create(
                         asset=rec, scan_id=scan_id,

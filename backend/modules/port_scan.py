@@ -174,6 +174,61 @@ def _enrich_port(host: str, port: int) -> dict:
     }
 
 
+# What a service says about itself when a client connects: (product, regex on the banner whose
+# group 1, when present, is the version). Only what the banner states; no OS or version is
+# guessed from the port number.
+BANNER_PRODUCTS: list[tuple[str, re.Pattern]] = [
+    ("OpenSSH", re.compile(r"^SSH-[\d.]+-OpenSSH_([\w.]+)", re.IGNORECASE)),
+    ("Dropbear SSH", re.compile(r"^SSH-[\d.]+-dropbear_([\w.]+)", re.IGNORECASE)),
+    ("vsftpd", re.compile(r"^220[ -].*?\bvsFTPd ([\d.]+)", re.IGNORECASE)),
+    ("ProFTPD", re.compile(r"^220[ -].*?\bProFTPD ([\d.]+\w*)", re.IGNORECASE)),
+    ("Pure-FTPd", re.compile(r"^220[ -].*?\bPure-FTPd\b()", re.IGNORECASE)),
+    ("FileZilla Server", re.compile(r"^220[ -].*?\bFileZilla Server(?: version)? ([\d.]+)", re.IGNORECASE)),
+    ("Exim", re.compile(r"^220[ -].*?\bExim ([\d.]+)", re.IGNORECASE)),
+    ("Postfix", re.compile(r"^220[ -].*?\bESMTP Postfix\b()", re.IGNORECASE)),
+    ("Sendmail", re.compile(r"^220[ -].*?\bSendmail ([\d.]+)", re.IGNORECASE)),
+    ("Dovecot", re.compile(r"^(?:\* OK|\+OK) .*?\bDovecot\b()", re.IGNORECASE)),
+    ("SmarterMail", re.compile(r"^(?:\* OK|\+OK|220[ -]).*?\bSmarterMail\b()", re.IGNORECASE)),
+    # A MySQL / MariaDB that refuses this client still names itself (no version then)
+    ("MariaDB", re.compile(r"is not allowed to connect to this MariaDB server()", re.IGNORECASE)),
+    ("MySQL", re.compile(r"is not allowed to connect to this MySQL server()", re.IGNORECASE)),
+]
+# MySQL / MariaDB greet with a handshake packet: protocol 10 (0x0a), then the server version
+# (MariaDB before 11 prefixes "5.5.5-" to its own version: "5.5.5-10.5.12-MariaDB-0ubuntu0.21.04.1")
+_MYSQL_HANDSHAKE = re.compile(r"\n(?:5\.5\.5-)?(\d+\.\d+\.\d+)([^\x00\s]{0,80})\x00")
+_HTTP_SERVER = re.compile(r"^server:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def banner_services(open_ports: list[dict]) -> list[dict]:
+    """[{port, product, version|None, source}] the open ports' banners name. The HTTP ones are
+    read from the Server header of the alternate web ports (80/443 are the tech module's)."""
+    from modules.tech_fingerprint import server_technology   # avoids a cycle at import time
+    out: list[dict] = []
+    for p in open_ports:
+        banner = p.get("banner") or ""
+        if not banner:
+            continue
+        found: tuple[str, str | None] | None = None
+        mysql = _MYSQL_HANDSHAKE.search(banner[:120])
+        if mysql:
+            found = ("MariaDB" if "mariadb" in mysql.group(2).lower() else "MySQL", mysql.group(1))
+        elif banner.upper().startswith("HTTP/"):
+            server = _HTTP_SERVER.search(banner)
+            if server and p["port"] not in (80, 443):
+                found = server_technology(server.group(1).strip())
+        else:
+            first = banner.splitlines()[0].strip()
+            for product, regex in BANNER_PRODUCTS:
+                m = regex.search(first)
+                if m:
+                    found = (product, (m.group(1) or None) if m.groups() else None)
+                    break
+        if found and found[0]:
+            out.append({"port": p["port"], "product": found[0], "version": found[1],
+                        "source": f"banner:{p['port']}"})
+    return out
+
+
 def _naabu_open_ports(host: str) -> list[int] | None:
     """Open ports via the naabu binary, or None to fall back to sockets."""
     try:
@@ -335,6 +390,8 @@ def run(domain: str) -> dict[str, Any]:
         # Ports that accepted the connection but never spoke — an edge proxy,
         # not the client's services. Not counted, not reported as findings.
         "edge_wall_ports":         [p["port"] for p in wall_dropped],
+        # Products and versions the services' own banners state (OpenSSH_8.9p1, Exim 4.94…)
+        "services":                banner_services(open_ports),
         "risk":                    risk,
         "findings":                findings,
     }
