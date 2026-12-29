@@ -1014,7 +1014,11 @@ export interface VulnHost {
   /** A person confirmed it as affected, whatever the version cross says */
   state_manual?: boolean
   /** The remediation finding that tracks this CVE on this host (a closed false positive no longer lists the host). */
-  finding?: { id: number; status: 'open' | 'accepted' | 'fixed' | 'false_positive' | 'offline' | 'retired' } | null
+  finding?: { id: number; status: 'open' | 'accepted' | 'fixed' | 'false_positive' | 'offline' | 'retired'
+              /** while offline: what it was, and since when the host is down */
+              status_before?: string | null; offline_since?: string | null } | null
+  /** Up / down from the host's last probe; null = never probed */
+  host_status?: { status: 'up' | 'down'; reason: string | null } | null
   /** From the host's latest scan that ran the waf module. "no" = none detected. */
   waf?: {
     status: 'yes' | 'no' | 'unchecked'; names: string[]; cdn: string[]; at: string | null

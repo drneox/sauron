@@ -6600,8 +6600,10 @@ async def _attach_alert_findings(alerts: list[dict]) -> None:
         if not cve:
             continue
         bucket = progress.setdefault(cve, {}).setdefault(
-            company_of.get(r.domain_id, ""), {"open": 0, "accepted": 0, "fixed": 0, "false_positive": 0})
+            company_of.get(r.domain_id, ""), {"open": 0, "accepted": 0, "fixed": 0, "false_positive": 0,
+                                              "offline": 0, "retired": 0})
         bucket[r.status if r.status in bucket else "open"] += 1
+    alive = await _coverage_json(COVERAGE_ALIVE_KEY)
     for a in alerts:
         a["progress"] = progress.get(a["cve_id"], {})
         text = vuln_alerts.finding_text(a["cve_id"], a["title"])
@@ -6609,7 +6611,13 @@ async def _attach_alert_findings(alerts: list[dict]) -> None:
         a["closed_hosts"] = []      # kept apart so the alert can still reopen them
         for h in a["hosts"]:
             rec = recs.get((h.get("domain_id"), _finding_fingerprint(h["host"], VULN_ALERT_MODULE, text)))
-            h["finding"] = {"id": rec.id, "status": rec.status} if rec else None
+            h["finding"] = {"id": rec.id, "status": rec.status, "status_before": rec.status_before,
+                            "offline_since": rec.offline_since.isoformat() if rec.offline_since else None} \
+                if rec else None
+            # Up or down, as the last probe saw it: the CSV and the row say it even before it is confirmed
+            probe = alive.get(h["host"].lower())
+            h["host_status"] = ({"status": "up" if probe.get("alive") else "down", "reason": probe.get("reason")}
+                                if isinstance(probe, dict) and probe.get("at") else None)
             if rec is not None and (rec.evidence or {}).get("state_override") == "affected":
                 h["status"], h["state_manual"] = "affected", True
             if rec is not None and rec.status == "false_positive":
