@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 
+from modules import manifests
 from modules.kev_check import parse_version
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
@@ -63,6 +64,23 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (text or "").lower())
 
 
+_REGISTRIES = {"npm": "npmjs", "composer": "packagist"}
+
+
+def _dependency_matches(name: str, ecosystem: str, vendor: str, product: str,
+                        package: str, collection: str) -> bool:
+    """A manifest package ("laravel/framework", "lodash") is the advisory's product when the
+    advisory names the same package in its registry, or (composer) the same vendor/product pair."""
+    registry = _REGISTRIES.get(ecosystem, "")
+    if package and _norm(package) == _norm(name) and (not collection or registry in collection.lower()):
+        return True
+    if ecosystem == "composer" and "/" in name:
+        pkg_vendor, pkg_product = name.split("/", 1)
+        return _norm(vendor) == _norm(pkg_vendor) and _norm(product) == _norm(pkg_product)
+    # npm advisories often give only the product: an unscoped package of that same name
+    return ecosystem == "npm" and "/" not in name and len(_norm(name)) >= 4 and _norm(product) == _norm(name)
+
+
 def match_product(vendor: str, product: str, techs: set[str],
                   package: str = "", collection: str = "") -> list[tuple[str, bool]]:
     """[(technology, comparable)] of `techs` that this advisory product is."""
@@ -72,6 +90,11 @@ def match_product(vendor: str, product: str, techs: set[str],
         if re.search(vendor_re, vendor) and re.search(product_re, product):
             out.update({t: comparable for t in names if t in techs})
     for tech in techs:
+        dependency = manifests.parse_tech(tech)
+        if dependency:
+            if _dependency_matches(dependency[0], dependency[1], vendor, product, package, collection):
+                out[tech] = True
+            continue
         plugin = _PLUGIN_TECH.match(tech)
         if plugin:
             slug = plugin.group("slug")

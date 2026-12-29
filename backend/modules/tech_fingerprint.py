@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any
 
-from modules import browser_detect, tools_runner
+from modules import browser_detect, tools_runner, version_probe
 from modules.common import SSRFBlocked, fetch, user_agent
 
 logger = logging.getLogger(__name__)
@@ -132,6 +132,9 @@ _WP_CORE_VER_RE = re.compile(
 )
 _WP_PLUGIN_RE = re.compile(r"wp-content/plugins/([\w\-]+)/[^\"'\s>]*?\?ver=(\d+(?:\.\d+)+)", re.IGNORECASE)
 _WP_THEME_RE = re.compile(r"wp-content/themes/([\w\-]+)/[^\"'\s>]*?\?ver=(\d+(?:\.\d+)+)", re.IGNORECASE)
+# Plugins and themes the page loads, with or without ?ver= (their readme.txt / style.css may say it)
+_WP_PLUGIN_SLUG_RE = re.compile(r"wp-content/plugins/([\w\-]+)/", re.IGNORECASE)
+_WP_THEME_SLUG_RE = re.compile(r"wp-content/themes/([\w\-]+)/", re.IGNORECASE)
 MAX_WP_EXTENSIONS = 15
 
 # Wappalyzer (httpx -tech-detect) names → the names used above.
@@ -165,6 +168,18 @@ def _generators(html: str) -> list[tuple[str, str | None]]:
         if canonical:
             out.append((canonical, vm.group(2) if vm else None))
     return out
+
+
+def server_technology(server: str) -> tuple[str | None, str | None]:
+    """(technology, version) a Server header value names ("Apache/2.4.41 (Ubuntu)" →
+    ("Apache", "2.4.41")), with the same patterns as the web fingerprint."""
+    value = (server or "").lower()
+    name = next((t for t, src, pat in TECH_PATTERNS if src == "server" and re.search(pat, value)), None)
+    if not name:
+        return None, None
+    version = next((m.group(1) for t, src, pat in VERSION_PATTERNS
+                    if t == name and src == "server" and (m := re.search(pat, value))), None)
+    return name, version
 
 
 def extract_versions(headers_lower: dict[str, str], html: str) -> dict[str, str]:
@@ -223,6 +238,17 @@ def extract_wp_extensions(html: str) -> dict[str, str]:
             if name not in found and len(found) < MAX_WP_EXTENSIONS:
                 found[name] = ver
     return found
+
+
+def wp_extension_candidates(html: str, known: set[str]) -> list[str]:
+    """"<slug> (WP plugin|theme)" names the page loads that are not already known, capped."""
+    out: list[str] = []
+    for regex, label in ((_WP_PLUGIN_SLUG_RE, "WP plugin"), (_WP_THEME_SLUG_RE, "WP theme")):
+        for slug in regex.findall(html):
+            name = f"{slug.lower()} ({label})"
+            if name not in known and name not in out and len(out) < MAX_WP_EXTENSIONS:
+                out.append(name)
+    return out
 
 
 def generator_technologies(html: str) -> set[str]:
@@ -348,6 +374,19 @@ def _detect(domain: str) -> dict[str, Any]:
                 if wp:
                     versions["WordPress"] = wp
                     result.setdefault("versions_from", {})["WordPress"] = "feed"
+
+            # Still no version: nuclei's own detection templates for exactly these technologies
+            # (a plugin's readme.txt, a product's version endpoint…). Fills in, never overrides;
+            # a plugin the page loads only joins the inventory when its version was read.
+            missing = [t for t in sorted(detected) if not versions.get(t)]
+            if "WordPress" in detected:
+                missing += wp_extension_candidates(html, set(detected))
+            probed, probe_status = version_probe.run(url, missing)
+            result["version_probe"] = probe_status
+            for name, hit in probed.items():
+                detected.add(name)
+                versions[name] = hit["version"]
+                result.setdefault("versions_from", {})[name] = f"nuclei:{hit['template']}"
 
             result["technologies"] = sorted(detected)
             result["versions"] = versions
