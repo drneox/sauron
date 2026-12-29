@@ -147,12 +147,13 @@ class NewSignatureTests(unittest.TestCase):
 
     def test_azure_google_and_akamai_headers(self):
         self.assertIn("Azure Front Door", self.check({"X-Azure-Ref": "0abc"}))
-        self.assertIn("Google Cloud Armor", self.check({"Via": "1.1 google"}))
+        # Google's front end only says the site is on GCP: Cloud Armor needs the block (see WafPrecisionTests)
+        self.assertEqual(self.check({"Via": "1.1 google"}), {"Google Cloud"})
         self.assertIn("Akamai", self.check({"Akamai-GRN": "0.1.2"}))
 
     def test_cookies_of_citrix_barracuda_fortiweb_and_datadome(self):
         for cookie, vendor in (("citrix_ns_id=1", "Citrix NetScaler"), ("barra_counter_session=1", "Barracuda WAF"),
-                               ("cookiesession1=1", "Fortinet FortiWeb"), ("datadome=1", "DataDome")):
+                               ("FORTIWAFSID=1", "Fortinet FortiWeb"), ("datadome=1", "DataDome")):
             self.assertIn(vendor, self.check({"Set-Cookie": cookie}), vendor)
 
 
