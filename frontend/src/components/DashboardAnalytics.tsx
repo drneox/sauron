@@ -55,33 +55,56 @@ interface Analytics {
   per_company: { company: string; critical: number; high: number; medium: number; low: number; score: number | null; grade: string | null }[]
   surface_timeline: Record<string, unknown>[]
   rating_trend: { date: string; company: string; score: number }[]
-  remediation: { company: string; open: number; accepted: number; fixed: number; false_positive?: number }[]
+  remediation: { company: string; open: number; accepted: number; fixed: number; false_positive?: number; offline?: number }[]
   assets_per_company: Record<string, string | number>[]
   coverage: {
     days: number
-    hosts: { total: number; scanned: number; recent: number }
-    ips: { total: number; scanned: number; loose: number; loose_scanned: number }
+    /** offline: every host confirmed down; *_offline: how many of the scanned ones are down */
+    hosts: { total: number; scanned: number; recent: number; offline?: number; scanned_offline?: number; recent_offline?: number }
+    ips: { total: number; scanned: number; loose: number; loose_scanned: number; offline?: number; scanned_offline?: number
+           loose_offline?: number; loose_scanned_offline?: number }
   } | null
+  /** Findings alive each day, by category (false positives never count) */
+  category_timeline?: { date: string; vulnerability: number; misconfiguration: number; exposure: number; info: number }[]
 }
 
 const pct = (n: number, total: number) => (total > 0 ? Math.round((n / total) * 100) : 0)
 
-function CoverageBar({ label, hint, value, total, color, action }: {
+function CoverageBar({ label, hint, value, total, color, action, offline = 0, scannedOffline = 0, pendingKey = 'pending' }: {
   label: string; hint?: string; value: number; total: number; color: string
   /** A link under the bar: opens the list of what the bar leaves out */
   action?: { text: string; onClick: () => void }
+  /** Every one that is offline (confirmed down), scanned or not: the grey part */
+  offline?: number
+  /** How many of the scanned (`value`) are offline: they move from the coloured part to the grey one */
+  scannedOffline?: number
+  /** Label of the empty part: never scanned, or not scanned lately */
+  pendingKey?: string
 }) {
-  const p = pct(value, total)
+  const { t } = useTranslation()
+  // Three parts that do not overlap: scanned and online | offline | left to scan
+  const online = Math.max(0, value - scannedOffline)
+  const pending = Math.max(0, total - online - offline)
+  const p = pct(online, total)
+  const po = offline > 0 ? Math.max(1, Math.min(100 - p, pct(offline, total))) : 0
   return (
     <div title={hint}>
       <div className="flex items-baseline justify-between gap-2 text-xs">
         <span className="text-dark-300">{label}</span>
-        <span className="text-dark-500 tabular-nums">
-          <span className="font-semibold text-dark-200">{value.toLocaleString()}</span> / {total.toLocaleString()} · {p}%
-        </span>
+        <span className="text-dark-500 tabular-nums">{t('analytics.coverage.total', { count: total.toLocaleString() })}</span>
       </div>
-      <div className="h-2 rounded-full bg-dark-900 overflow-hidden mt-1" role="progressbar" aria-valuenow={p} aria-valuemin={0} aria-valuemax={100} aria-label={label}>
-        <div className="h-full rounded-full" style={{ width: `${p}%`, background: color }} />
+      <div className="h-2 rounded-full bg-dark-900 overflow-hidden mt-1 flex" role="progressbar" aria-valuenow={p} aria-valuemin={0} aria-valuemax={100} aria-label={label}>
+        <div className="h-full" style={{ width: `${p}%`, background: color }} />
+        {po > 0 && <div className="h-full" style={{ width: `${po}%`, background: '#cbd5e1' }} title={t('analytics.coverage.offlineHint')} />}
+      </div>
+      <div className="mt-1 text-[11px] text-dark-500 tabular-nums">
+        <span className="font-semibold" style={{ color }}>{t('analytics.coverage.online', { count: online.toLocaleString(), pct: p })}</span>
+        {offline > 0 && (
+          <span className="text-slate-400" title={t('analytics.coverage.offlineHint')}>
+            {' '}· {t('analytics.coverage.offline', { count: offline.toLocaleString(), pct: pct(offline, total) })}
+          </span>
+        )}
+        {' '}· {t(`analytics.coverage.${pendingKey}`, { count: pending.toLocaleString(), pct: pct(pending, total) })}
       </div>
       {action && (
         <button onClick={action.onClick} className="mt-1 text-[11px] text-cyber-700 hover:underline">{action.text}</button>
@@ -91,6 +114,57 @@ function CoverageBar({ label, hint, value, total, color, action }: {
 }
 
 const chartText = { fontSize: 11, fill: '#64748b' }
+
+const TIMELINE_KEYS = ['vulnerability', 'misconfiguration', 'exposure', 'info'] as const
+type TimelineKey = typeof TIMELINE_KEYS[number]
+
+/** Findings alive each day by category, one line each; a checkbox per category turns it on or off.
+ *  Info starts off: it is an order of magnitude larger and would flatten the other lines. */
+function CategoryTimeline({ rows, labelOf }: { rows: NonNullable<Analytics['category_timeline']>; labelOf: (k: string) => string }) {
+  const { t } = useTranslation()
+  const [shown, setShown] = useState<Set<TimelineKey>>(new Set(['vulnerability', 'misconfiguration', 'exposure']))
+  const toggle = (k: TimelineKey) => setShown((prev) => {
+    const next = new Set(prev)
+    if (next.has(k)) next.delete(k)
+    else next.add(k)
+    return next
+  })
+  const last = rows[rows.length - 1]
+  return (
+    <div className="border border-dark-800 rounded-xl p-3 md:col-span-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <h4 className="text-xs font-semibold text-dark-500 uppercase tracking-wider">{t('analytics.categoryTimeline')}</h4>
+        <div className="flex flex-wrap items-center gap-3" role="group" aria-label={t('analytics.categoryTimeline')}>
+          {TIMELINE_KEYS.map((k) => (
+            <label key={k} className="inline-flex items-center gap-1.5 text-xs text-dark-300 cursor-pointer select-none">
+              <input type="checkbox" checked={shown.has(k)} onChange={() => toggle(k)}
+                     className="w-3.5 h-3.5 rounded" style={{ accentColor: CAT_COLORS[k] }} />
+              <span className="inline-block w-2.5 h-2.5 rounded-full" style={{ background: CAT_COLORS[k] }} />
+              {labelOf(k)}
+              {last && <span className="font-mono text-dark-500">{last[k].toLocaleString()}</span>}
+            </label>
+          ))}
+        </div>
+      </div>
+      <p className="text-[11px] text-dark-500 mb-2">{t('analytics.categoryTimelineHint')}</p>
+      {shown.size === 0 ? (
+        <p className="text-xs text-dark-500 italic py-10 text-center">{t('analytics.categoryTimelineNone')}</p>
+      ) : (
+        <ResponsiveContainer width="100%" height={220}>
+          <LineChart data={rows}>
+            <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+            <XAxis dataKey="date" tick={chartText} minTickGap={24} />
+            <YAxis tick={chartText} allowDecimals={false} />
+            <Tooltip formatter={(v, name) => [Number(v).toLocaleString(), labelOf(String(name))]} />
+            {TIMELINE_KEYS.filter((k) => shown.has(k)).map((k) => (
+              <Line key={k} type="monotone" dataKey={k} name={k} stroke={CAT_COLORS[k]} strokeWidth={2} dot={false} />
+            ))}
+          </LineChart>
+        </ResponsiveContainer>
+      )}
+    </div>
+  )
+}
 
 interface AutoCoverage {
   enabled: boolean
@@ -218,24 +292,28 @@ export default function DashboardAnalytics({ companyId, domain = null, onShowHos
             <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-3">
               <CoverageBar label={t('analytics.coverage.hosts')} hint={t('analytics.coverage.hostsHint')}
                 value={cov.hosts.scanned} total={cov.hosts.total} color="#7c3aed"
+                offline={cov.hosts.offline} scannedOffline={cov.hosts.scanned_offline}
                 action={onShowHosts && cov.hosts.scanned < cov.hosts.total
                   ? { text: t('analytics.coverage.showNever', { count: cov.hosts.total - cov.hosts.scanned }), onClick: () => onShowHosts('never') }
                   : undefined} />
               <CoverageBar label={t('analytics.coverage.hostsRecent', { days: cov.days })}
-                value={cov.hosts.recent} total={cov.hosts.total} color="#059669"
+                value={cov.hosts.recent} total={cov.hosts.total} color="#059669" pendingKey="pendingRecent"
+                offline={cov.hosts.offline} scannedOffline={cov.hosts.recent_offline}
                 action={onShowHosts && cov.hosts.recent < cov.hosts.total
                   ? { text: t('analytics.coverage.showStale', { days: cov.days }), onClick: () => onShowHosts('stale') }
                   : undefined} />
               {cov.ips.total > 0 && (
                 <CoverageBar label={t('analytics.coverage.ips')} hint={t('analytics.coverage.ipsHint')}
                   value={cov.ips.scanned} total={cov.ips.total} color="#0891b2"
+                  offline={cov.ips.offline} scannedOffline={cov.ips.scanned_offline}
                   action={onShowHosts && cov.ips.scanned < cov.ips.total
                     ? { text: t('analytics.coverage.showIps', { count: cov.ips.total - cov.ips.scanned }), onClick: () => onShowHosts('never', 'ips') }
                     : undefined} />
               )}
               {cov.ips.loose > 0 && (
                 <CoverageBar label={t('analytics.coverage.loose')} hint={t('analytics.coverage.looseHint')}
-                  value={cov.ips.loose_scanned} total={cov.ips.loose} color="#d97706" />
+                  value={cov.ips.loose_scanned} total={cov.ips.loose} color="#d97706"
+                  offline={cov.ips.loose_offline} scannedOffline={cov.ips.loose_scanned_offline} />
               )}
               <AutoCoverageLine canControl={canControl} />
             </div>
@@ -276,6 +354,10 @@ export default function DashboardAnalytics({ companyId, domain = null, onShowHos
               </BarChart>
             </ResponsiveContainer>
           </div>
+        )}
+
+        {(data.category_timeline?.length ?? 0) > 1 && (
+          <CategoryTimeline rows={data.category_timeline!} labelOf={catLabel} />
         )}
 
         {data.per_company.length > 1 && (
@@ -367,6 +449,7 @@ export default function DashboardAnalytics({ companyId, domain = null, onShowHos
                 <Bar dataKey="fixed" stackId="r" fill="#059669" />
                 <Bar dataKey="accepted" stackId="r" fill="#d97706" />
                 <Bar dataKey="false_positive" stackId="r" fill="#94a3b8" />
+                <Bar dataKey="offline" stackId="r" fill="#cbd5e1" />
                 <Bar dataKey="open" stackId="r" fill="#dc2626" radius={[0, 4, 4, 0]} />
               </BarChart>
             </ResponsiveContainer>

@@ -1,5 +1,6 @@
 import { Finding } from '../../types/report'
 import { LinkifyText } from '../ui'
+import OfflineTag from '../OfflineTag'
 import clsx from 'clsx'
 import { AlertCircle, AlertOctagon, AlertTriangle, Info, Search, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -77,9 +78,10 @@ export default function FindingsPanel({ findings, baseUrl }: Props) {
                   <span className="text-dark-400 text-[10px] uppercase tracking-wider">
                     [{MODULE_LABEL[f.module] ?? f.module}]
                   </span>
-                  <p className="text-dark-200 mt-0.5 leading-snug">
+                  <p className={clsx('text-dark-200 mt-0.5 leading-snug', f.offline && 'opacity-60')}>
                     <LinkifyText text={typeof f.finding === 'string' ? f.finding : JSON.stringify(f.finding)} baseUrl={baseUrl} />
                   </p>
+                  {f.offline && <div className="mt-1"><OfflineTag mark={f.offline} /></div>}
                 </div>
               </div>
             </div>

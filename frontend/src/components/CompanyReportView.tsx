@@ -3,6 +3,8 @@ import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
 import { Link, useSearchParams } from 'react-router-dom'
+import OfflineTag, { type OfflineMark } from './OfflineTag'
+import CveRescanProgress from './CveRescanProgress'
 import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import {
   ArrowLeft,
@@ -30,6 +32,8 @@ interface FindingRow {
   finding: string
   risk: 'low' | 'medium' | 'high' | 'critical' | 'info'
   category?: 'vulnerability' | 'misconfiguration' | 'exposure' | 'info'
+  /** Its host is down: listed, but out of the counts */
+  offline?: OfflineMark | null
 }
 
 interface DomainFindings {
@@ -78,19 +82,21 @@ const RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, 
 // paginated with its own local page state.
 function DomainFindingsList({ findings, domain }: { findings: FindingRow[]; domain: string }) {
   const [page, setPage] = useState(1)
-  const sorted = [...findings].sort((a, b) => (RANK[a.risk] ?? 9) - (RANK[b.risk] ?? 9))
+  // The ones on hold (host down) go after everything that still counts
+  const sorted = [...findings].sort((a, b) => Number(!!a.offline) - Number(!!b.offline) || (RANK[a.risk] ?? 9) - (RANK[b.risk] ?? 9))
   const pageItems = sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
   const baseUrl = `https://${domain}`
   return (
     <div className="space-y-2">
       <ul className="divide-y divide-dark-800">
         {pageItems.map((f, i) => (
-          <li key={i} className="py-2 flex items-start gap-3">
+          <li key={i} className={clsx('py-2 flex items-start gap-3', f.offline && 'opacity-60')}>
             <RiskBadge risk={f.risk} />
             <span className="text-[10px] px-1.5 py-0.5 rounded-full border bg-dark-900 text-dark-500 border-dark-700 font-mono whitespace-nowrap">
               {f.module}
             </span>
             <LinkifyText text={f.finding} baseUrl={baseUrl} className="text-sm text-dark-200" />
+            {f.offline && <OfflineTag mark={f.offline} />}
           </li>
         ))}
       </ul>
@@ -112,21 +118,45 @@ const gradeChipBig = (g: string | null) =>
 
 interface CveReport {
   totals: { cves: number; findings: number; open: number; accepted: number; fixed: number; false_positive: number
-            kev_open: number; affected_open: number; progress: number | null }
+            offline?: number; retired?: number; kev_open: number; affected_open: number; progress: number | null }
   cves: { cve_id: string; title: string; cvss: number | null; epss: number | null; kev: boolean
-          open: number; accepted: number; fixed: number; false_positive: number; progress: number | null }[]
+          open: number; accepted: number; fixed: number; false_positive: number
+          /** hosts that are down (on hold) or retired: neither open nor fixed, out of the progress */
+          offline?: number; retired?: number; progress: number | null }[]
 }
 
 // CVEs that touch the company's hosts: how many, how far remediation is, the worst ones first
-function CveSection({ companyId, host }: { companyId: number; host: string }) {
+function CveSection({ companyId, companyName, host }: { companyId: number; companyName: string; host: string }) {
   const { t } = useTranslation()
   const [report, setReport] = useState<CveReport | null>(null)
   const [all, setAll] = useState(false)
+  const [rescanMsg, setRescanMsg] = useState('')
+  const [rescanning, setRescanning] = useState(false)
+  const [rescanNonce, setRescanNonce] = useState(0)
+  // Every host of this company with a CVE to settle: one light scan each (version, WAF, host status)
+  const rescanAll = async () => {
+    setRescanMsg('')
+    try {
+      const { data: plan } = await axios.post<{ hosts: number; max: number }>(
+        '/api/vuln-alerts/rescan-all', { companies: [companyName], dry_run: true })
+      if (!plan.hosts) { setRescanMsg(t('vulnAlerts.rescanAll.none')); return }
+      if (!window.confirm(t('vulnAlerts.rescanAll.confirm', { count: plan.hosts, max: plan.max }))) return
+      setRescanning(true)
+      const { data: out } = await axios.post<{ queued: number; already_running: number; not_queued: number }>(
+        '/api/vuln-alerts/rescan-all', { companies: [companyName] })
+      setRescanNonce((n) => n + 1)
+      if (out.not_queued) setRescanMsg(t('vulnAlerts.rescanAll.leftOut', { count: out.not_queued }))
+    } catch (err) {
+      setRescanMsg(axios.isAxiosError(err) ? String(err.response?.data?.detail || err.message) : t('vulnAlerts.loadError'))
+    }
+    setRescanning(false)
+  }
+  const [reloadKey, setReloadKey] = useState(0)
   useEffect(() => {
     axios.get<CveReport>(`/api/companies/${companyId}/cve-report`, { params: host ? { host } : {} })
       .then(({ data }) => setReport(data))
       .catch(() => setReport(null))
-  }, [companyId, host])
+  }, [companyId, host, reloadKey])
   if (!report || report.totals.cves === 0) return null
   const tt = report.totals
   const shown = all ? report.cves : report.cves.slice(0, 10)
@@ -141,16 +171,25 @@ function CveSection({ companyId, host }: { companyId: number; host: string }) {
       <div className="flex flex-wrap items-center gap-2">
         <ShieldAlert className="w-4 h-4 text-red-600" />
         <h3 className="text-[15px] font-semibold tracking-tight text-dark-100 flex-1">{t('companyReport.cve.title')}</h3>
+        {!host && (
+          <button onClick={rescanAll} disabled={rescanning} title={t('vulnAlerts.rescanAll.title')}
+                  className="text-xs text-cyber-700 hover:underline disabled:opacity-50">
+            {t('vulnAlerts.rescanAll.button')}
+          </button>
+        )}
         <Link to={`/companies/${companyId}/remediations`} className="text-xs text-cyber-700 hover:underline">
           {t('companyReport.cve.openRemediation')}
         </Link>
       </div>
+      {rescanMsg && <p className="text-xs text-cyber-700">{rescanMsg}</p>}
+      {!host && <CveRescanProgress nonce={rescanNonce} onFinished={() => setReloadKey((k) => k + 1)} />}
       <p className="text-xs text-dark-500">{t('companyReport.cve.hint')}</p>
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      <div className={clsx('grid grid-cols-2 gap-3', tt.offline ? 'sm:grid-cols-6' : 'sm:grid-cols-5')}>
         {tile(t('companyReport.cve.cves'), tt.cves)}
         {tile(t('companyReport.cve.open'), tt.open, tt.open ? 'text-red-700' : 'text-dark-100')}
         {tile(t('companyReport.cve.kevOpen'), tt.kev_open, tt.kev_open ? 'text-red-700' : 'text-dark-100')}
         {tile(t('companyReport.cve.fixed'), tt.fixed, 'text-emerald-700')}
+        {!!tt.offline && tile(t('companyReport.cve.offline'), tt.offline, 'text-slate-500')}
         {tile(t('companyReport.cve.progress'), tt.progress != null ? `${tt.progress}%` : '—')}
       </div>
       <table className="w-full text-sm">
@@ -173,14 +212,23 @@ function CveSection({ companyId, host }: { companyId: number; host: string }) {
               <td className="px-2 py-1.5 font-mono text-xs">{e.epss != null ? `${(e.epss * 100).toFixed(1)}%` : '—'}</td>
               <td className="px-2 py-1.5 text-xs text-dark-300 whitespace-nowrap">
                 {t('companyReport.cve.counts', { open: e.open, accepted: e.accepted, fixed: e.fixed })}
+                {!!e.offline && (
+                  <span className="ml-1.5 text-slate-500" title={t('remediation.offline.hint')}>
+                    · {t('remediation.offline.count', { n: e.offline })}
+                  </span>
+                )}
               </td>
               <td className="px-2 py-1.5">
-                <div className="flex items-center gap-2">
-                  <div className="h-1.5 w-24 rounded-full bg-dark-800 overflow-hidden">
-                    <div className="h-full bg-emerald-500" style={{ width: `${e.progress ?? 0}%` }} />
+                {e.progress == null && e.offline ? (
+                  <span className="text-xs text-slate-500">{t('companyReport.cve.noneOnline')}</span>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <div className="h-1.5 w-24 rounded-full bg-dark-800 overflow-hidden">
+                      <div className="h-full bg-emerald-500" style={{ width: `${e.progress ?? 0}%` }} />
+                    </div>
+                    <span className="text-xs font-mono text-dark-300">{e.progress != null ? `${e.progress}%` : '—'}</span>
                   </div>
-                  <span className="text-xs font-mono text-dark-300">{e.progress != null ? `${e.progress}%` : '—'}</span>
-                </div>
+                )}
               </td>
             </tr>
           ))}
@@ -404,7 +452,7 @@ export default function CompanyReportView({ company, onBack, onOpenReport }: Pro
       )}
 
       {data && scanned.length > 0 && <CategoryBreakdownCard totals={data.category_totals} />}
-      {data && <CveSection companyId={company.id} host={hostFilter} />}
+      {data && <CveSection companyId={company.id} companyName={company.name} host={hostFilter} />}
 
       {/* Per-domain cards */}
       {data?.domains.map((d) => {
