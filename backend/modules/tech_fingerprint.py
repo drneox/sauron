@@ -186,6 +186,34 @@ def extract_versions(headers_lower: dict[str, str], html: str) -> dict[str, str]
     return versions
 
 
+# A hardened WordPress drops the generator meta and the ?ver= of its core files, but its RSS feed
+# and its OPML links export still say it: <generator>https://wordpress.org/?v=6.4.2</generator>,
+# <!-- generator="WordPress/6.4.2" -->. Two plain GETs, read only when the version is missing.
+WP_VERSION_PATHS = ("/feed/", "/wp-links-opml.php")
+_WP_FEED_VER_RE = re.compile(
+    r"""(?:wordpress\.org/\?v=|generator=["']wordpress/)(\d+(?:\.\d+)+)""", re.IGNORECASE)
+
+
+def wp_version_from(text: str) -> str | None:
+    """The WordPress version a feed or an OPML export of the site gives away, if any."""
+    m = _WP_FEED_VER_RE.search(text or "")
+    return m.group(1) if m else None
+
+
+def _wp_version_probe(base_url: str) -> str | None:
+    for path in WP_VERSION_PATHS:
+        try:
+            resp = fetch(base_url.rstrip("/") + path, timeout=8, max_bytes=40_000,
+                         headers={"User-Agent": user_agent()})
+        except Exception:
+            continue
+        if resp.status_code == 200:
+            version = wp_version_from(resp.text)
+            if version:
+                return version
+    return None
+
+
 def extract_wp_extensions(html: str) -> dict[str, str]:
     """{"<slug> (WP plugin)": version, "<slug> (WP theme)": version} from asset URLs."""
     found: dict[str, str] = {}
@@ -314,6 +342,12 @@ def _detect(domain: str) -> dict[str, Any]:
                 detected.add(name)
                 if ver and name not in versions:
                     versions[name] = ver
+
+            if "WordPress" in detected and not versions.get("WordPress"):
+                wp = _wp_version_probe(url)
+                if wp:
+                    versions["WordPress"] = wp
+                    result.setdefault("versions_from", {})["WordPress"] = "feed"
 
             result["technologies"] = sorted(detected)
             result["versions"] = versions
