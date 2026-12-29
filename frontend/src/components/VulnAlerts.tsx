@@ -196,8 +196,20 @@ function exportAlerts(
     t('assets.col.host'), t('assets.col.company'), t('assets.col.technology'), t('assets.col.version'),
     t('vulnAlerts.status'), t('vulnAlerts.waf.column'), t('vulnAlerts.csv.notAffected'),
     t('vulnAlerts.csv.checkResult'), t('vulnAlerts.csv.checkDetail'), t('vulnAlerts.csv.checkedAt'),
+    // New columns go last: sheets that read the columns by position keep working
+    t('vulnAlerts.csv.remediation'), t('vulnAlerts.csv.statusBefore'), t('vulnAlerts.csv.hostStatus'),
+    t('vulnAlerts.csv.offlineSince'),
   ]
   const rows: (string | number | null | undefined)[][] = []
+  const hostStatus = (h: VulnHost) => !h.host_status ? ''
+    : h.host_status.status === 'up' ? t('remediation.alive.up')
+      : `${t('remediation.alive.down')} (${t(`remediation.alive.reason.${h.host_status.reason || 'no_response'}`)})`
+  const remediation = (h?: VulnHost) => [
+    h?.finding ? t(`remediation.status.${h.finding.status}`) : '',
+    h?.finding?.status_before ? t(`remediation.status.${h.finding.status_before}`) : '',
+    h ? hostStatus(h) : '',
+    h?.finding?.offline_since?.slice(0, 10) ?? '',
+  ]
   for (const a of alerts) {
     const base = [
       a.cve_id, a.title, a.cvss, a.kev ? t('vulnAlerts.csv.yes') : t('vulnAlerts.csv.no'),
@@ -208,12 +220,12 @@ function exportAlerts(
       h?.check ? t(`vulnAlerts.check.result.${h.check.status}`) : '', h?.check?.detail ?? '', h?.check?.at?.slice(0, 10) ?? '',
     ]
     if (hosts.length === 0) {
-      rows.push([...base, '', '', '', '', '', '', a.not_affected, ...tail()].map(safeCell))
+      rows.push([...base, '', '', '', '', '', '', a.not_affected, ...tail(), ...remediation()].map(safeCell))
     }
     for (const h of hosts) {
       rows.push([
         ...base, h.host, h.company, h.tech, h.version ?? '', t(`vulnAlerts.statusLabel.${h.status}`),
-        wafText(t, h), a.not_affected, ...tail(h),
+        wafText(t, h), a.not_affected, ...tail(h), ...remediation(h),
       ].map(safeCell))
     }
   }
