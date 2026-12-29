@@ -37,6 +37,33 @@ from modules import proxy_pool
 
 logger = logging.getLogger(__name__)
 
+# Pages a WAF or a bot manager serves instead of the site: a block notice or a challenge
+# (captcha, "checking your browser"). Each marker only appears on such a page; a normal page
+# may still mention the vendor (a CSP listing *.perfdrive.com), which is why the page must
+# also be small, as challenge pages are.
+CHALLENGE_MARKERS = (
+    "you have been blocked", "cloudflare ray id", "<title>just a moment", "cf-browser-verification",
+    "sucuri website firewall", "incapsula incident id", "request unsuccessful. incapsula",
+    "request blocked by", "the requested url was rejected. please consult",
+    "radware bot manager captcha", "shieldsquare captcha", "validate.perfdrive.com",
+    "captcha-delivery.com", "px-captcha", "errors.edgesuite.net", "token.awswaf.com",
+    "attention required! | cloudflare",
+)
+CHALLENGE_MAX_BYTES = 64_000
+
+
+def is_challenge_page(body: str | bytes | None) -> str | None:
+    """The marker that makes `body` a WAF block or bot-challenge page, or None for a real page."""
+    if not body:
+        return None
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="ignore")
+    if len(body) > CHALLENGE_MAX_BYTES:
+        return None
+    head = body[:16_000].lower()
+    return next((m for m in CHALLENGE_MARKERS if m in head), None)
+
+
 DEFAULT_USER_AGENT = "DumbAuditor/1.0"
 MAX_USER_AGENT_LEN = 256
 

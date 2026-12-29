@@ -35,6 +35,14 @@ function maxRisk(...risks: (string | undefined)[]): RiskLevel {
     (RISK_ORDER[r ?? 'low'] ?? 0) > (RISK_ORDER[best] ?? 0) ? (r ?? best) : best, 'low') as RiskLevel
 }
 
+/** "header:server" → "Server header", "nuclei:php-detect" → "nuclei (php-detect)" */
+function sourceLabel(t: (k: string, o?: Record<string, string>) => string, source: string): string {
+  const [kind, detail = ''] = source.split(/:(.*)/s)
+  const known = ['header', 'cookie', 'html', 'generator', 'httpx', 'browser', 'nuclei', 'banner']
+  if (!known.includes(kind)) return source
+  return t(`report.tech.source.${kind}`, { detail })
+}
+
 interface Props {
   data: TechResult
   frontendCve?: FrontendCveResult
@@ -57,6 +65,11 @@ export default function TechSection({ data, frontendCve }: Props) {
 
   return (
     <SectionCard title={t('report.tech.title')} icon={<Cpu />} risk={risk}>
+      {data.status === 'blocked' && (
+        <p className="mb-3 text-xs rounded-md border border-amber-300 bg-amber-50 text-amber-800 px-3 py-2">
+          {t('report.tech.blocked', { marker: data.blocked_by ?? '' })}
+        </p>
+      )}
       <div className="space-y-0 mb-4">
         <KeyValue label={t('report.tech.server')} value={data.server} />
         <KeyValue label={t('report.tech.poweredBy')} value={data.powered_by} />
@@ -72,7 +85,10 @@ export default function TechSection({ data, frontendCve }: Props) {
             {[...(data.technologies ?? [])]
               .sort((a, b) => Number(!data.versions?.[a]) - Number(!data.versions?.[b]) || a.localeCompare(b))
               .map((name) => (
-                <span key={name} className="bg-dark-800 border border-dark-700 text-dark-200 text-xs px-2.5 py-0.5 rounded-full">
+                <span key={name} className="bg-dark-800 border border-dark-700 text-dark-200 text-xs px-2.5 py-0.5 rounded-full"
+                      title={data.sources?.[name]?.length
+                        ? t('report.tech.detectedBy', { sources: data.sources[name].map((s) => sourceLabel(t, s)).join(', ') })
+                        : undefined}>
                   {name}
                   {data.versions?.[name] && <span className="ml-1 font-mono text-dark-400">{data.versions[name]}</span>}
                 </span>

@@ -2060,9 +2060,12 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
 
     def add_tech(host: str, mod: dict, fallback: dict[str, str] | None = None) -> None:
         versions = mod.get("versions") or {}
+        sources = mod.get("sources") or {}
         for tech in mod.get("technologies") or []:
             if isinstance(tech, str) and tech:
                 meta = {"category": _tech_category(tech)}
+                if sources.get(tech):
+                    meta["detected_by"] = list(sources[tech])
                 # Only when known, so assets without a version keep their metadata unchanged.
                 # The fingerprint wins; what the page's JS files said fills in when it had none.
                 version = versions.get(tech) or (fallback or {}).get(_tech_key(tech))
@@ -2095,6 +2098,8 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
         """A technology another module named (a service banner, a manifest); its version
         fills in one the web fingerprint left empty, never replaces one it read."""
         meta = wanted.setdefault(("technology", name, host), {"category": category})
+        if source not in meta.setdefault("detected_by", []):
+            meta["detected_by"].append(source)
         if version and not meta.get("version"):
             meta["version"] = version
             meta["source"] = source
@@ -2267,7 +2272,7 @@ async def _upsert_assets(dom: Domain, result: dict, scan_id: str) -> None:
                 changed_fields = {
                     f for f in set(rec.metadata or {}) | set(meta)
                     if (rec.metadata or {}).get(f) != meta.get(f)
-                } - {"ports_scanned"}
+                } - {"ports_scanned", "detected_by"}   # who saw a technology is not a change of it
                 if changed_fields:
                     await AssetHistory.create(
                         asset=rec, scan_id=scan_id,
