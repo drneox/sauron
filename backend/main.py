@@ -19,7 +19,7 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date as _date, datetime, timedelta, timezone
 from typing import Any, Callable, Literal
 from urllib.parse import quote, urlparse
 
@@ -43,6 +43,7 @@ import domain_merge
 import finding_fingerprint
 import learned_paths
 import coverage_auto
+import offline_findings
 from scoring import (
     CATEGORY_SCORE_WEIGHT,
     DEFAULT_FINDING_CATEGORY,
@@ -1615,15 +1616,32 @@ def _finding_host(module: str, text: str, scan_target: str | None, result: dict 
 
 # Statuses a person set on purpose; their lines no longer count in the score.
 DISMISSED_STATUSES = ("accepted", "false_positive")
+# A down host's findings are on hold (offline) or closed with it (retired): no grade counts them,
+# except the grade of that host's own scan, which keeps its last value to show next to the outage.
+HELD_STATUSES = (offline_findings.OFFLINE, offline_findings.RETIRED)
+
+
+async def _score_excluded_fps(domain_id: int | None, scan_target: str | None) -> set[str]:
+    """Fingerprints whose lines a scan's score leaves out (see DISMISSED_STATUSES / HELD_STATUSES)."""
+    if domain_id is None:
+        return set()
+    fps = set(await Finding.filter(domain_id=domain_id, status__in=list(DISMISSED_STATUSES))
+              .values_list("fingerprint", flat=True))
+    own = (scan_target or "").strip().lower()
+    for fp, host in await Finding.filter(domain_id=domain_id, status__in=list(HELD_STATUSES)) \
+            .values_list("fingerprint", "host"):
+        if (host or "").strip().lower() != own:
+            fps.add(fp)
+    return fps
 
 
 async def _dismissed_lines(domain_id: int | None, modules: dict, scan_target: str | None) -> dict[str, set[int]]:
     """{module: indexes of its finding lines} that a person accepted or marked
-    as false positive, matched by the same fingerprint the Finding rows use."""
+    as false positive (or whose host is down: HELD_STATUSES), matched by the
+    same fingerprint the Finding rows use."""
     if domain_id is None:
         return {}
-    fps = set(await Finding.filter(domain_id=domain_id, status__in=list(DISMISSED_STATUSES))
-              .values_list("fingerprint", flat=True))
+    fps = await _score_excluded_fps(domain_id, scan_target)
     if not fps:
         return {}
     dom = await Domain.get_or_none(id=domain_id)
@@ -1667,8 +1685,7 @@ async def _rescore_scan(scan: Scan) -> bool:
     # raise overall_risk / the category tally (never the number): keep that.
     agent_lines = [f for f in result.get("findings") or [] if isinstance(f, dict) and f.get("module") == "agent"]
     if agent_lines:
-        fps = set(await Finding.filter(domain_id=scan.domain_id, status__in=list(DISMISSED_STATUSES))
-                  .values_list("fingerprint", flat=True))
+        fps = await _score_excluded_fps(scan.domain_id, result.get("domain"))
         dom = await Domain.get_or_none(id=scan.domain_id)
         live = [f for f in agent_lines
                 if _finding_fingerprint(
@@ -1789,12 +1806,18 @@ async def _upsert_findings(dom: Domain, result: dict, scan_id: str) -> None:
         existing.frameworks = frameworks
         existing.host = host
         existing.evidence = evidence
-        if existing.status == "fixed":
-            # A finding that was resolved (manually or automatically) is back
-            # in the scan output — reopen it.
+        if existing.status in ("fixed", offline_findings.RETIRED):
+            # A finding that was resolved (manually or automatically), or closed with its
+            # retired host, is back in the scan output — reopen it.
             existing.status = "open"
             existing.fixed_at = None
             logger.info(f"[{scan_id}] Finding #{existing.id} reopened (reappeared in scan)")
+        elif existing.status == offline_findings.OFFLINE:
+            # The scan saw it, so the host answers: back to what it was before the outage
+            existing.status = existing.status_before if existing.status_before in offline_findings.HOLDABLE \
+                else "open"
+        if existing.status != offline_findings.OFFLINE:
+            existing.status_before, existing.offline_since = None, None
         await existing.save()
     # Sweep: an open finding this scan was entitled to re-check and did not see
     # is gone — auto-resolve it. "Entitled" is per host and per module (see
@@ -2429,6 +2452,12 @@ async def _persist_completed_scan(scan_id: str, domain: str, domain_id: int | No
     await _upsert_subdomains(dom.id, result, scan_id)
     await _upsert_endpoints(dom.id, result, scan_id)
     await _upsert_assets(dom, result, scan_id)
+    # Up / down first: a host that answers again gets its held findings back before
+    # the sweep below decides which of them this scan no longer sees.
+    try:
+        await _record_alive_from_scan(result)
+    except Exception:
+        logger.exception(f"[{scan_id}] Recording the host status failed")
     # Persistent findings (remediation tracking) — best-effort, must never
     # break scan persistence.
     try:
@@ -2481,10 +2510,6 @@ async def _persist_completed_scan(scan_id: str, domain: str, domain_id: int | No
 
     # Fan-out — best-effort, must never break the pipeline. Runs after
     # persistence so the AssetHistory rows for "changed" detection exist.
-    try:
-        await _record_alive_from_scan(result)
-    except Exception:
-        logger.exception(f"[{scan_id}] Recording the host status failed")
     try:
         await _fanout_host_scans(scan_id, dom, result)
     except Exception:
@@ -2640,10 +2665,17 @@ async def _record_alive_verdicts(verdicts: dict[str, dict]) -> None:
     async with _coverage_lock:
         stored = await _coverage_json(COVERAGE_ALIVE_KEY)
         for host, res in verdicts.items():
-            stored[host.lower()] = {"alive": bool(res.get("alive")), "at": res.get("checked_at")
-                                    or datetime.now(timezone.utc).isoformat(),
-                                    "reason": res.get("reason"), "http_status": res.get("http_status")}
+            key = host.lower()
+            alive = bool(res.get("alive"))
+            at = res.get("checked_at") or datetime.now(timezone.utc).isoformat()
+            stored[key] = {"alive": alive, "at": at, "reason": res.get("reason"),
+                           "http_status": res.get("http_status"),
+                           **offline_findings.next_record(stored.get(key), alive, at)}
         await _coverage_save(COVERAGE_ALIVE_KEY, stored)
+    try:
+        await _sync_offline_findings({h.lower() for h in verdicts})
+    except Exception:
+        logger.exception("Putting the findings of down hosts on hold failed")
 
 
 async def _record_alive_from_scan(result: dict) -> None:
@@ -2793,8 +2825,12 @@ async def coverage_auto_status():
     }
 
 
+_last_offline_sync: datetime | None = None
+OFFLINE_SYNC_EVERY = timedelta(minutes=15)
+
+
 async def _scheduler_loop() -> None:
-    global _last_audit_purge, _last_domain_merge
+    global _last_audit_purge, _last_domain_merge, _last_offline_sync
     while True:
         try:
             now = datetime.now(timezone.utc)
@@ -2805,6 +2841,15 @@ async def _scheduler_loop() -> None:
             if _last_domain_merge is None or now - _last_domain_merge >= timedelta(hours=24):
                 await _merge_duplicate_domains()
                 _last_domain_merge = now
+            # An outage becomes confirmed with time alone (offline_findings.CONFIRM_HOURS)
+            if _last_offline_sync is None or now - _last_offline_sync >= OFFLINE_SYNC_EVERY:
+                _last_offline_sync = now
+                try:
+                    await _sync_offline_findings()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Offline findings sync failed")
             if await vuln_alerts.due(settings["vuln_feed_interval_hours"]):
                 await vuln_alerts.request_refresh(scan_queue)
             if settings.get("vuln_scan_enabled", True):
@@ -3375,12 +3420,16 @@ async def _scan_result_for_role(result: dict, req: Request) -> dict:
 async def _hide_dismissed(result: dict, domain_id: int | None) -> dict:
     """The scan's report minus the findings a person accepted or marked as
     false positive (same rule as the company report), plus how many were
-    hidden. The stored scan is untouched: this only shapes the response."""
+    hidden. The stored scan is untouched: this only shapes the response.
+    A line whose host is down (offline) or retired stays, marked as such."""
     if domain_id is None or not isinstance(result, dict) or not result.get("findings"):
         return result
     fps = set(await Finding.filter(domain_id=domain_id, status__in=list(DISMISSED_STATUSES))
               .values_list("fingerprint", flat=True))
-    if not fps:
+    held = {fp: {"status": st, "since": since.isoformat() if since else None}
+            for fp, st, since in await Finding.filter(domain_id=domain_id, status__in=list(HELD_STATUSES))
+            .values_list("fingerprint", "status", "offline_since")}
+    if not fps and not held:
         return result
     dom = await Domain.get_or_none(id=domain_id)
     fallback = dom.domain if dom is not None else ""
@@ -3391,11 +3440,15 @@ async def _hide_dismissed(result: dict, domain_id: int | None) -> dict:
             text = _finding_text(f.get("finding"))
             module = f.get("module") or "unknown"
             host = _finding_host(module, text, target, result) or fallback
-            if text and _finding_fingerprint(host, module, text) in fps:
+            fp = _finding_fingerprint(host, module, text) if text else None
+            if fp in fps:
                 continue
+            if fp in held:
+                f = {**f, "offline": held[fp]}
         kept.append(f)
     hidden = len(result["findings"]) - len(kept)
-    return result | {"findings": kept, "dismissed_findings": hidden} if hidden else result
+    out = result | {"findings": kept}
+    return out | {"dismissed_findings": hidden} if hidden else out
 
 
 async def _company_link(domain_id: int | None) -> dict:
@@ -4236,16 +4289,25 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
     # the remediation view instead of the raw scan snapshot.
     closed_fps: dict[int, set[str]] = {}
     async for rec in Finding.filter(domain_id__in=[d.id for d in domains],
-                                    status__in=["accepted", "fixed", "false_positive"]):
+                                    status__in=["accepted", "fixed", "false_positive", offline_findings.RETIRED]):
         closed_fps.setdefault(rec.domain_id, set()).add(rec.fingerprint)
+    # The findings of a down host stay in the report, marked as such, and out of its totals
+    held: dict[int, dict[str, dict]] = {}
+    async for rec in Finding.filter(domain_id__in=[d.id for d in domains], status=offline_findings.OFFLINE):
+        held.setdefault(rec.domain_id, {})[rec.fingerprint] = {
+            "since": rec.offline_since.isoformat() if rec.offline_since else None,
+            "status_before": rec.status_before}
     # The open alert findings are not in any scan's result: they join the report from here
     alert_findings: dict[int, list[dict]] = {}
-    async for rec in Finding.filter(domain_id__in=[d.id for d in domains], module=VULN_ALERT_MODULE, status="open"):
+    async for rec in Finding.filter(domain_id__in=[d.id for d in domains], module=VULN_ALERT_MODULE,
+                                    status__in=["open", offline_findings.OFFLINE]):
         if host and (rec.host or "").lower() != host:
             continue
-        alert_findings.setdefault(rec.domain_id, []).append({
-            "module": rec.module, "finding": rec.text, "risk": rec.risk, "category": rec.category,
-            "host": rec.host, "evidence": rec.evidence})
+        row = {"module": rec.module, "finding": rec.text, "risk": rec.risk, "category": rec.category,
+               "host": rec.host, "evidence": rec.evidence}
+        if rec.status == offline_findings.OFFLINE:
+            row["offline"] = held.get(rec.domain_id, {}).get(rec.fingerprint)
+        alert_findings.setdefault(rec.domain_id, []).append(row)
     out_domains: list[dict] = []
     for d in domains:
         latest = await Scan.filter(domain_id=d.id, status="completed",
@@ -4266,13 +4328,14 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
             continue
         primary = max(sources, key=lambda sc: sc.completed_at or sc.started_at)
         closed = closed_fps.get(d.id) or set()
+        on_hold = held.get(d.id) or {}
         findings = []
         seen: set[str] = set()
         for sc in sources:
             result = sc.result or {}
             scan_target = result.get("domain")
             for f in result.get("findings") or []:
-                if isinstance(f, dict) and (closed or host):
+                if isinstance(f, dict) and (closed or on_hold or host):
                     text = _finding_text(f.get("finding"))
                     if text:
                         module = f.get("module") or "unknown"
@@ -4283,6 +4346,8 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
                         if fp in closed or fp in seen:
                             continue
                         seen.add(fp)
+                        if fp in on_hold:
+                            f = {**f, "offline": on_hold[fp]}
                     elif host:
                         continue
                 findings.append(f)
@@ -4305,8 +4370,12 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
     # score; `info` (neutral inventory) is intentionally excluded here since
     # it never penalizes and would just be chart noise.
     category_counts = {"vulnerability": 0, "misconfiguration": 0, "exposure": 0}
+    offline_count = 0
     for d in out_domains:
         for f in d["findings"]:
+            if f.get("offline"):
+                offline_count += 1
+                continue
             r = f.get("risk", "low")
             if r in counts:
                 counts[r] += 1
@@ -4319,6 +4388,7 @@ async def _build_company_findings(company: Company, host: str | None = None) -> 
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "totals": counts,
         "category_totals": category_counts,
+        "offline_total": offline_count,
         "domains": out_domains,
     }
 
@@ -4375,6 +4445,8 @@ def _serialize_finding(rec: Finding) -> dict:
         "first_seen_at": rec.first_seen_at.isoformat() if rec.first_seen_at else None,
         "last_seen_at": rec.last_seen_at.isoformat() if rec.last_seen_at else None,
         "fixed_at": rec.fixed_at.isoformat() if rec.fixed_at else None,
+        "status_before": rec.status_before,
+        "offline_since": rec.offline_since.isoformat() if rec.offline_since else None,
     }
 
 
@@ -4511,7 +4583,7 @@ async def company_remediations(company_id: int, host: str | None = None):
     risk_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
     by_domain: dict[int, list[dict]] = {d.id: [] for d in domains}
     totals = {
-        "open": 0, "accepted": 0, "fixed": 0, "false_positive": 0,
+        "open": 0, "accepted": 0, "fixed": 0, "false_positive": 0, "offline": 0, "retired": 0,
         "by_risk": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
         "auto_fixed_week": 0,
     }
@@ -4521,6 +4593,9 @@ async def company_remediations(company_id: int, host: str | None = None):
     cve_hosts = {(r.host or "").lower() for r in records if r.module in cve_modules and r.host}
     wafs = await _waf_states(cve_hosts) if cve_hosts else {}
     alives = await _alive_states(cve_hosts) if cve_hosts else {}
+    # Every finding on hold shows why: its host's outage (since when, what the probe got)
+    held_hosts = {(r.host or "").lower() for r in records if r.status in HELD_STATUSES and r.host}
+    outages = await _offline_marks(held_hosts) if held_hosts else {}
     infos = {r.id: _frontend_cve_info(r.text) for r in records if r.module == "frontend_cve"}
     known = {a.cve_id: a for a in await VulnAlert.filter(
         cve_id__in=sorted({i["cve"] for i in infos.values() if i and i["cve"]}))} if infos else {}
@@ -4529,6 +4604,8 @@ async def company_remediations(company_id: int, host: str | None = None):
         if rec.module in cve_modules and rec.host:
             serialized["waf"] = wafs.get(rec.host.lower())
             serialized["alive"] = alives.get(rec.host.lower())
+        if rec.status in HELD_STATUSES and rec.host:
+            serialized["outage"] = outages.get(rec.host.lower())
         if rec.module == "frontend_cve" and infos.get(rec.id):
             info = dict(infos[rec.id])
             alert = known.get(info["cve"] or "")
@@ -4537,7 +4614,7 @@ async def company_remediations(company_id: int, host: str | None = None):
             serialized["cve_info"] = info
         if rec.domain_id in by_domain:
             by_domain[rec.domain_id].append(serialized)
-        if rec.status in ("open", "accepted", "fixed", "false_positive"):
+        if rec.status in ("open", "accepted", "fixed", "false_positive", "offline", "retired"):
             totals[rec.status] += 1
         if rec.status == "open" and rec.risk in totals["by_risk"]:
             totals["by_risk"][rec.risk] += 1
@@ -4549,7 +4626,7 @@ async def company_remediations(company_id: int, host: str | None = None):
             by_domain[d.id],
             key=lambda f: (risk_rank.get(f["risk"], 9), f["status"] != "open", f["text"]),
         )
-        counts = {"open": 0, "accepted": 0, "fixed": 0, "false_positive": 0}
+        counts = {"open": 0, "accepted": 0, "fixed": 0, "false_positive": 0, "offline": 0, "retired": 0}
         for f in items:
             counts[f["status"]] = counts.get(f["status"], 0) + 1
         out_domains.append({"domain": d.domain, "counts": counts, "findings": items})
@@ -4569,14 +4646,14 @@ async def all_remediations(host: str | None = None, user=Depends(require_role("v
     own, each domain group tagged with its company. Totals are the sums; the AI triage is
     running when any company's is."""
     groups: list[dict] = []
-    totals = {"open": 0, "accepted": 0, "fixed": 0, "false_positive": 0,
+    totals = {"open": 0, "accepted": 0, "fixed": 0, "false_positive": 0, "offline": 0, "retired": 0,
               "by_risk": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}, "auto_fixed_week": 0}
     triage = {"running": False, "pending": 0, "done": 0}
     for company in await Company.all().order_by("name"):
         part = await company_remediations(company.id, host)
         for d in part["domains"]:
             groups.append({**d, "company_id": company.id, "company_name": company.name})
-        for k in ("open", "accepted", "fixed", "false_positive", "auto_fixed_week"):
+        for k in ("open", "accepted", "fixed", "false_positive", "offline", "retired", "auto_fixed_week"):
             totals[k] += part["totals"][k]
         for k, v in part["totals"]["by_risk"].items():
             totals["by_risk"][k] = totals["by_risk"].get(k, 0) + v
@@ -4612,7 +4689,12 @@ async def update_finding_status(
     if rec is None:
         raise HTTPException(status_code=404, detail="Finding not found")
     old_status = rec.status
+    if old_status == offline_findings.OFFLINE and status != "false_positive":
+        # Sauron holds it while the host is down; a person can still say it was never real
+        raise HTTPException(status_code=409, detail="The host is offline: this finding can only be marked as a false positive "
+                                                    "until the host answers again, or its host retired")
     rec.status = status
+    rec.status_before, rec.offline_since = None, None
     if status == "fixed":
         if rec.fixed_at is None:
             rec.fixed_at = datetime.now(timezone.utc)
@@ -4637,6 +4719,35 @@ async def update_finding_status(
                                detail={"from": old_status, "to": status,
                                        "module": rec.module, "text": rec.text})
     return _serialize_finding(rec)
+
+
+@app.post("/api/companies/{company_id}/hosts/{host_value}/retire")
+async def retire_host(company_id: int, host_value: str, user=Depends(require_role("operator", "admin"))):
+    """The host is gone for good: close the findings that need it to answer (the same ones an
+    outage puts on hold) as "retired", which is not "fixed". DNS, mail, breach or leaked-secret
+    findings are left as they are: they do not go away with the host. A later scan that sees
+    one of them again reopens it."""
+    company = await Company.get_or_none(id=company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+    key = host_value.strip().lower()
+    now = datetime.now(timezone.utc)
+    closed: list[Finding] = []
+    for f in await Finding.filter(domain__company_id=company_id, host__in=sorted({key, host_value.strip()}),
+                                  status__in=[*offline_findings.HOLDABLE, offline_findings.OFFLINE],
+                                  module__in=sorted(offline_findings.NO_DNS_MODULES)):
+        f.status_before = f.status_before if f.status == offline_findings.OFFLINE else f.status
+        f.status, f.fixed_at = offline_findings.RETIRED, now
+        await f.save(update_fields=["status", "status_before", "fixed_at"])
+        closed.append(f)
+    if closed:
+        try:
+            await _rescore_hosts({(f.domain_id, f.host or "") for f in closed})
+        except Exception:
+            logger.exception(f"Re-scoring after retiring {key} failed")
+    await audit_log.record("host.retire", user, target=f"host:{key}",
+                           detail={"company_id": company_id, "findings": len(closed)})
+    return {"host": key, "retired": len(closed)}
 
 
 LEAK_HOSTS_PER_QUERY = 10
@@ -4854,7 +4965,8 @@ async def company_compliance(company_id: int):
     for rec in records:
         # Compliance measures defects mapped to controls. Informational findings
         # are neither fixable nor a gap, and would inflate every denominator.
-        if rec.category == "info" or rec.status == "false_positive":
+        # Nor are findings on hold with a down host, or closed with a retired one: no scan can tell.
+        if rec.category == "info" or rec.status in ("false_positive", *HELD_STATUSES):
             continue
         frameworks = rec.frameworks or []
         if not frameworks:
@@ -5041,16 +5153,73 @@ async def _scan_coverage(domains: list, subdomains: set[str], ip_hostnames: dict
         hosts.setdefault(sub, host_done.get(sub))
     ever = sum(1 for v in hosts.values() if v is not None)
     recent = sum(1 for v in hosts.values() if v is not None and v >= since)
+    # Three parts that do not overlap: scanned and online, offline (confirmed down, scanned or
+    # not: offline_findings), and what is left. `offline` counts every host that is down;
+    # *_offline says how many of the scanned ones are, to take them out of the first part.
+    alive = await _coverage_json(COVERAGE_ALIVE_KEY)
+    now = datetime.now(timezone.utc)
+    down = {h for h, rec in alive.items() if offline_findings.confirmed_down(rec, now)}
+    offline = sum(1 for h in hosts if h in down)
+    scanned_offline = sum(1 for h, v in hosts.items() if v is not None and h in down)
+    recent_offline = sum(1 for h, v in hosts.items() if v is not None and v >= since and h in down)
 
     ips = list(ip_hostnames)
     ip_ever = sum(1 for ip in ips if ip in host_done)
     loose = [ip for ip in ips if ip_hostnames[ip] == 0]
     return {
         "days": COVERAGE_DAYS,
-        "hosts": {"total": len(hosts), "scanned": ever, "recent": recent},
+        "hosts": {"total": len(hosts), "scanned": ever, "recent": recent, "offline": offline,
+                  "scanned_offline": scanned_offline, "recent_offline": recent_offline},
         "ips": {"total": len(ips), "scanned": ip_ever,
-                "loose": len(loose), "loose_scanned": sum(1 for ip in loose if ip in host_done)},
+                "offline": sum(1 for ip in ips if ip.lower() in down),
+                "scanned_offline": sum(1 for ip in ips if ip in host_done and ip.lower() in down),
+                "loose": len(loose), "loose_scanned": sum(1 for ip in loose if ip in host_done),
+                "loose_offline": sum(1 for ip in loose if ip.lower() in down),
+                "loose_scanned_offline": sum(1 for ip in loose if ip in host_done and ip.lower() in down)},
     }
+
+
+TIMELINE_CATEGORIES = ("vulnerability", "misconfiguration", "exposure", "info")
+TIMELINE_MAX_POINTS = 120
+
+
+def _category_timeline(rows, today: _date | None = None) -> list[dict]:
+    """Findings alive on each day, by category: a finding counts from the day it was first seen
+    until it was fixed or retired (fixed_at) or its host went down (offline_since). A false
+    positive was never real and counts on no day; an accepted one still exists. One point per
+    day, or per week / month on long ranges, so the chart keeps at most TIMELINE_MAX_POINTS."""
+    today = today or datetime.now(timezone.utc).date()
+    delta: dict[_date, dict[str, int]] = {}
+    start = None
+    for category, status, first_seen, fixed_at, offline_since in rows:
+        if status == "false_positive" or category not in TIMELINE_CATEGORIES or first_seen is None:
+            continue
+        begin = first_seen.date()
+        start = begin if start is None or begin < start else start
+        delta.setdefault(begin, {}).setdefault(category, 0)
+        delta[begin][category] += 1
+        end = fixed_at if status in ("fixed", offline_findings.RETIRED) else \
+            offline_since if status == offline_findings.OFFLINE else None
+        if end is not None:
+            stop = max(end.date(), begin)
+            delta.setdefault(stop, {}).setdefault(category, 0)
+            delta[stop][category] -= 1
+    if start is None:
+        return []
+    span = (today - start).days + 1
+    step = 1 if span <= TIMELINE_MAX_POINTS else 7 if span <= TIMELINE_MAX_POINTS * 7 else 30
+    running = dict.fromkeys(TIMELINE_CATEGORIES, 0)
+    out, day = [], start
+    pending = sorted(delta.items())
+    i = 0
+    while day <= today:
+        while i < len(pending) and pending[i][0] <= day:
+            for cat, n in pending[i][1].items():
+                running[cat] += n
+            i += 1
+        out.append({"date": day.isoformat(), **running})
+        day = today if day < today and day + timedelta(days=step) > today else day + timedelta(days=step)
+    return out
 
 
 @app.get("/api/dashboard/analytics")
@@ -5153,14 +5322,18 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
             continue
         rm = remediation_map.setdefault(cid, {
             "company": comp_map.get(cid, "?"), "open": 0, "accepted": 0, "fixed": 0, "false_positive": 0,
+            "offline": 0, "retired": 0,
         })
-        rm[f.status if f.status in ("open", "accepted", "fixed", "false_positive") else "open"] += 1
+        rm[f.status if f.status in rm else "open"] += 1
 
     coverage = await _scan_coverage(domains, subdomain_values, ip_hostnames)
+    category_timeline = _category_timeline(await Finding.filter(domain_id__in=domain_ids).values_list(
+        "category", "status", "first_seen_at", "fixed_at", "offline_since"))
 
     return {
         "scope_company": comp_map.get(company_id),
         "coverage": coverage,
+        "category_timeline": category_timeline,
         "findings_by_severity": sev_totals,
         "findings_by_category": cat_totals,
         "per_company": sorted(per_company.values(), key=lambda p: p["company"]),
@@ -5225,7 +5398,10 @@ async def company_report_pdf(company_id: int, host: str | None = None):
 
 # ── CVE report: how far every CVE is, per company ────────────────────────────
 CVE_CSV_COLUMNS = ["company_id", "company_name", "cve", "title", "cvss", "epss", "kev", "kev_added",
-                   "host", "technology", "version", "state", "status"]
+                   "host", "technology", "version", "state", "status",
+                   # new ones go last: sheets that read the columns by position keep working
+                   "status_before", "host_status", "offline_since"]
+CVE_STATUSES = ("open", "accepted", "fixed", "false_positive", "offline", "retired")
 
 
 async def _cve_export_rows(companies: list[Company]) -> list[dict]:
@@ -5235,13 +5411,16 @@ async def _cve_export_rows(companies: list[Company]) -> list[dict]:
 async def _cve_report(companies: list[Company]) -> dict:
     """The CVE findings of these companies grouped by CVE: counts by status, progress, and the
     hosts behind each one. Progress counts what is fixed out of what ever applied (a false
-    positive is not an affected host, so it is left out of the total)."""
+    positive is not an affected host, so it is left out of the total), and only over the hosts
+    that can be checked: one that is offline (down) or retired counts neither way."""
     ids = [c.id for c in companies]
     domains = {d.id: d for d in await Domain.filter(company_id__in=ids)} if ids else {}
     names = {c.id: c.name for c in companies}
     alerts = {a.cve_id: a for a in await VulnAlert.all()}
     by_cve: dict[str, dict] = {}
-    for f in await Finding.filter(module=VULN_ALERT_MODULE, domain_id__in=list(domains)):
+    records = await Finding.filter(module=VULN_ALERT_MODULE, domain_id__in=list(domains))
+    alive = await _coverage_json(COVERAGE_ALIVE_KEY)
+    for f in records:
         ev = f.evidence or {}
         cve = ev.get("cve")
         if not cve:
@@ -5252,17 +5431,25 @@ async def _cve_report(companies: list[Company]) -> dict:
             "cvss": alert.cvss if alert else ev.get("cvss"), "epss": alert.epss if alert else ev.get("epss"),
             "kev": bool(alert.kev) if alert else bool(ev.get("exploited")),
             "kev_added": (alert.kev_added if alert and alert.kev else ev.get("kev_added")),
-            "open": 0, "accepted": 0, "fixed": 0, "false_positive": 0, "affected_open": 0, "hosts": [],
+            "open": 0, "accepted": 0, "fixed": 0, "false_positive": 0, "offline": 0, "retired": 0,
+            "affected_open": 0, "hosts": [],
         })
-        status = f.status if f.status in ("open", "accepted", "fixed", "false_positive") else "open"
+        status = f.status if f.status in CVE_STATUSES else "open"
         entry[status] += 1
         if status == "open" and ev.get("state") == "affected":
             entry["affected_open"] += 1
         cid = domains[f.domain_id].company_id
+        rec = alive.get((f.host or "").lower())
+        host_status = None
+        if isinstance(rec, dict) and rec.get("at") is not None:
+            host_status = {"status": "up" if rec.get("alive") else "down", "reason": rec.get("reason")}
         entry["hosts"].append({
             "company_id": cid, "company": names.get(cid, ""), "host": f.host or "",
             "technology": ev.get("technology") or "", "version": ev.get("version") or "",
             "state": ev.get("state") or "", "status": status,
+            "status_before": f.status_before if status in HELD_STATUSES else None,
+            "offline_since": f.offline_since.isoformat() if f.offline_since and status in HELD_STATUSES else None,
+            "host_status": host_status,
         })
     cves = []
     for e in by_cve.values():
@@ -5277,6 +5464,7 @@ async def _cve_report(companies: list[Company]) -> dict:
         "totals": {
             "cves": len(cves), "findings": total, "open": open_n, "accepted": accepted, "fixed": fixed,
             "false_positive": sum(e["false_positive"] for e in cves),
+            "offline": sum(e["offline"] for e in cves), "retired": sum(e["retired"] for e in cves),
             "kev_open": sum(1 for e in cves if e["kev"] and e["open"]),
             "affected_open": sum(e["affected_open"] for e in cves),
             "progress": round(100 * fixed / total) if total else None,
@@ -5293,7 +5481,7 @@ def _cve_report_for_host(report: dict, host: str) -> dict:
         mine = [h for h in e["hosts"] if h["host"].lower() == key]
         if not mine:
             continue
-        n = {**e, "hosts": mine, **{k: 0 for k in ("open", "accepted", "fixed", "false_positive", "affected_open")}}
+        n = {**e, "hosts": mine, **{k: 0 for k in (*CVE_STATUSES, "affected_open")}}
         for h in mine:
             n[h["status"]] += 1
             if h["status"] == "open" and h["state"] == "affected":
@@ -5305,6 +5493,7 @@ def _cve_report_for_host(report: dict, host: str) -> dict:
     total = open_n + accepted + fixed
     return {"totals": {"cves": len(cves), "findings": total, "open": open_n, "accepted": accepted, "fixed": fixed,
                        "false_positive": sum(e["false_positive"] for e in cves),
+                       "offline": sum(e["offline"] for e in cves), "retired": sum(e["retired"] for e in cves),
                        "kev_open": sum(1 for e in cves if e["kev"] and e["open"]),
                        "affected_open": sum(e["affected_open"] for e in cves),
                        "progress": round(100 * fixed / total) if total else None}, "cves": cves}
@@ -5321,8 +5510,20 @@ def _cve_report_rows(report: dict, companies: list[Company]) -> list[dict]:
                 "kev": "true" if e["kev"] else "false", "kev_added": e["kev_added"] or "",
                 "host": h["host"], "technology": h["technology"], "version": h["version"],
                 "state": h["state"], "status": h["status"],
+                "status_before": h.get("status_before") or "",
+                "host_status": _host_status_cell(h.get("host_status")),
+                "offline_since": (h.get("offline_since") or "")[:10],
             })
     return rows
+
+
+def _host_status_cell(state: dict | None) -> str:
+    """"up", or "down (no_dns)", or "" when the host was never probed."""
+    if not state:
+        return ""
+    if state["status"] == "up":
+        return "up"
+    return f"down ({state['reason']})" if state.get("reason") else "down"
 
 
 @app.get("/api/companies/{company_id}/cve-report")
@@ -6069,10 +6270,13 @@ async def company_hosts(company_id: int):
     return await _build_company_hosts(company)
 
 
-async def _host_open_findings(company_id: int, key: str, apexes: set[str]) -> list[Finding]:
+async def _host_open_findings(company_id: int, key: str, apexes: set[str],
+                              with_offline: bool = False) -> list[Finding]:
     """Open findings of one host, riskiest first: its own, plus the domain-level
-    ones that name it (a "sensitive subdomain" line is filed under the apex)."""
-    records = await Finding.filter(domain__company_id=company_id, status="open")
+    ones that name it (a "sensitive subdomain" line is filed under the apex).
+    with_offline adds the ones on hold while the host is down."""
+    statuses = ["open", offline_findings.OFFLINE] if with_offline else ["open"]
+    records = await Finding.filter(domain__company_id=company_id, status__in=statuses)
     out = []
     for f in sorted(records, key=lambda f: -_sev_rank(f.risk)):
         f_host = (f.host or "").lower()
@@ -6134,8 +6338,12 @@ async def company_host_detail(company_id: int, host_value: str):
     # Open findings of this host, plus the domain-level ones that name it (a
     # "sensitive subdomain" line is filed under the apex).
     apexes = {d.domain.lower() for d in collected["domains"]}
-    for f in (await _host_open_findings(company.id, key, apexes))[:50]:
-        related_findings.append({"module": f.module, "finding": f.text, "risk": f.risk})
+    for f in (await _host_open_findings(company.id, key, apexes, with_offline=True))[:50]:
+        row = {"module": f.module, "finding": f.text, "risk": f.risk}
+        if f.status == offline_findings.OFFLINE:
+            row["offline"] = {"since": f.offline_since.isoformat() if f.offline_since else None,
+                              "status_before": f.status_before}
+        related_findings.append(row)
 
     return {
         "company_id": company.id,
@@ -6159,7 +6367,9 @@ async def _host_report_data(company: Company, host_value: str) -> dict:
     findings = [{
         "module": f.module, "finding": f.text, "risk": f.risk, "category": f.category,
         "first_seen_at": f.first_seen_at.isoformat() if f.first_seen_at else None,
-    } for f in await _host_open_findings(company.id, key, apexes)]
+        **({"offline": {"since": f.offline_since.isoformat() if f.offline_since else None,
+                        "status_before": f.status_before}} if f.status == offline_findings.OFFLINE else {}),
+    } for f in await _host_open_findings(company.id, key, apexes, with_offline=True)]
 
     inventory = await _technology_inventory()
     results: dict[int, VulnCheckResult] = {
@@ -6525,11 +6735,13 @@ def _alive_verdict(mod: dict, started) -> dict | None:
 
 
 def _alive_from_record(rec: dict | None) -> dict | None:
-    """The same verdict shape out of what the coverage pass (or a finished scan) remembered."""
+    """The same verdict shape out of what the coverage pass (or a finished scan) remembered.
+    `offline` is set once the outage is confirmed (offline_findings.outage)."""
     if not isinstance(rec, dict) or rec.get("at") is None:
         return None
     return {"status": "up" if rec.get("alive") else "down", "reason": rec.get("reason"),
-            "http_status": rec.get("http_status"), "scheme": None, "at": rec.get("at")}
+            "http_status": rec.get("http_status"), "scheme": None, "at": rec.get("at"),
+            "offline": offline_findings.outage(rec)}
 
 
 async def _alive_states(hosts) -> dict[str, dict]:
@@ -6543,6 +6755,79 @@ async def _alive_states(hosts) -> dict[str, dict]:
         remembered = _alive_from_record(blob.get(host))
         if remembered and (state["status"] == "unchecked" or (remembered["at"] or "") > (state["at"] or "")):
             out[host] = remembered
+        else:
+            out[host] = {**state, "offline": offline_findings.outage(blob.get(host)) if state["status"] == "down" else None}
+    return out
+
+
+_offline_lock = asyncio.Lock()
+
+
+async def _rescore_hosts(pairs: set[tuple[int, str]]) -> None:
+    """Re-grade what a change of these hosts' findings touches: each domain's latest
+    evaluation (with its CVE findings) and each host's latest host scan."""
+    for did in sorted({d for d, _ in pairs}):
+        latest = await Scan.filter(domain_id=did, status="completed", kind__in=["full", "discover"]) \
+            .order_by("-completed_at", "-started_at").first()
+        if latest is not None:
+            await _rescore_scan(latest)
+    for did, host in sorted(pairs):
+        if not host:
+            continue
+        host_scan = await Scan.filter(domain_id=did, status="completed", kind="host",
+                                      scan_target=host).order_by("-completed_at").first()
+        if host_scan is not None:
+            await _rescore_scan(host_scan)
+
+
+async def _sync_offline_findings(hosts: set[str] | None = None) -> dict[str, int]:
+    """Put on hold the findings of hosts that are confirmed down, and give back their status
+    to the ones whose host answers again (offline_findings.plan). With `hosts`, only those."""
+    async with _offline_lock:
+        records = await _coverage_json(COVERAGE_ALIVE_KEY)
+        now = datetime.now(timezone.utc)
+        qs = Finding.filter(Q(status__in=list(offline_findings.HOLDABLE),
+                              module__in=sorted(offline_findings.NO_DNS_MODULES))
+                            | Q(status=offline_findings.OFFLINE))
+        if hosts is not None:
+            if not hosts:
+                return {"held": 0, "restored": 0}
+            qs = qs.filter(host__in=sorted(hosts))
+        hold, restore = offline_findings.plan(await qs, records, now)
+        touched: set[tuple[int, str]] = set()
+        for f in hold:
+            rec = records.get((f.host or "").strip().lower())
+            f.status_before, f.status = f.status, offline_findings.OFFLINE
+            f.offline_since = offline_findings._parse(offline_findings.down_since(rec)) or now
+            await f.save(update_fields=["status", "status_before", "offline_since"])
+            touched.add((f.domain_id, f.host or ""))
+        for f in restore:
+            f.status = f.status_before if f.status_before in offline_findings.HOLDABLE else "open"
+            f.status_before, f.offline_since = None, None
+            await f.save(update_fields=["status", "status_before", "offline_since"])
+            touched.add((f.domain_id, f.host or ""))
+    if touched:
+        logger.info(f"Offline findings: {len(hold)} put on hold, {len(restore)} back "
+                    f"({len({h for _, h in touched})} host(s))")
+        try:
+            await _rescore_hosts(touched)
+        except Exception:
+            logger.exception("Re-scoring after the offline sync failed")
+    return {"held": len(hold), "restored": len(restore)}
+
+
+async def _offline_marks(hosts=None) -> dict[str, dict]:
+    """{host: outage} of the hosts confirmed down (offline_findings.outage), for the UI."""
+    records = await _coverage_json(COVERAGE_ALIVE_KEY)
+    wanted = None if hosts is None else {(h or "").strip().lower() for h in hosts}
+    now = datetime.now(timezone.utc)
+    out = {}
+    for host, rec in records.items():
+        if wanted is not None and host not in wanted:
+            continue
+        mark = offline_findings.outage(rec, now)
+        if mark:
+            out[host] = mark
     return out
 
 
@@ -6560,7 +6845,8 @@ async def _backfill_alive_from_scans() -> int:
             if current and (current["at"] or "") >= (st["at"] or ""):
                 continue
             stored[host] = {"alive": st["status"] == "up", "at": st["at"], "reason": st["reason"],
-                            "http_status": st["http_status"]}
+                            "http_status": st["http_status"],
+                            **offline_findings.next_record(stored.get(host), st["status"] == "up", st["at"])}
         await _coverage_save(COVERAGE_ALIVE_KEY, stored)
     return len(states)
 
@@ -6754,13 +7040,14 @@ ALERT_RESCAN_MODULES = ["alive", "tech", "waf"]   # what a CVE shows: is it up, 
 ALERT_RESCAN_MAX = 25
 
 
-async def _queue_alert_rescan(host: str, domain_id: int, user, extra: tuple[str, ...] = ()) -> None:
+async def _queue_alert_rescan(host: str, domain_id: int, user, extra: tuple[str, ...] = ()) -> str:
     """The scan behind every rescan of what a CVE shows: the version (tech) and the WAF of one host
     (plus the page's libraries when the finding comes from them)."""
     scan_id = _create_scan_entry(host, domain_id, created_by=user_id_of(user), kind="module",
                                  modules=[*ALERT_RESCAN_MODULES, *extra])
     await _insert_queued_scan(scan_id, host, domain_id)
     await scan_queue.enqueue(scan_id, host, domain_id)
+    return scan_id
 
 
 class AlertRescanRequest(BaseModel):
@@ -6801,6 +7088,99 @@ async def rescan_vuln_alert(cve_id: str, request: AlertRescanRequest, req: Reque
                            detail={"queued": len(queued), "already_running": busy}, ip=client_ip)
     return {"queued": len(queued), "already_running": busy,
             "not_queued": max(0, len(hosts) - len(queued) - busy)}
+
+
+ALL_CVES_RESCAN_MAX = 100
+CVE_RESCAN_BATCH_KEY = "cve_rescan_batch"     # the last "re-scan all CVEs": its scans, to show how it goes
+
+
+class AllCvesRescanRequest(BaseModel):
+    companies: list[str] = []      # only the hosts of these companies; none = all of them
+    dry_run: bool = False          # only say how many hosts it would queue (for the confirmation)
+
+
+async def _cve_rescan_targets(companies: list[str]) -> list[dict]:
+    """Every host with a CVE finding still to settle (open, accepted, or on hold while the host is
+    down), once each: one light scan re-reads its version and WAF and every CVE on it is recomputed."""
+    wanted = {c for c in companies if c}
+    names = {c.id: c.name for c in await Company.all()}
+    owner = {d.id: names.get(d.company_id) for d in await Domain.filter(company_id__not_isnull=True)}
+    out: dict[str, dict] = {}
+    for f in await Finding.filter(module__in=[VULN_ALERT_MODULE, "frontend_cve"],
+                                  status__in=["open", "accepted", offline_findings.OFFLINE]) \
+            .order_by("domain_id", "id"):
+        key = (f.host or "").strip().lower()
+        company = owner.get(f.domain_id)
+        if not key or company is None or (wanted and company not in wanted):
+            continue
+        entry = out.setdefault(key, {"host": key, "domain_id": f.domain_id, "frontend": False})
+        entry["frontend"] = entry["frontend"] or f.module == "frontend_cve"
+    return sorted(out.values(), key=lambda h: h["host"])
+
+
+@app.post("/api/vuln-alerts/rescan-all")
+async def rescan_all_cves(request: AllCvesRescanRequest, req: Request,
+                          user=Depends(require_role("operator", "admin"))):
+    """The "refresh data" of every CVE at once: a light module scan (alive, tech, waf, plus the
+    page's libraries where frontend_cve found something) of each host with a CVE to settle. One
+    scan per host, never one per CVE; hosts already in the queue are skipped; at most
+    ALL_CVES_RESCAN_MAX per call."""
+    targets = await _cve_rescan_targets(request.companies)
+    in_flight = _in_flight_hosts()
+    if request.dry_run:
+        return {"hosts": len(targets), "already_running": sum(1 for h in targets if h["host"] in in_flight),
+                "max": ALL_CVES_RESCAN_MAX}
+    client_ip = req.client.host if req.client else "unknown"
+    if not _rate_limit_ok(client_ip):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded: max 10 scans per minute")
+    queued, busy, scan_ids = [], 0, []
+    # A host already in the queue is part of this batch too: its scan is followed like the new ones
+    flight_ids = {(sc.get("domain") or "").lower(): sid for sid, sc in SCANS.items()
+                  if sc.get("status") in ("queued", "running")}
+    for h in targets:
+        if h["host"] in in_flight:
+            busy += 1
+            if flight_ids.get(h["host"]):
+                scan_ids.append(flight_ids[h["host"]])
+            continue
+        if len(queued) >= ALL_CVES_RESCAN_MAX:
+            break
+        in_flight.add(h["host"])
+        scan_ids.append(await _queue_alert_rescan(h["host"], h["domain_id"], user,
+                                                  ("frontend_cve",) if h["frontend"] else ()))
+        queued.append(h["host"])
+    if scan_ids:
+        await AppSetting.update_or_create(key=CVE_RESCAN_BATCH_KEY, defaults={"value": {
+            "scan_ids": scan_ids, "companies": request.companies,
+            "started_at": datetime.now(timezone.utc).isoformat()}})
+    await audit_log.record("vuln_alerts.rescan_all", user, target="cves",
+                           detail={"queued": len(queued), "already_running": busy,
+                                   "companies": request.companies}, ip=client_ip)
+    return {"queued": len(queued), "already_running": busy,
+            "not_queued": max(0, len(targets) - len(queued) - busy)}
+
+
+@app.get("/api/vuln-alerts/rescan-all/status")
+async def rescan_all_cves_status(user=Depends(require_role("viewer", "operator", "admin"))):
+    """How the last "re-scan all CVEs" goes: its scans by state. None when there was none."""
+    row = await AppSetting.get_or_none(key=CVE_RESCAN_BATCH_KEY)
+    batch = row.value if row is not None and isinstance(row.value, dict) else None
+    if not batch or not batch.get("scan_ids"):
+        return {"batch": None}
+    ids = list(batch["scan_ids"])
+    stored = dict(await Scan.filter(id__in=ids).values_list("id", "status"))
+    counts = {"queued": 0, "running": 0, "completed": 0, "failed": 0}
+    for sid in ids:
+        live = SCANS.get(sid)
+        status = (live or {}).get("status") or stored.get(sid) or "failed"
+        if status in ("queued", "running", "completed"):
+            counts[status] += 1
+        else:                       # failed, interrupted, error, or a row that is gone
+            counts["failed"] += 1
+    total = len(ids)
+    done = counts["completed"] + counts["failed"]
+    return {"batch": {"total": total, **counts, "done": done, "finished": done >= total,
+                      "companies": batch.get("companies") or [], "started_at": batch.get("started_at")}}
 
 
 class HostCveRescanRequest(BaseModel):
@@ -7339,6 +7719,7 @@ async def export_company_paths(company_id: int, format: str = Query(default="csv
 FINDINGS_CSV_COLUMNS = [
     "company_id", "company_name", "domain", "host", "module", "category", "risk", "status",
     "finding", "first_seen_at", "last_seen_at",
+    "status_before", "offline_since",      # set while the host is down (status offline) or once retired
 ]
 
 
@@ -7355,6 +7736,8 @@ async def _findings_export_rows(companies: list[Company]) -> list[dict]:
             "status": f.status, "finding": chat_guardrails.redact_secrets(" ".join((f.text or "").split()))[0],
             "first_seen_at": f.first_seen_at.date().isoformat() if f.first_seen_at else "",
             "last_seen_at": f.last_seen_at.date().isoformat() if f.last_seen_at else "",
+            "status_before": f.status_before or "",
+            "offline_since": f.offline_since.date().isoformat() if f.offline_since else "",
         })
     return rows
 

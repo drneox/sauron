@@ -408,7 +408,15 @@ export function HostTable({ hosts, filter, search, showCompany = false, scanFilt
                 </td>
                 <td className={td}><RiskBadge risk={h.risk} /></td>
                 <td className={td}>
-                  {h.grade ? (
+                  {h.grade && h.alive?.offline ? (
+                    // Down: its last grade, greyed, for reference; it counts nowhere until the host is back
+                    <span
+                      className="inline-flex items-center justify-center w-6 h-6 rounded-full border border-dashed border-slate-300 bg-slate-50 text-slate-400 text-xs font-bold"
+                      title={`${t('remediation.status.offline')} · ${t('hosts.col.lastGrade')}${h.graded_at ? ` ${new Date(h.graded_at).toLocaleDateString()}` : ''}`}
+                    >
+                      {h.grade}
+                    </span>
+                  ) : h.grade ? (
                     <span
                       className={clsx('inline-flex items-center justify-center w-6 h-6 rounded-full border text-xs font-bold', gradeChipColor(h.grade))}
                       title={h.graded_at ? new Date(h.graded_at).toLocaleDateString() : undefined}

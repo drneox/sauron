@@ -21,8 +21,23 @@ const slot = () => new Promise((resolve) => {
 })
 const release = () => { running -= 1; const next = waiting.shift(); if (next) next() }
 
-async function detect(url) {
+// A browser that cannot even start (no process slots or memory left) will not recover on
+// its own: answer, then exit so Docker restarts the container clean.
+const FATAL_LAUNCH = /Failed to launch the browser process|Cannot fork|EAGAIN|ENOMEM/i
+
+// Kill the whole browser, not only ask it to close: a page that hangs past the hard
+// timeout used to leave its Chromium (and its threads) behind for good.
+async function dispose(driver) {
+  const proc = driver.browser && typeof driver.browser.process === 'function' ? driver.browser.process() : null
+  try { await withTimeout(driver.destroy(), 5000) } catch { /* the browser is already gone, or stuck */ }
+  if (proc && proc.exitCode === null && proc.signalCode === null) {
+    try { proc.kill('SIGKILL') } catch { /* already gone */ }
+  }
+}
+
+async function detect(url, track) {
   const driver = new Wappalyzer({ maxWait: MAX_WAIT_MS, userAgent: USER_AGENT, recursive: false, probe: false, debug: false })
+  track(driver)
   try {
     await driver.init()
     const site = await driver.open(url)
@@ -35,7 +50,7 @@ async function detect(url) {
     }
     return Object.values(out)
   } finally {
-    try { await driver.destroy() } catch { /* the browser is already gone */ }
+    await dispose(driver)
   }
 }
 
@@ -61,10 +76,17 @@ const server = http.createServer(async (req, res) => {
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('scheme')
   } catch { return send(res, 400, { status: 'error', error: 'a http(s) url is required' }) }
   await slot()
+  let driver = null
   try {
-    send(res, 200, { status: 'ok', technologies: await withTimeout(detect(url.href), HARD_TIMEOUT_MS) })
+    send(res, 200, { status: 'ok', technologies: await withTimeout(detect(url.href, (d) => { driver = d }), HARD_TIMEOUT_MS) })
   } catch (e) {
-    send(res, 200, { status: e.message === 'timeout' ? 'timeout' : 'error', error: String(e.message || e).slice(0, 200), technologies: [] })
+    const message = String(e.message || e)
+    send(res, 200, { status: message === 'timeout' ? 'timeout' : 'error', error: message.slice(0, 200), technologies: [] })
+    if (message === 'timeout' && driver) await dispose(driver)
+    if (FATAL_LAUNCH.test(message)) {
+      console.error('browser cannot start; exiting so the container restarts clean')
+      setTimeout(() => process.exit(1), 100)
+    }
   } finally {
     release()
   }
