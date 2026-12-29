@@ -85,7 +85,7 @@ class RescanAllTests(unittest.TestCase):
                 await main.rescan_all_cves(main.AllCvesRescanRequest(), REQ, USER)
                 main.SCANS["scan-app.acme.com"] = {"status": "completed"}
                 main.SCANS["scan-old.acme.com"] = {"status": "queued"}
-                return await main.rescan_all_cves_status(USER)
+                return await main.rescan_all_cves_status(None, USER)
         b = run(go)["batch"]
         self.assertEqual((b["total"], b["running"], b["queued"], b["completed"], b["failed"]), (4, 1, 1, 1, 1))
         self.assertFalse(b["finished"])

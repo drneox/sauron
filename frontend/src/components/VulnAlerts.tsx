@@ -797,12 +797,18 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
   }
   const [rescanMsg, setRescanMsg] = useState('')
   const [rescanning, setRescanning] = useState(false)
+  const [rescanNonce, setRescanNonce] = useState(0)
   const rescan = async () => {
     if (!window.confirm(t('vulnAlerts.rescan.confirm', { count: hosts.length }))) return
     setRescanning(true)
+    setRescanMsg('')
     const out = await vulns.rescan(alert.cve_id, companies)
     setRescanning(false)
-    if (out) setRescanMsg(t('vulnAlerts.rescan.done', { queued: out.queued, running: out.already_running, rest: out.not_queued }))
+    // The progress bar says how it goes; words only for the hosts the limit left out
+    if (out) {
+      setRescanNonce((n) => n + 1)
+      if (out.not_queued) setRescanMsg(t('vulnAlerts.rescanAll.leftOut', { count: out.not_queued }))
+    }
   }
   // Affected / not affected / automatic, by hand; "not affected" is the false positive of the finding
   const setState = async (h: VulnHost, pick: string) => {
@@ -845,6 +851,7 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
         </button>
       </div>
       {rescanMsg && <p className="text-xs text-cyber-700 mt-1">{rescanMsg}</p>}
+      <CveRescanProgress cve={alert.cve_id} nonce={rescanNonce} onFinished={() => { void vulns.reload() }} />
       <Metrics alert={alert} />
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-2">
         <ProgressChip alert={alert} companies={companies} />
