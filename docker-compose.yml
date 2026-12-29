@@ -47,6 +47,9 @@ services:
     build: ./detector
     container_name: sauron-detector
     restart: unless-stopped
+    # tini as PID 1 reaps the processes Chromium leaves behind; node alone never did,
+    # and they filled pids_limit until no browser could start ("Cannot fork")
+    init: true
     networks:
       - detector
     read_only: true

@@ -8,6 +8,7 @@ import { ExpandedHost, KindChip } from './hostTable'
 import { AttackBody } from './AttackSection'
 import { fmtShort, gradeChipColor, td, th } from './assetTable'
 import { aliveText } from './RemediationView'
+import OfflineTag from './OfflineTag'
 import { downloadFromApi, KeyValue, LinkifyText, RiskBadge, SectionCard, SkeletonCard } from './ui'
 import ScoreCard from './sections/ScoreCard'
 import ScanSections from './ScanSections'
@@ -262,12 +263,13 @@ export default function AssetDetailView({ company, hostValue, readOnly = false, 
             ) : (
               <ul className="space-y-1.5">
                 {detail.related_findings.map((f, i) => (
-                  <li key={i} className="flex items-start gap-2 text-xs">
-                    <ShieldAlert className="w-3.5 h-3.5 mt-px shrink-0 text-amber-500" />
+                  <li key={i} className={clsx('flex items-start gap-2 text-xs', f.offline && 'opacity-60')}>
+                    <ShieldAlert className={clsx('w-3.5 h-3.5 mt-px shrink-0', f.offline ? 'text-slate-400' : 'text-amber-500')} />
                     <span className="flex-1 break-all text-dark-200">
                       <LinkifyText text={f.finding} />
                       {f.module && <span className="text-dark-500"> — {f.module}</span>}
                     </span>
+                    {f.offline && <OfflineTag mark={f.offline} />}
                     {f.risk && <RiskBadge risk={f.risk} />}
                   </li>
                 ))}
