@@ -358,7 +358,7 @@ const en = {
     status: 'Exposure',
     statusLabel: { affected: 'Vulnerable version', verify: 'To verify' },
     rescan: {
-      button: 'Refresh data',
+      button: 'Re-scan hosts',
       title: 'Re-scan only what this alert shows, on the hosts it lists: the technology version and the WAF. The affected / to verify cross is recomputed when each one ends',
       confirm: 'Queue a scan of the version and the WAF for {{count}} host(s) of this alert? Nothing else is run.',
       done: '{{queued}} scan(s) queued ({{running}} already running, {{rest}} left out by the limit). The cross updates as they finish.',
@@ -2155,7 +2155,7 @@ const es: typeof en = {
     status: 'Afectación',
     statusLabel: { affected: 'Versión vulnerable', verify: 'Por verificar' },
     rescan: {
-      button: 'Actualizar datos',
+      button: 'Re-escanear hosts',
       title: 'Re-escanea solo lo que muestra esta alerta, en los hosts que lista: la versión de la tecnología y el WAF. El cruce afectado / por verificar se recalcula cuando termina cada uno',
       confirm: '¿Encolar un escaneo de la versión y el WAF para {{count}} host(s) de esta alerta? No se ejecuta nada más.',
       done: '{{queued}} escaneo(s) encolado(s) ({{running}} ya en curso, {{rest}} fuera por el límite). El cruce se actualiza al terminar.',
