@@ -48,7 +48,8 @@ class CveProgressTests(unittest.IsolatedAsyncioTestCase):
         await self.set_status("a.acme.com", "fixed")
         out = vuln_alerts.serialize(self.alert, await main._technology_inventory())
         await main._attach_alert_findings([out])
-        self.assertEqual(out["progress"]["Acme"], {"open": 1, "accepted": 0, "fixed": 1, "false_positive": 0})
+        self.assertEqual(out["progress"]["Acme"], {"open": 1, "accepted": 0, "fixed": 1, "false_positive": 0,
+                                                       "offline": 0, "retired": 0})
         self.assertEqual(out["progress"]["Beta"]["open"], 1)
 
     async def test_the_company_report_counts_fixed_out_of_what_applies(self):
