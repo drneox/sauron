@@ -47,13 +47,21 @@ export interface RemediationFinding {
   cve_info?: { cve: string | null; technology: string; version: string; fix: string | null
     cvss?: number | null; epss?: number | null; kev?: boolean; kev_added?: string | null } | null
   /** CVE findings only: is the host up, from its latest `alive` probe. Down is only a mark */
-  alive?: { status: 'up' | 'down' | 'unchecked'; reason?: string | null; http_status?: number | null; at?: string | null } | null
+  alive?: { status: 'up' | 'down' | 'unchecked'; reason?: string | null; http_status?: number | null; at?: string | null
+            /** Set once the outage is confirmed: the host's findings are then on hold */
+            offline?: { since: string | null; reason: string | null; retire_suggested?: boolean } | null } | null
   /** CVE findings only: the WAF verdict of the host (scan or manual mark) */
   waf?: { status: 'yes' | 'no' | 'unchecked'; names: string[]; manual?: boolean; at?: string | null } | null
   risk: 'low' | 'medium' | 'high' | 'critical' | 'info'
   category: string
   frameworks: string[]
-  status: 'open' | 'accepted' | 'fixed' | 'false_positive'
+  /** offline: Sauron put it on hold because its host is down (status_before says what it was);
+   * retired: closed with its host, which a person retired. Neither is open nor fixed. */
+  status: 'open' | 'accepted' | 'fixed' | 'false_positive' | 'offline' | 'retired'
+  status_before?: 'open' | 'accepted' | null
+  offline_since?: string | null
+  /** Findings on hold: the outage of the host (only while it is still down) */
+  outage?: { since: string | null; reason: string | null; checked_at: string | null; retire_suggested: boolean } | null
   notes: string
   first_seen_scan_id: string
   last_seen_scan_id: string
@@ -80,6 +88,8 @@ interface RemediationsResponse {
     accepted: number
     fixed: number
     false_positive: number
+    offline: number
+    retired: number
     by_risk: Record<string, number>
     auto_fixed_week: number
   }
@@ -91,7 +101,7 @@ type AiVerdict = 'confirmed' | 'public_by_design' | 'noise'
 const AI_VERDICTS: AiVerdict[] = ['confirmed', 'public_by_design', 'noise']
 // Every filter starts with all its boxes ticked (= show everything); "none" is a finding the AI has not judged
 const AI_KEYS: string[] = [...AI_VERDICTS, 'none']
-const STATUS_KEYS: string[] = ['open', 'accepted', 'false_positive', 'fixed']
+const STATUS_KEYS: string[] = ['open', 'accepted', 'offline', 'false_positive', 'fixed', 'retired']
 const CATEGORY_KEYS: string[] = ['vulnerability', 'misconfiguration', 'exposure', 'info']
 const SORT_DEFAULT: string[] = ['risk']
 const AI_STYLE: Record<AiVerdict, string> = {
@@ -240,9 +250,15 @@ function evidenceOf(r: RemediationFinding): Record<string, string | number | boo
 
 export type AliveInfo = NonNullable<RemediationFinding['alive']>
 /** "Active · 200", "Down (no DNS)", "Not checked" */
-export function aliveText(a: AliveInfo, t: (key: string) => string): string {
+export function aliveText(a: AliveInfo, t: (key: string, opts?: Record<string, unknown>) => string): string {
   if (a.status === 'up') return `${t('remediation.alive.up')}${a.http_status ? ` · ${a.http_status}` : ''}`
-  if (a.status === 'down') return `${t('remediation.alive.down')} (${t(`remediation.alive.reason.${a.reason || 'no_response'}`)})`
+  const why = t(`remediation.alive.reason.${a.reason || 'no_response'}`)
+  if (a.status === 'down' && a.offline) {
+    // Confirmed outage: say since when, since that is when its findings went on hold
+    const since = a.offline.since ? ` ${t('remediation.offline.since', { date: new Date(a.offline.since).toLocaleDateString() })}` : ''
+    return `${t('remediation.status.offline')}${since} (${why})`
+  }
+  if (a.status === 'down') return `${t('remediation.alive.down')} (${why})`
   return t('remediation.alive.unchecked')
 }
 
@@ -415,6 +431,8 @@ const STATUS_STYLE: Record<string, string> = {
   accepted: 'bg-amber-50 text-amber-700 border-amber-200',
   false_positive: 'bg-slate-100 text-slate-600 border-slate-300',
   fixed: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  offline: 'bg-slate-50 text-slate-500 border-dashed border-slate-300',
+  retired: 'bg-slate-100 text-slate-500 border-slate-300',
 }
 
 const FRAMEWORK_STYLE = 'bg-violet-50 text-violet-700 border-violet-200'
@@ -669,6 +687,21 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     setBusy(null)
   }
 
+  // The host is gone for good: its findings that need it close as "retired" (never as fixed)
+  const retireHost = async (row: Row) => {
+    const companyId = row.companyId ?? company?.id
+    if (!row.host || companyId == null) return
+    if (!window.confirm(t('remediation.offline.confirmRetire', { host: row.host }))) return
+    setBusy(row.id)
+    try {
+      await axios.post(`/api/companies/${companyId}/hosts/${encodeURIComponent(row.host)}/retire`)
+      await load(true)
+    } catch (err) {
+      alert(axios.isAxiosError(err) ? err.response?.data?.detail || err.message : t('remediation.updateError'))
+    }
+    setBusy(null)
+  }
+
   const statusOptions: FilterOption[] = STATUS_KEYS.map((k) => ({
     key: k,
     label: t(`remediation.status.${k}`),
@@ -743,6 +776,9 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                 accepted: data.totals.accepted,
                 fixed: data.totals.auto_fixed_week,
               })}
+              {(data.totals.offline ?? 0) > 0 && (
+                <span title={t('remediation.offline.hint')}> · {t('remediation.offline.count', { n: data.totals.offline })}</span>
+              )}
             </div>
           )}
         </div>
@@ -1071,9 +1107,23 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                       <td className="px-3 py-2 text-xs text-dark-500 whitespace-nowrap">{fmtDate(row.first_seen_at)}</td>
                       <td className="px-3 py-2 text-xs text-dark-500 whitespace-nowrap">{fmtDate(row.last_seen_at)}</td>
                       <td className="px-3 py-2">
-                        <span className={clsx('text-[10px] px-2 py-0.5 rounded-full border font-semibold uppercase tracking-wide whitespace-nowrap', STATUS_STYLE[row.status])}>
-                          {t(`remediation.status.${row.status}`)}
+                        <span
+                          title={row.status === 'offline' ? t('remediation.offline.hint') : undefined}
+                          className={clsx('text-[10px] px-2 py-0.5 rounded-full border font-semibold uppercase tracking-wide whitespace-nowrap', STATUS_STYLE[row.status])}>
+                          {row.status === 'offline' && '⏸ '}{t(`remediation.status.${row.status}`)}
                         </span>
+                        {(row.status === 'offline' || row.status === 'retired') && (
+                          <div className="mt-1 text-[10px] text-dark-500 whitespace-nowrap">
+                            {row.offline_since && <div>{t('remediation.offline.since', { date: fmtDate(row.offline_since) })}</div>}
+                            {row.status === 'offline' && row.outage?.reason && (
+                              <div>{t(`remediation.alive.reason.${row.outage.reason}`)}</div>
+                            )}
+                            {row.status === 'offline' && row.outage?.retire_suggested && (
+                              <div className="text-slate-600 font-medium">{t('remediation.offline.retireSuggested')}</div>
+                            )}
+                            {row.status_before && <div>{t('remediation.offline.before', { status: t(`remediation.status.${row.status_before}`) })}</div>}
+                          </div>
+                        )}
                       </td>
                       {!readOnly && (
                         <td className="px-3 py-2 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
@@ -1107,7 +1157,29 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
                                 </button>
                               </>
                             )}
-                            {row.status !== 'open' && (
+                            {row.status === 'offline' && (
+                              <>
+                                <button
+                                  onClick={() => updateStatus(row, 'false_positive')}
+                                  disabled={busy === row.id}
+                                  title={t('remediation.falsePositiveTitle')}
+                                  className="text-[11px] px-2 py-1 rounded-md border border-dark-700 text-dark-300 transition-colors duration-150 disabled:opacity-40 hover:bg-slate-100 hover:text-slate-700 hover:border-slate-300"
+                                >
+                                  {t('remediation.falsePositive')}
+                                </button>
+                                {row.outage?.retire_suggested && row.host && (row.companyId ?? company?.id) != null && (
+                                  <button
+                                    onClick={() => retireHost(row)}
+                                    disabled={busy === row.id}
+                                    title={t('remediation.offline.retireHint')}
+                                    className="text-[11px] px-2 py-1 rounded-md border border-slate-300 text-slate-600 hover:bg-slate-100 transition-colors duration-150 disabled:opacity-40"
+                                  >
+                                    {t('remediation.offline.retire')}
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {row.status !== 'open' && row.status !== 'offline' && (
                               <button
                                 onClick={() => updateStatus(row, 'open')}
                                 disabled={busy === row.id}

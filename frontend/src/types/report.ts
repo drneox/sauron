@@ -25,6 +25,8 @@ export interface Finding {
   finding: string
   // "info" = informational finding (category info): no risk of its own
   risk: RiskLevel | 'info'
+  /** Its host is down (on hold, counted nowhere) or was retired */
+  offline?: { since?: string | null; status?: string | null; status_before?: string | null } | null
 }
 
 export interface Scorecard {
@@ -919,8 +921,10 @@ export interface HostAsset {
   graded_at?: string | null
   /** When it was last really scanned (host scan; full scan for the apex); null = never */
   scanned_at?: string | null
-  /** Up / down from the last probe (the same one that gives the HTTP status); null = never probed */
-  alive?: { status: 'up' | 'down' | 'unchecked'; reason: string | null; http_status: number | null; at: string | null } | null
+  /** Up / down from the last probe (the same one that gives the HTTP status); null = never probed.
+   * `offline` once the outage is confirmed: the grade is then the last one, kept for reference */
+  alive?: { status: 'up' | 'down' | 'unchecked'; reason: string | null; http_status: number | null; at: string | null
+            offline?: { since: string | null; reason: string | null; retire_suggested?: boolean } | null } | null
 }
 
 export interface HostsSummary {
@@ -965,14 +969,17 @@ export interface HostRelatedFinding {
   module: string | null
   finding: string
   risk: RiskLevel | null
+  /** On hold while the host is down */
+  offline?: { since?: string | null; status_before?: string | null } | null
 }
 
 export interface HostDetail {
   company_id: number
   company_name: string
   host: HostAsset
-  /** Is the host up, from its latest `alive` probe; down is only a mark */
-  alive?: { status: 'up' | 'down' | 'unchecked'; reason?: string | null; http_status?: number | null; at?: string | null } | null
+  /** Is the host up, from its latest `alive` probe; `offline` once the outage is confirmed */
+  alive?: { status: 'up' | 'down' | 'unchecked'; reason?: string | null; http_status?: number | null; at?: string | null
+            offline?: { since: string | null; reason: string | null; retire_suggested?: boolean } | null } | null
   history: HostHistoryEntry[]
   recent_scans: HostRecentScan[]
   related_findings: HostRelatedFinding[]
@@ -1007,7 +1014,7 @@ export interface VulnHost {
   /** A person confirmed it as affected, whatever the version cross says */
   state_manual?: boolean
   /** The remediation finding that tracks this CVE on this host (a closed false positive no longer lists the host). */
-  finding?: { id: number; status: 'open' | 'accepted' | 'fixed' | 'false_positive' } | null
+  finding?: { id: number; status: 'open' | 'accepted' | 'fixed' | 'false_positive' | 'offline' | 'retired' } | null
   /** From the host's latest scan that ran the waf module. "no" = none detected. */
   waf?: {
     status: 'yes' | 'no' | 'unchecked'; names: string[]; cdn: string[]; at: string | null
