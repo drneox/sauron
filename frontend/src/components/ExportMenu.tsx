@@ -61,7 +61,7 @@ export default function ExportMenu({ company }: { company?: { id: number; name: 
         <ChevronDown className="w-3.5 h-3.5" />
       </button>
       {open && (
-        <div role="menu" className="absolute right-0 z-20 mt-1.5 min-w-[17rem] card p-1.5 shadow-lg">
+        <div role="menu" className="absolute right-0 z-[45] mt-1.5 min-w-[17rem] card p-1.5 shadow-lg">
           {(company ? mine : all).map(row)}
         </div>
       )}
