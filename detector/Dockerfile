@@ -15,7 +15,9 @@ ENV PUPPETEER_SKIP_DOWNLOAD=true \
     CHROMIUM_DATA_DIR=/tmp/chromium \
     # Every request goes through the filtering proxy; <-loopback> stops Chromium
     # from skipping it for localhost. No --single-process: it crashes on heavy pages.
-    CHROMIUM_ARGS="--headless --no-sandbox --no-zygote --disable-gpu --disable-dev-shm-usage --ignore-certificate-errors --user-data-dir=/tmp/chromium --proxy-server=http://127.0.0.1:3128 --proxy-bypass-list=<-loopback>"
+    # No --user-data-dir: puppeteer then gives every launch its own temporary profile. A shared
+    # one made the second of two concurrent browsers fail to start (the profile was locked).
+    CHROMIUM_ARGS="--headless --no-sandbox --no-zygote --disable-gpu --disable-dev-shm-usage --disable-crash-reporter --ignore-certificate-errors --proxy-server=http://127.0.0.1:3128 --proxy-bypass-list=<-loopback>"
 
 WORKDIR /app
 COPY package.json .
