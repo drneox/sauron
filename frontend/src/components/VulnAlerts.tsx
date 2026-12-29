@@ -797,12 +797,18 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
   }
   const [rescanMsg, setRescanMsg] = useState('')
   const [rescanning, setRescanning] = useState(false)
+  const [rescanNonce, setRescanNonce] = useState(0)
   const rescan = async () => {
     if (!window.confirm(t('vulnAlerts.rescan.confirm', { count: hosts.length }))) return
     setRescanning(true)
+    setRescanMsg('')
     const out = await vulns.rescan(alert.cve_id, companies)
     setRescanning(false)
-    if (out) setRescanMsg(t('vulnAlerts.rescan.done', { queued: out.queued, running: out.already_running, rest: out.not_queued }))
+    // The progress bar says how it goes; words only for the hosts the limit left out
+    if (out) {
+      setRescanNonce((n) => n + 1)
+      if (out.not_queued) setRescanMsg(t('vulnAlerts.rescanAll.leftOut', { count: out.not_queued }))
+    }
   }
   // Affected / not affected / automatic, by hand; "not affected" is the false positive of the finding
   const setState = async (h: VulnHost, pick: string) => {
@@ -845,6 +851,7 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
         </button>
       </div>
       {rescanMsg && <p className="text-xs text-cyber-700 mt-1">{rescanMsg}</p>}
+      <CveRescanProgress cve={alert.cve_id} nonce={rescanNonce} onFinished={() => { void vulns.reload() }} />
       <Metrics alert={alert} />
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-2">
         <ProgressChip alert={alert} companies={companies} />
@@ -865,6 +872,7 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
               <th className={th}>{t('assets.col.version')}</th>
               <th className={th}>{t('vulnAlerts.status')}</th>
               <th className={th}>{t('vulnAlerts.waf.column')}</th>
+              <th className={th}>{t('vulnAlerts.csv.hostStatus')}</th>
               <th className={th} title={t('vulnAlerts.remediation.hint')}>{t('vulnAlerts.remediation.column')}</th>
               {verify && <th className={th}>{t('vulnAlerts.check.column')}</th>}
               {!readOnly && <th className={th} />}
@@ -872,7 +880,8 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
           </thead>
           <tbody className="divide-y divide-dark-800">
             {[...hosts, ...closed].map((h) => (
-              <tr key={`${h.company}:${h.host}`} className={h.finding?.status === 'false_positive' ? 'opacity-60' : undefined}>
+              <tr key={`${h.company}:${h.host}`}
+                  className={h.finding?.status === 'false_positive' || h.finding?.status === 'offline' ? 'opacity-60' : undefined}>
                 <td className={td}>{h.host}</td>
                 <td className={td}>{h.company || '—'}</td>
                 <td className={td}>{h.tech}</td>
@@ -926,6 +935,28 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
                       <option value="yes">{t('vulnAlerts.waf.markYes')}</option>
                       <option value="no">{t('vulnAlerts.waf.markNo')}</option>
                     </select>
+                  )}
+                </td>
+                <td className={clsx(td, 'whitespace-nowrap')}
+                    title={h.finding?.status === 'offline' ? t('remediation.offline.hint') : undefined}>
+                  {h.finding?.status === 'offline' ? (
+                    <span className="text-slate-500 font-semibold">
+                      ⏸ {t('remediation.status.offline')}
+                      {h.finding.offline_since && (
+                        <span className="block font-normal text-[11px]">
+                          {t('remediation.offline.since', { date: new Date(h.finding.offline_since).toLocaleDateString() })}
+                        </span>
+                      )}
+                    </span>
+                  ) : !h.host_status ? (
+                    <span className="text-dark-500" title={t('remediation.alive.hintUnchecked')}>{t('remediation.alive.unchecked')}</span>
+                  ) : h.host_status.status === 'up' ? (
+                    <span className="text-emerald-700">{t('remediation.alive.up')}</span>
+                  ) : (
+                    <span className="text-slate-600 font-semibold">
+                      {t('remediation.alive.down')}
+                      <span className="block font-normal text-[11px]">{t(`remediation.alive.reason.${h.host_status.reason || 'no_response'}`)}</span>
+                    </span>
                   )}
                 </td>
                 <td className={td}>
