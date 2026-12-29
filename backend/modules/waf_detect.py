@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any
 
-from modules.common import fetch, make_client, user_agent
+from modules.common import fetch, is_challenge_page, make_client, user_agent
 
 logger = logging.getLogger(__name__)
 
@@ -17,12 +17,20 @@ NO_WAF_FINDING = "No WAF/CDN fingerprint detected"
 # An edge platform (Vercel, Netlify) is a CDN in front of the site, with its own DDoS mitigation:
 # it clears the "no WAF/CDN" finding like any CDN, without claiming a WAF.
 CDN_CATEGORIES = ("CDN", "CDN/Hosting")
+# Where the site is hosted or balanced (Google's front end, an AWS API Gateway, an Azure
+# Application Gateway): neither a WAF nor a CDN. Shown, never counted as protection.
+HOSTING = "Hosting"
 
 TIMEOUT = 10
 
 # Per vendor: response headers (None = presence is enough), body markers,
 # cookie-name markers (matched against Set-Cookie — a cookie is never in the
-# body), and the status codes of its block page.
+# body), and the status codes of its block page. Body markers are read only on a
+# block or challenge page: an ordinary page that mentions "akamai" or "request
+# blocked" says nothing about what is in front of it.
+# "when_blocking": a front that only proves where the site is hosted, and is a WAF
+# only when the behavioural probe sees it refusing attacks (Cloud Armor answers
+# through Google's front end, which also fronts every other GCP site).
 WAF_SIGNATURES: list[dict] = [
     {
         "name": "Cloudflare",
@@ -52,6 +60,7 @@ WAF_SIGNATURES: list[dict] = [
         "category": "WAF",
         "headers": {"x-iinfo": None, "x-cdn": ["incapsula", "imperva"]},
         "body": ["incapsula incident", "incap_ses", "_incapsula_resource"],
+        "body_anywhere": True,      # Imperva injects its resource script in every protected page
         # What Imperva sets on practically every protected site; the technology
         # fingerprint reads these too, so the two modules now agree.
         "cookies": ["incap_ses_", "visid_incap_", "nlbi_", "___utmvc", "reese84"],
@@ -90,9 +99,17 @@ WAF_SIGNATURES: list[dict] = [
     {
         "name": "AWS WAF",
         "category": "WAF",
-        "headers": {"x-amzn-requestid": None},
+        # x-amzn-requestid is API Gateway / Lambda / AppSync: see "AWS API Gateway" below
+        "headers": {"x-amzn-waf-action": None, "x-blocked-by-waf": None},
+        "cookies": ["aws-waf-token"],
         "body": ["request blocked", "aws waf"],
         "status_on_block": [403],
+    },
+    {
+        "name": "AWS API Gateway / Lambda",
+        "category": HOSTING,
+        "headers": {"x-amzn-requestid": None, "x-amz-apigw-id": None},
+        "body": [],
     },
     {
         "name": "Vercel",
@@ -111,14 +128,40 @@ WAF_SIGNATURES: list[dict] = [
     {
         "name": "Azure Front Door",
         "category": "CDN/WAF",
-        "headers": {"x-azure-ref": None, "x-msedge-ref": None, "server": ["microsoft-azure-application-gateway"]},
+        "headers": {"x-azure-ref": None},
         "body": [],
     },
     {
-        "name": "Google Cloud Armor",
-        "category": "WAF",
+        # Microsoft's edge (Azure CDN and other Microsoft services), not Front Door itself
+        "name": "Azure CDN",
+        "category": "CDN",
+        "headers": {"x-msedge-ref": None},
+        "body": [],
+    },
+    {
+        "name": "Azure Application Gateway",
+        "category": HOSTING,
+        "headers": {"server": ["microsoft-azure-application-gateway"]},
+        "body": ["microsoft-azure-application-gateway/v2"],
+        "status_on_block": [403],
+        "when_blocking": ("Azure Application Gateway WAF", "WAF"),
+    },
+    {
+        "name": "Google Cloud",
+        "category": HOSTING,
         "headers": {"via": ["1.1 google"], "x-goog-request-id": None},
         "body": [],
+        "when_blocking": ("Google Cloud Armor", "WAF"),
+    },
+    {
+        "name": "Radware",
+        "category": "WAF",
+        # rdwr: Radware Cloud WAAP; X-SL-CompState: AppWall; __uzm* / uzmx: Bot Manager (ShieldSquare)
+        "headers": {"server": ["rdwr"], "x-sl-compstate": None},
+        "cookies": ["__uzma", "__uzmb", "__uzmc", "__uzmd", "uzmx"],
+        "body": ["cloudwebsec.radware.com", "validate.perfdrive.com", "radware bot manager captcha",
+                 "unauthorized request blocked"],
+        "status_on_block": [403],
     },
     {
         "name": "Citrix NetScaler",
@@ -138,7 +181,8 @@ WAF_SIGNATURES: list[dict] = [
         "name": "Fortinet FortiWeb",
         "category": "WAF",
         "headers": {"server": ["fortiweb"]},
-        "cookies": ["cookiesession1", "fortiwafsid"],
+        # cookiesession1 is FortiGate / FortiADC load-balancing persistence, not FortiWeb
+        "cookies": ["fortiwafsid"],
         "body": ["fortiweb", "web page blocked"],
     },
     {
@@ -165,11 +209,15 @@ WAF_SIGNATURES: list[dict] = [
 ]
 
 
-def _check_waf(headers: dict, body: str, status_code: int) -> list[dict]:
+def _check_waf(headers: dict, body: str, status_code: int, blocking: bool = False) -> list[dict]:
+    """The vendors a response names. `blocking`: the behavioural probe saw this front refuse
+    attack-looking requests while letting the ordinary one through, which turns a hosting front
+    with a WAF of its own (Google's front end → Cloud Armor) into that WAF."""
     detected = []
     headers_lower = {k.lower(): v.lower() for k, v in headers.items()}
     body_lower = body[:5000].lower()
     cookies_lower = headers_lower.get("set-cookie", "")
+    block_page = status_code in BLOCK_STATUSES or bool(is_challenge_page(body))
 
     for sig in WAF_SIGNATURES:
         score = 0
@@ -187,6 +235,8 @@ def _check_waf(headers: dict, body: str, status_code: int) -> list[dict]:
                             matched.append(f"header:{header}={v}")
 
         for body_str in sig["body"]:
+            if not (block_page or status_code in sig.get("status_on_block", ()) or sig.get("body_anywhere")):
+                break
             if body_str in body_lower:
                 score += 2
                 matched.append(f"body:{body_str[:30]}")
@@ -197,7 +247,11 @@ def _check_waf(headers: dict, body: str, status_code: int) -> list[dict]:
                 matched.append(f"cookie:{cookie}")
 
         if score >= 2:
-            detected.append({"name": sig["name"], "category": sig["category"], "confidence": min(100, score * 20),
+            name, category = sig["name"], sig["category"]
+            if blocking and sig.get("when_blocking"):
+                name, category = sig["when_blocking"]
+                matched = [*matched, "behavior:blocks attacks"]
+            detected.append({"name": name, "category": category, "confidence": min(100, score * 20),
                              "signals": matched, "source": "waf_probe"})
 
     return detected
@@ -273,7 +327,7 @@ def _behavior_probe(client, origin: str, base_status: int) -> list[dict]:
     for kind, resp in probes:
         statuses[kind] = resp.status_code if resp is not None else None
         if resp is not None and resp.status_code in BLOCK_STATUSES:
-            vendors += _check_waf(dict(resp.headers), resp.text, resp.status_code)
+            vendors += _check_waf(dict(resp.headers), resp.text, resp.status_code, blocking=True)
     verdict = behavior_verdict(base_status, control_status, statuses)
     if verdict is None:
         return []
@@ -420,6 +474,7 @@ CNAME_FRONTS: list[tuple[str, str, str]] = [
     ("edgesuite.net", "Akamai", "CDN/WAF"), ("akamai.net", "Akamai", "CDN/WAF"),
     ("akamaized.net", "Akamai", "CDN/WAF"),
     ("incapdns.net", "Imperva / Incapsula", "WAF"), ("impervadns.net", "Imperva / Incapsula", "WAF"),
+    ("radwarecloud.net", "Radware", "WAF"), ("radwarecloud.com", "Radware", "WAF"),
     ("fastly.net", "Fastly", "CDN"),
     ("sucuri.net", "Sucuri", "WAF"),
     ("vercel-dns.com", "Vercel", "CDN/Hosting"), ("netlify.com", "Netlify", "CDN/Hosting"),
