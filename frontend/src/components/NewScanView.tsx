@@ -34,10 +34,18 @@ const MODULE_CHOICES = Object.keys(MODULE_LABELS).filter(
   (m) => m !== 'agent' && m !== 'subdomain_eval',
 )
 
+// What an IP can run (the backend's IP_ALL_MODULES): its ports and reputation, and what
+// http(s)://<ip> serves. ssl/tls are left out: they judge the certificate against a hostname.
+const IP_MODULES = new Set(['ports', 'blacklist', 'headers', 'cors', 'cookies', 'tech', 'waf', 'robots', 'admin',
+  'exposed', 'frontend_cve', 'js_secrets', 'api_exposure', 'nuclei', 'kev'])
+const IPV4_RE = /^\d{1,3}(\.\d{1,3}){3}$/
+const targetOf = (v: string) => v.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0]
+const isIp = (v: string) => IPV4_RE.test(targetOf(v))
+
 function validateTarget(v: string, allowIp = false): string | null {
-  const clean = v.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0]
-  // An IP can only be the target of an asset scan; the server checks it is public
-  if (allowIp && /^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) return clean
+  const clean = targetOf(v)
+  // An IP is scanned as an asset (whole, or some modules); the server checks it is public
+  if (allowIp && IPV4_RE.test(clean)) return clean
   const re = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/
   return re.test(clean) ? clean : null
 }
@@ -87,15 +95,38 @@ export default function NewScanView() {
     )
   }
 
+  // An IP has no domain to discover or enumerate: it is scanned as an asset, whole or by module
+  const ipTarget = isIp(target)
+  useEffect(() => {
+    if (ipTarget && (profile === 'full' || profile === 'discover')) setProfile('host')
+  }, [ipTarget, profile])
+  useEffect(() => {
+    if (ipTarget) setPickedModules((prev) => prev.filter((m) => IP_MODULES.has(m)))
+  }, [ipTarget])
+
+  // An IP that is not in the inventory yet joins the chosen company first (a scan needs an owner)
+  const hostScan = async (host: string, modules?: string[]) => {
+    const body = { host, ...(modules ? { modules } : {}) }
+    try {
+      return (await axios.post('/api/host-scan', body)).data
+    } catch (err) {
+      if (!(axios.isAxiosError(err) && err.response?.status === 404 && isIp(host))) throw err
+      const owner = companies.find((c) => c.name === companyName)
+      if (!owner) throw new Error(t('newScan.ipNeedsCompany'))
+      await axios.post(`/api/companies/${owner.id}/hosts`, { value: host })
+      return (await axios.post('/api/host-scan', body)).data
+    }
+  }
+
   const launch = async () => {
-    const clean = validateTarget(target, profile === 'host')
+    const clean = validateTarget(target, profile === 'host' || profile === 'module')
     if (!clean) { setError(t('newScan.invalidTarget')); return }
     if (profile === 'module' && pickedModules.length === 0) { setError(t('newScan.pickModules')); return }
     setError('')
     setLaunching(true)
     try {
-      if (profile === 'host') {
-        const { data } = await axios.post('/api/host-scan', { host: clean })
+      if (profile === 'host' || (profile === 'module' && isIp(clean))) {
+        const data = await hostScan(clean, profile === 'module' ? pickedModules : undefined)
         navigate(`/scanning/${data.scan_id}`)
         return
       }
@@ -143,7 +174,8 @@ export default function NewScanView() {
             {t('newScan.knownTarget')} <span className="font-semibold text-dark-300">{matched.company}</span>
           </p>
         )}
-        {!matched && cleanTarget && validateTarget(target) && (
+        {ipTarget && <p className="text-xs text-dark-500">{t('newScan.ipHint')}</p>}
+        {!matched && cleanTarget && validateTarget(target, true) && (
           <div className="flex items-center gap-2">
             <span className="text-xs text-dark-500">{t('newScan.assignCompany')}</span>
             <select
@@ -164,8 +196,10 @@ export default function NewScanView() {
           <button
             key={p.key}
             onClick={() => setProfile(p.key)}
+            disabled={ipTarget && (p.key === 'full' || p.key === 'discover')}
+            title={ipTarget && (p.key === 'full' || p.key === 'discover') ? t('newScan.ipHint') : undefined}
             className={clsx(
-              'card !p-3.5 text-left transition-all duration-150 border',
+              'card !p-3.5 text-left transition-all duration-150 border disabled:opacity-40 disabled:cursor-not-allowed',
               profile === p.key
                 ? 'border-cyber-500 ring-2 ring-cyber-500/20 bg-cyber-50/50'
                 : 'hover:border-dark-600',
@@ -188,7 +222,7 @@ export default function NewScanView() {
             <span className="text-xs text-dark-500 font-mono">{pickedModules.length}/5</span>
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {MODULE_CHOICES.map((m) => (
+            {MODULE_CHOICES.filter((m) => !ipTarget || IP_MODULES.has(m)).map((m) => (
               <button
                 key={m}
                 onClick={() => toggleModule(m)}
