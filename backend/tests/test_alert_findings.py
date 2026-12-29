@@ -171,7 +171,7 @@ class AlertFindingTests(unittest.IsolatedAsyncioTestCase):
         out = vuln_alerts.serialize(self.alert, inventory)
         await main._attach_alert_findings([out])
         (rec,) = await self.findings()
-        self.assertEqual(out["hosts"][0]["finding"], {"id": rec.id, "status": "open"})
+        self.assertEqual(out["hosts"][0]["finding"], {"id": rec.id, "status": "open", "status_before": None, "offline_since": None})
         rec.status = "false_positive"
         await rec.save()
         out = vuln_alerts.serialize(self.alert, inventory)
