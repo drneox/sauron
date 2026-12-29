@@ -2716,10 +2716,12 @@ async def _record_alive_verdicts(verdicts: dict[str, dict]) -> None:
 
 
 async def _record_alive_from_scan(result: dict) -> None:
-    """A finished host scan that ran the alive module also tells whether the host is up."""
+    """A finished host scan that ran the alive module also tells whether the host is up, and so
+    does a module scan aimed at one host (the CVE re-scans run alive, tech and waf)."""
     alive_res = (result.get("modules") or {}).get("alive")
     host = (result.get("domain") or "").strip().lower()
-    if result.get("kind") == "host" and host and isinstance(alive_res, dict) and alive_res.get("status") == "ok":
+    if result.get("kind") in ("host", "module") and host and isinstance(alive_res, dict) \
+            and alive_res.get("status") == "ok":
         await _record_alive_verdicts({host: alive_res})
 
 
@@ -7119,16 +7121,22 @@ async def rescan_vuln_alert(cve_id: str, request: AlertRescanRequest, req: Reque
     hosts = [h for h in hosts if h.get("domain_id") is not None and (not wanted or h["company"] in wanted)
              and (not only or h["host"].lower() in only)]
     in_flight = {(s.get("domain") or "").lower() for s in SCANS.values() if s.get("status") in ("queued", "running")}
-    queued, busy = [], 0
+    flight_ids = {(sc.get("domain") or "").lower(): sid for sid, sc in SCANS.items()
+                  if sc.get("status") in ("queued", "running")}
+    queued, busy, scan_ids = [], 0, []
     for h in hosts:
         if len(queued) >= ALERT_RESCAN_MAX:
             break
         if h["host"].lower() in in_flight:
             busy += 1
+            if flight_ids.get(h["host"].lower()):
+                scan_ids.append(flight_ids[h["host"].lower()])
             continue
         in_flight.add(h["host"].lower())
-        await _queue_alert_rescan(h["host"], h["domain_id"], user)
+        scan_ids.append(await _queue_alert_rescan(h["host"], h["domain_id"], user))
         queued.append(h["host"])
+    if scan_ids:
+        await _save_rescan_batch(alert.cve_id, scan_ids, request.companies)
     await audit_log.record("vuln_alerts.rescan", user, target=alert.cve_id,
                            detail={"queued": len(queued), "already_running": busy}, ip=client_ip)
     return {"queued": len(queued), "already_running": busy,
@@ -7195,9 +7203,7 @@ async def rescan_all_cves(request: AllCvesRescanRequest, req: Request,
                                                   ("frontend_cve",) if h["frontend"] else ()))
         queued.append(h["host"])
     if scan_ids:
-        await AppSetting.update_or_create(key=CVE_RESCAN_BATCH_KEY, defaults={"value": {
-            "scan_ids": scan_ids, "companies": request.companies,
-            "started_at": datetime.now(timezone.utc).isoformat()}})
+        await _save_rescan_batch(None, scan_ids, request.companies)
     await audit_log.record("vuln_alerts.rescan_all", user, target="cves",
                            detail={"queued": len(queued), "already_running": busy,
                                    "companies": request.companies}, ip=client_ip)
@@ -7205,10 +7211,22 @@ async def rescan_all_cves(request: AllCvesRescanRequest, req: Request,
             "not_queued": max(0, len(targets) - len(queued) - busy)}
 
 
+def _rescan_batch_key(cve_id: str | None) -> str:
+    return f"{CVE_RESCAN_BATCH_KEY}:{cve_id.upper()}" if cve_id else CVE_RESCAN_BATCH_KEY
+
+
+async def _save_rescan_batch(cve_id: str | None, scan_ids: list[str], companies: list[str]) -> None:
+    """The last re-scan of every CVE (cve_id None) or of one alert, to show how it goes."""
+    await AppSetting.update_or_create(key=_rescan_batch_key(cve_id), defaults={"value": {
+        "scan_ids": scan_ids, "companies": companies, "started_at": datetime.now(timezone.utc).isoformat()}})
+
+
 @app.get("/api/vuln-alerts/rescan-all/status")
-async def rescan_all_cves_status(user=Depends(require_role("viewer", "operator", "admin"))):
-    """How the last "re-scan all CVEs" goes: its scans by state. None when there was none."""
-    row = await AppSetting.get_or_none(key=CVE_RESCAN_BATCH_KEY)
+async def rescan_all_cves_status(cve: str | None = Query(default=None, max_length=40),
+                                 user=Depends(require_role("viewer", "operator", "admin"))):
+    """How the last "re-scan all CVEs" goes (or, with ?cve=, the last re-scan of that alert's
+    hosts): its scans by state. None when there was none."""
+    row = await AppSetting.get_or_none(key=_rescan_batch_key(cve))
     batch = row.value if row is not None and isinstance(row.value, dict) else None
     if not batch or not batch.get("scan_ids"):
         return {"batch": None}
