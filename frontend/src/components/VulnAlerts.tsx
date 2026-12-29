@@ -3,7 +3,8 @@ import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
-import { AlertTriangle, Check, Download, Minus, Plus, RefreshCw, ShieldAlert, X } from 'lucide-react'
+import CveRescanProgress from './CveRescanProgress'
+import { AlertTriangle, Check, Download, Minus, Plus, RefreshCw, ScanSearch, ShieldAlert, X } from 'lucide-react'
 import { VulnAlert, VulnAlertFeed, VulnHost } from '../types/report'
 import { fmtShort, td, th } from './assetTable'
 import { downloadCsv } from './ui'
@@ -53,9 +54,23 @@ export function useVulnAlerts() {
   return {
     feed,
     error,
+    reload: load,
     refresh: () => act(() => axios.post('/api/vuln-alerts/refresh')),
     add: (cve_id: string) => act(() => axios.post('/api/vuln-alerts', { cve_id })),
     dismiss: (cveId: string) => act(() => axios.post(`/api/vuln-alerts/${cveId}/dismiss`)),
+    /** The same refresh for every CVE at once: one light scan per host with a CVE to settle */
+    rescanAll: async (companies: string[], dryRun = false) => {
+      setError('')
+      try {
+        const { data } = await axios.post<{ queued?: number; already_running: number; not_queued?: number; hosts?: number; max?: number }>(
+          '/api/vuln-alerts/rescan-all', { companies, dry_run: dryRun })
+        if (!dryRun) await load()
+        return data
+      } catch (err) {
+        setError(errorText(err, t('vulnAlerts.loadError')))
+        return null
+      }
+    },
     /** Refreshes what the alert shows (version and WAF) on its hosts; resolves to what got queued */
     rescan: async (cveId: string, companies: string[], hosts: string[] = []) => {
       setError('')
@@ -399,6 +414,25 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
   const companyNames = Object.keys(assetCounts ?? {}).sort((a, b) => a.localeCompare(b))
   const canFilter = !company && companyNames.length > 1
   const scope = canFilter ? companyPick : company ? [company] : []
+  const [rescanningAll, setRescanningAll] = useState(false)
+  const [rescanAllMsg, setRescanAllMsg] = useState('')
+  const [rescanNonce, setRescanNonce] = useState(0)
+  // Every host with a CVE to settle, in the companies shown: asks first with the real count
+  const rescanAll = async () => {
+    setRescanAllMsg('')
+    const plan = await vulns.rescanAll(scope, true)
+    if (!plan) return
+    if (!plan.hosts) { setRescanAllMsg(t('vulnAlerts.rescanAll.none')); return }
+    if (!window.confirm(t('vulnAlerts.rescanAll.confirm', { count: plan.hosts, max: plan.max }))) return
+    setRescanningAll(true)
+    const out = await vulns.rescanAll(scope)
+    setRescanningAll(false)
+    // The progress bar below says how it goes; words only for what it cannot show
+    if (out) {
+      setRescanNonce((n) => n + 1)
+      if (out.not_queued) setRescanAllMsg(t('vulnAlerts.rescanAll.leftOut', { count: out.not_queued }))
+    }
+  }
   const scopeKey = scope.join('|')
   useEffect(() => { onScopeChange?.(scope) }, [scopeKey]) // eslint-disable-line react-hooks/exhaustive-deps
   const everything = feed?.alerts ?? []
@@ -478,6 +512,11 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
                 {t('vulnAlerts.add')}
               </button>
             </form>
+            <button onClick={rescanAll} disabled={rescanningAll || alerts.length === 0}
+                    title={t('vulnAlerts.rescanAll.title')} className="btn-secondary disabled:opacity-50">
+              <ScanSearch className={clsx('w-3.5 h-3.5', rescanningAll && 'animate-pulse')} />
+              {t('vulnAlerts.rescanAll.button')}
+            </button>
             <button onClick={vulns.refresh} disabled={feed?.running || feed?.queued} className="btn-secondary disabled:opacity-50">
               <RefreshCw className={clsx('w-3.5 h-3.5', (feed?.running || feed?.queued) && 'animate-spin')} />
               {t('vulnAlerts.refresh')}
@@ -486,6 +525,8 @@ export function VulnAlertPanel({ vulns, company, selected, onSelect, readOnly, a
         )}
       </div>
 
+      {rescanAllMsg && <p className="text-xs text-cyber-700 mt-2">{rescanAllMsg}</p>}
+      <CveRescanProgress nonce={rescanNonce} onFinished={() => { void vulns.reload() }} />
       {everything.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 mt-3">
           {canFilter && (
@@ -907,6 +948,12 @@ export function VulnAlertFocus({ alert, companies, onClear, vulns, readOnly }: {
                               {t('remediation.markFixed')}
                             </button>
                           </>
+                        ) : h.finding.status === 'offline' ? (
+                          // On hold while the host is down: it comes back on its own, it can only be ruled out
+                          <button className={btn} disabled={busy === h.finding.id} onClick={() => move(h, 'false_positive')}
+                                  title={t('remediation.offline.hint')}>
+                            {t('remediation.falsePositive')}
+                          </button>
                         ) : (
                           <button className={btn} disabled={busy === h.finding.id} onClick={() => move(h, 'open')}>
                             {t('remediation.reopen')}
