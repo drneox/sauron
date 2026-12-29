@@ -327,11 +327,19 @@ def _findings_table(findings: list[dict], styles: dict) -> Table | None:
     for f in findings:
         risk = f.get("risk", "low")
         col  = RISK_COLOR.get(risk, C_INFO)
+        text = _e(f.get("finding", ""))
+        risk_cell = f'<font color="{col.hexval()}">{risk.upper()}</font>'
+        if f.get("offline"):
+            # The host is down: the line is on hold, out of every count, and says so
+            risk_cell = f'<font color="{C_TEXT_MUTED.hexval()}">{risk.upper()}<br/>OFFLINE</font>'
+            since = (f["offline"] or {}).get("since")
+            text = (f'<font color="{C_TEXT_MUTED.hexval()}">{text}<br/><i>Host offline'
+                    f'{" since " + _e(since[:10]) if since else ""} — on hold, not counted</i></font>')
         rows.append([
-            Paragraph(f'<font color="{col.hexval()}">{risk.upper()}</font>', styles["body_bold"]),
+            Paragraph(risk_cell, styles["body_bold"]),
             Paragraph(_e(f.get("category", "") or ""), styles["small"]),
             Paragraph(_e(f.get("module", "")), styles["small"]),
-            Paragraph(_e(f.get("finding", "")), styles["finding"]),
+            Paragraph(text, styles["finding"]),
         ])
     t = Table(rows, colWidths=[1.4*cm, 2.2*cm, 2.2*cm, COL_W - 5.8*cm])
     t.setStyle(TableStyle([
@@ -2216,6 +2224,8 @@ def _fmt_scan_date(value: Any) -> str:
 def _severity_counts(findings: list[dict]) -> dict[str, int]:
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
     for f in findings:
+        if f.get("offline"):        # on hold while its host is down: counted nowhere
+            continue
         r = (f.get("risk") or "low").lower()
         if r in counts:
             counts[r] += 1
@@ -2335,7 +2345,7 @@ def _build_domain_overview(domains_data: list[dict], styles: dict) -> list:
                 f'<font color="{risk_col.hexval()}"><b>{risk.upper() if d.get("scan_id") else "—"}</b></font>',
                 styles["body"],
             ),
-            Paragraph(str(len(d.get("findings") or [])), styles["body"]),
+            Paragraph(str(sum(1 for f in d.get("findings") or [] if not f.get("offline"))), styles["body"]),
             Paragraph(_e(_fmt_scan_date(d.get("completed_at"))), styles["small"]),
         ])
     t = Table(rows, colWidths=[4.6 * cm, 1.4 * cm, 1.5 * cm, 2.0 * cm, 1.8 * cm,
@@ -2842,7 +2852,7 @@ def _fmt_day(value) -> str:
 
 def _build_host_cover(data: dict, styles: dict) -> list:
     host = data["host"]
-    counts = _severity_counts([{"risk": f["risk"]} for f in data["findings"]])
+    counts = _severity_counts(data["findings"])
     risk = (host.get("risk") or "low").lower()
     risk_col = RISK_COLOR.get(risk, C_INFO)
     elems: list = [Spacer(1, 4.2 * cm)]
@@ -2993,11 +3003,17 @@ def _build_host_cves(cves: list[dict], styles: dict) -> list:
 
 def _build_host_findings(findings: list[dict], styles: dict) -> list:
     total = len(findings)
-    elems: list = [_section_header(f"OPEN FINDINGS ({total})", "🚨"), _spacer(0.2)]
+    held = sum(1 for f in findings if f.get("offline"))
+    title = f"OPEN FINDINGS ({total - held})" + (f" · {held} OFFLINE" if held else "")
+    elems: list = [_section_header(title, "🚨"), _spacer(0.2)]
     shown = findings[:HOST_FINDINGS_CAP]
     elems.append(_findings_table(shown, styles))
     if total > len(shown):
-        elems.append(Paragraph(f"Showing the {len(shown)} highest-risk of {total} open findings.", styles["small"]))
+        elems.append(Paragraph(f"Showing the {len(shown)} highest-risk of {total} findings.", styles["small"]))
+    if held:
+        elems.append(Paragraph(f"{held} finding(s) are on hold because the host does not answer: no scan can "
+                               "check them, so they count neither as open nor as fixed until it is back.",
+                               styles["small"]))
     elems.append(_spacer(0.3))
     return elems
 
