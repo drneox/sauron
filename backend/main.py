@@ -1064,6 +1064,7 @@ async def _run_scan(scan_id: str, domain: str, on_module_done=None, settings: di
     # The technology fingerprint also knows WAFs and CDNs: a vendor it names
     # that the WAF probe missed must not leave the host reported as unprotected.
     waf_detect.reconcile_with_tech(results)
+    _fill_tech_versions(results)
     await _waf_shared_front(SCANS[scan_id].get("domain_id"), domain, results)
 
     # Aggregate summary — each step degrades independently instead of killing the scan
@@ -2054,14 +2055,16 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
                 "ip": None, "neighbor_of": dom.domain, "relation": "used_by_org",
                 "source": "js_secrets", "kind": kind})
 
-    def add_tech(host: str, mod: dict) -> None:
+    def add_tech(host: str, mod: dict, fallback: dict[str, str] | None = None) -> None:
         versions = mod.get("versions") or {}
         for tech in mod.get("technologies") or []:
             if isinstance(tech, str) and tech:
                 meta = {"category": _tech_category(tech)}
-                # Only when known, so assets without a version keep their metadata unchanged
-                if versions.get(tech):
-                    meta["version"] = versions[tech]
+                # Only when known, so assets without a version keep their metadata unchanged.
+                # The fingerprint wins; what the page's JS files said fills in when it had none.
+                version = versions.get(tech) or (fallback or {}).get(_tech_key(tech))
+                if version:
+                    meta["version"] = version
                 wanted.setdefault(("technology", tech, host), meta)
 
     def add_admin(host: str, mod: dict) -> None:
@@ -2085,7 +2088,7 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
                 "description": exposed.get("description"),
             })
 
-    add_tech(target_host, tech_mod)
+    add_tech(target_host, tech_mod, _frontend_versions(modules.get("frontend_cve")))
     add_admin(target_host, admin_mod)
     add_exposed(target_host, exposed_mod)
     # The chained evaluation looks at other hosts than the scan's target.
@@ -2168,6 +2171,40 @@ def _extract_asset_candidates(dom: Domain, result: dict) -> dict[tuple[str, str,
             meta["sources"] = sorted(sources)
 
     return {key: meta for key, meta in wanted.items() if key[1]}
+
+
+def _fill_tech_versions(results: dict) -> None:
+    """The tech module's own report gets the versions frontend_cve read in the JS files for the
+    technologies it found without one (versions_from says where each came from)."""
+    tech, found = results.get("tech"), _frontend_versions(results.get("frontend_cve"))
+    if not isinstance(tech, dict) or not found:
+        return
+    versions = tech.setdefault("versions", {})
+    for name in tech.get("technologies") or []:
+        if isinstance(name, str) and not versions.get(name) and found.get(_tech_key(name)):
+            versions[name] = found[_tech_key(name)]
+            tech.setdefault("versions_from", {})[name] = "frontend_cve"
+
+
+def _tech_key(name: str) -> str:
+    """"Next.js", "nextjs" and "next-js" are the same technology to compare by name."""
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def _frontend_versions(mod: dict | None) -> dict[str, str]:
+    """{tech key: version} the frontend_cve module read in the page's JS files (it often knows a
+    framework's version when the fingerprint does not, e.g. nextjs 12.0.2 from a chunk)."""
+    out: dict[str, str] = {}
+    for item in (mod or {}).get("detected") or []:
+        if not isinstance(item, dict):
+            continue
+        version = str(item.get("version") or "").strip()
+        if not version or version.lower() == "unknown" or not re.match(r"^\d+(\.\d+)*", version):
+            continue
+        for name in (item.get("name"), item.get("npm")):
+            if isinstance(name, str) and name:
+                out.setdefault(_tech_key(name), version)
+    return out
 
 
 async def _upsert_assets(dom: Domain, result: dict, scan_id: str) -> None:
