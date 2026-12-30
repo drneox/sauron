@@ -1,26 +1,12 @@
 // Copyright 2026 Carlos Ganoza
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useState, type ComponentType } from 'react'
+import { Suspense, lazy, useEffect, useState, type ComponentType } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAppVersion } from './version'
 import { Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { ScanReport, Company } from './types/report'
 import { AuthUser, LoginResponse, clearToken, setToken, setUnauthorizedHandler } from './auth'
-import NewScanView from './components/NewScanView'
-import ScanProgress from './components/ScanProgress'
-import ReportView from './components/ReportView'
-import ScanHistory from './components/ScanHistory'
-import CompaniesView from './components/CompaniesView'
-import CompanyReportView from './components/CompanyReportView'
-import RemediationView from './components/RemediationView'
-import GlobalDashboard from './components/GlobalDashboard'
-import AssetDetailView from './components/AssetDetailView'
-import AgentScanView from './components/AgentScanView'
-import ChatView from './components/ChatView'
 import LoginView from './components/LoginView'
-import UsersView from './components/UsersView'
-import SettingsView from './components/SettingsView'
-import AuditView from './components/AuditView'
 import ChangePasswordModal from './components/ChangePasswordModal'
 import ErrorBoundary from './components/ErrorBoundary'
 import { SkeletonCard, SkeletonTiles } from './components/ui'
@@ -41,6 +27,22 @@ import {
   Settings,
   Users,
 } from 'lucide-react'
+
+// Every screen is its own chunk: the first load downloads the shell and the screen opened, not the whole app
+const NewScanView = lazy(() => import('./components/NewScanView'))
+const ScanProgress = lazy(() => import('./components/ScanProgress'))
+const ReportView = lazy(() => import('./components/ReportView'))
+const ScanHistory = lazy(() => import('./components/ScanHistory'))
+const CompaniesView = lazy(() => import('./components/CompaniesView'))
+const CompanyReportView = lazy(() => import('./components/CompanyReportView'))
+const RemediationView = lazy(() => import('./components/RemediationView'))
+const GlobalDashboard = lazy(() => import('./components/GlobalDashboard'))
+const AssetDetailView = lazy(() => import('./components/AssetDetailView'))
+const AgentScanView = lazy(() => import('./components/AgentScanView'))
+const ChatView = lazy(() => import('./components/ChatView'))
+const UsersView = lazy(() => import('./components/UsersView'))
+const SettingsView = lazy(() => import('./components/SettingsView'))
+const AuditView = lazy(() => import('./components/AuditView'))
 
 interface NavItem {
   to: string
@@ -570,6 +572,7 @@ export default function App() {
 
       {/* Content */}
       <main className="max-w-7xl mx-auto px-4 py-8">
+        <Suspense fallback={<SkeletonCard lines={6} />}>
         <Routes>
           <Route path="/" element={<Navigate to="/dashboard" replace />} />
           <Route path="/scan" element={readOnly ? <ReadOnlyScanNotice /> : <NewScanView />} />
@@ -590,10 +593,11 @@ export default function App() {
           <Route path="/audit" element={isAdmin ? <AuditView /> : <Navigate to="/dashboard" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        </Suspense>
       </main>
 
       {/* Floating SauronBot — available on every view once authenticated */}
-      <ChatView />
+      <Suspense fallback={null}><ChatView /></Suspense>
 
       {/* Footer */}
       <footer className="max-w-7xl mx-auto px-4 pb-6 text-center text-xs text-dark-500">

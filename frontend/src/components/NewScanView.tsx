@@ -106,7 +106,8 @@ export default function NewScanView() {
 
   // An IP that is not in the inventory yet joins the chosen company first (a scan needs an owner)
   const hostScan = async (host: string, modules?: string[]) => {
-    const body = { host, ...(modules ? { modules } : {}) }
+    const chosen = companies.find((c) => c.name === effectiveCompany)
+    const body = { host, ...(modules ? { modules } : {}), ...(chosen ? { company_id: chosen.id } : {}) }
     try {
       return (await axios.post('/api/host-scan', body)).data
     } catch (err) {

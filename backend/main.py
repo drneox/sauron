@@ -271,6 +271,43 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+SLOW_REQUEST_SECONDS = float(os.getenv("SLOW_REQUEST_SECONDS", "1") or 1)
+
+
+class TimingMiddleware:
+    """How long each API answer took: a Server-Timing header (the browser's Network tab shows
+    it) and a log line for the slow ones, to find what is slow on a big instance. Only the path
+    is logged, never the query or the body. Plain ASGI, so streamed answers are untouched."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        start = time.perf_counter()
+        status = {"code": 0}
+
+        async def send_timed(message):
+            if message["type"] == "http.response.start":
+                status["code"] = message.get("status", 0)
+                ms = (time.perf_counter() - start) * 1000
+                message = {**message, "headers": [*message.get("headers", []),
+                                                  (b"server-timing", f"app;dur={ms:.0f}".encode())]}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_timed)
+        finally:
+            took = time.perf_counter() - start
+            if took >= SLOW_REQUEST_SECONDS:
+                logger.warning("Slow request: %s %s -> %s in %.2fs",
+                               scope.get("method"), scope.get("path"), status["code"], took)
+
+
+# Innermost: it times the handler, not the gates in front of it
+app.add_middleware(TimingMiddleware)
+
 # Baseline auth gate (no-op unless AUTH_ENABLED=true). Registered before CORS
 # so CORSMiddleware stays outermost and decorates its 401 responses too.
 app.add_middleware(AuthMiddleware)
@@ -1325,7 +1362,7 @@ async def _get_or_create_domain(company_id: int | None, domain: str) -> Domain:
     return await Domain.create(company_id=company_id, domain=domain)
 
 
-async def _resolve_host_domain(host: str) -> Domain | None:
+async def _resolve_host_domain(host: str, company_id: int | None = None) -> Domain | None:
     """The Domain row that owns `host` — as an apex itself, or via a
     subdomain Asset of it. When duplicate rows exist for the same string
     (an orphan quick scan alongside a company-owned one — see
@@ -1338,6 +1375,13 @@ async def _resolve_host_domain(host: str) -> Domain | None:
         candidates = [a.domain for a in assets]
     if not candidates:
         return None
+    # The same host in two companies: the scan belongs to the one it was launched from. Without
+    # that, the newest row won, and the other company kept showing it as never scanned while its
+    # findings landed somewhere it does not look.
+    if company_id is not None:
+        mine = [d for d in candidates if d.company_id == company_id]
+        if mine:
+            candidates = mine
     owned = [d for d in candidates if d.company_id is not None]
     return max(owned or candidates, key=lambda d: d.id)
 
@@ -3353,6 +3397,8 @@ async def start_agent_scan(request: AgentScanRequest, req: Request, user=Depends
 # ── Host scan (manual, per inventoried host) ─────────────────────────────────
 class HostScanRequest(BaseModel):
     host: str
+    # The company it is launched from: decides which domain owns it when it is in two companies
+    company_id: int | None = None
     agent_mode: bool = False
     # Optional module allowlist (⊆ HOST_SCAN_MODULES) → kind="module" scan of
     # the host instead of the full host subset.
@@ -3385,7 +3431,7 @@ async def start_host_scan(request: HostScanRequest, req: Request, user=Depends(r
         extra = sorted(set(request.modules or []) - IP_ALL_MODULES)
         if extra:
             raise HTTPException(status_code=422, detail=f"Not available for IP scans: {', '.join(extra)}")
-    dom = await _resolve_host_domain(host)
+    dom = await _resolve_host_domain(host, request.company_id)
     if dom is None:
         raise HTTPException(status_code=404, detail="Unknown host: not an inventoried domain, subdomain or IP")
     scan_id = _create_scan_entry(
@@ -5390,13 +5436,10 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
     # asset counts per company by type — same pass over the same rows.
     surface: dict[str, dict[str, Any]] = {}
     assets_per_company: dict[int, dict] = {}
-    subdomain_values: set[str] = set()
-    ip_hostnames: dict[str, int] = {}   # ip -> how many hostnames resolve to it, over every row
+    coverage_assets: list[Asset] = []
     async for a in Asset.filter(domain_id__in=domain_ids):
-        if a.type == "subdomain":
-            subdomain_values.add(a.value.lower())
-        elif a.type == "ip":
-            ip_hostnames[a.value] = ip_hostnames.get(a.value, 0) + len((a.metadata or {}).get("domains") or [])
+        if a.type in ("subdomain", "ip"):
+            coverage_assets.append(a)
         day = a.first_seen_at.date().isoformat() if a.first_seen_at else None
         if day:
             bucket = surface.setdefault(day, {"date": day})
@@ -5428,6 +5471,15 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
         })
         rm[f.status if f.status in rm else "open"] += 1
 
+    # Coverage over the CURRENT inventory, the one the host list shows: a subdomain that the
+    # last scans no longer saw is hidden there (not deleted), so it must not count as "to scan"
+    subdomain_values: set[str] = set()
+    ip_hostnames: dict[str, int] = {}   # ip -> how many hostnames resolve to it, over every row
+    for a in await asset_hosts.current_assets(coverage_assets, list(domains), (await _surface_thresholds(list(domains)))[0]):
+        if a.type == "subdomain":
+            subdomain_values.add(a.value.lower())
+        else:
+            ip_hostnames[a.value] = ip_hostnames.get(a.value, 0) + len((a.metadata or {}).get("domains") or [])
     coverage = await _scan_coverage(domains, subdomain_values, ip_hostnames)
     scans_per_company = _scans_per_company(
         await Scan.filter(domain_id__in=domain_ids).values_list("domain_id", "kind", "status", "started_at"),
@@ -6392,6 +6444,26 @@ async def _collect_company_hosts(company: Company) -> dict:
             host["http_status"] = host["alive"]["http_status"]
     ordered = sorted(hosts.values(), key=lambda h: (-risk_rank.get(h["value"].lower(), 0), h["value"]))
 
+    # No longer detected: subdomains the last scans of their domain did not see again (usually
+    # taken out of DNS). Not deleted and not offline: listed apart, out of every count and of
+    # "to scan", with their findings still in remediation. Seen again, they are back above.
+    current_ids = {a.id for a in current}
+    gone: dict[str, dict] = {}
+    for a in assets:
+        key = a.value.lower()
+        if a.type != "subdomain" or a.id in current_ids or key in hosts:
+            continue
+        g = gone.setdefault(key, {"value": a.value, "domain": dom_names.get(a.domain_id, ""),
+                                  "ips": [], "first_seen": None, "last_seen": None, "open_findings": 0})
+        seen(g, a)
+        g["ips"] = sorted(set(g["ips"]) | set((a.metadata or {}).get("ips") or []))
+    if gone:
+        for h in await Finding.filter(domain_id__in=list(dom_names), status="open",
+                                      host__in=list(gone)).values_list("host", flat=True):
+            if (h or "").lower() in gone:
+                gone[h.lower()]["open_findings"] += 1
+    gone_list = sorted(gone.values(), key=lambda g: (-g["open_findings"], g["last_seen"] or "", g["value"]))
+
     open_port_count = len({(ip, p["port"]) for ip, ports in ip_ports.items() for p in ports})
     summary = {
         "hosts": len(hosts),
@@ -6404,6 +6476,7 @@ async def _collect_company_hosts(company: Company) -> dict:
         "apps": app_count,
         "neighbors": len(neighbor_assets) - unattributed_neighbors,
         "new_last_cycle": sum(1 for h in hosts.values() if h["is_new"]),
+        "gone": len(gone_list),
     }
     return {
         "payload": {
@@ -6411,6 +6484,7 @@ async def _collect_company_hosts(company: Company) -> dict:
             "company_name": company.name,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "hosts": ordered,
+            "gone": gone_list,
             "summary": summary,
         },
         "host_domain": host_domain,

@@ -949,7 +949,18 @@ export interface CompanyHosts {
   company_name: string
   generated_at: string
   hosts: HostAsset[]
+  /** Subdomains the last scans no longer saw: not deleted, not offline, out of every count */
+  gone?: GoneHost[]
   summary: HostsSummary
+}
+
+export interface GoneHost {
+  value: string
+  domain: string
+  ips: string[]
+  first_seen: string | null
+  last_seen: string | null
+  open_findings: number
 }
 
 // GET /api/companies/{id}/hosts/{hostValue}

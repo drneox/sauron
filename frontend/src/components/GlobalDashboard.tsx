@@ -28,7 +28,7 @@ import {
   th,
   td,
 } from './assetTable'
-import { HostTable, HostFilter, TaggedHost, ScanFilter } from './hostTable'
+import { GoneHostTable, HostTable, HostFilter, TaggedHost, ScanFilter } from './hostTable'
 import { NewVulnStrip, VulnAlertFocus, VulnAlertPanel, hostsFor, hostsOf, useNewVulns, useVulnAlerts } from './VulnAlerts'
 import DashSection, { SectionBadge } from './DashSection'
 import ReportMenu from './ReportMenu'
@@ -768,6 +768,8 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
   const allHosts: TaggedHost[] = loadedHosts.flatMap(({ company, data }) =>
     (data.hosts ?? []).map((h) => ({ ...h, company: company.name, companyId: company.id })),
   )
+  const allGone = loadedHosts.flatMap(({ company, data }) =>
+    (data.gone ?? []).map((g) => ({ ...g, company: company.name, companyId: company.id })))
   const assetCounts: Record<string, number> = {}
   for (const { company, data } of loadedHosts) assetCounts[company.name] = data.hosts?.length ?? 0
   const selectedCompany = companies.find((c) => String(c.id) === companyFilter) ?? null
@@ -795,6 +797,8 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
         return h.kind === 'ip' ? wanted.includes(h.value) : (h.ips ?? []).some((ip) => wanted.includes(ip))
       })
     : scopedHosts
+  const visibleGone = allGone.filter((g) => (!selectedCompany || g.companyId === selectedCompany.id)
+    && (!activeDomain || g.domain.toLowerCase() === activeDomain.toLowerCase()))
   const visibleHosts = vulnKeys
     ? focusedHosts.filter((h) => vulnKeys.has(`${h.company}|${h.value.toLowerCase()}`))
     : focusedHosts
@@ -1497,6 +1501,9 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                     <option value="never">{t('hosts.scanFilter.never')}</option>
                     <option value="stale">{t('hosts.scanFilter.stale', { days: 30 })}</option>
                     <option value="offline">{t('hosts.scanFilter.offline')}</option>
+                    {(scanFilter === 'gone' || visibleGone.length > 0) && (
+                      <option value="gone">{t('hosts.scanFilter.gone', { count: visibleGone.length })}</option>
+                    )}
                   </select>
                 )}
                 {category !== 'companies' && category !== 'domains' && (
@@ -1547,6 +1554,8 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                   <DomainsTable companies={filteredCompanies} search={search} showCompany={!selectedCompany} activeDomain={activeDomain} onSelectDomain={selectDomain} />
                 ) : isHostView && hostsLoading ? (
                   <SkeletonTable rows={10} cols={8} />
+                ) : isHostView && scanFilter === 'gone' ? (
+                  <GoneHostTable hosts={visibleGone} search={search} showCompany={!selectedCompany} />
                 ) : isHostView ? (
                   <HostTable
                     hosts={visibleHosts}

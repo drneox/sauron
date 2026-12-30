@@ -146,7 +146,7 @@ export default function AssetDetailView({ company, hostValue, readOnly = false, 
     if (launching) return
     setLaunching(true)
     try {
-      const { data } = await axios.post('/api/host-scan', { host: hostValue })
+      const { data } = await axios.post('/api/host-scan', { host: hostValue, company_id: company.id })
       navigate(`/scanning/${data.scan_id}`)
     } catch (err: unknown) {
       const msg = axios.isAxiosError(err)

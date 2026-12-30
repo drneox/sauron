@@ -3,7 +3,7 @@ import axios from 'axios'
 import { Link, useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
-import { HostAsset, HostKind, WithCompany } from '../types/report'
+import { GoneHost, HostAsset, HostKind, WithCompany } from '../types/report'
 import { PAGE_SIZE, Pager, RiskBadge, pathUrl } from './ui'
 import { hostSearch } from './hostSearch'
 import { gradeChipColor } from './assetTable'
@@ -30,7 +30,7 @@ export type HostFilter =
 // Scan-state filter of the host list: every host, never scanned, not scanned for STALE_DAYS,
 // or confirmed down. "never" and "stale" leave out the hosts that are down: they cannot be
 // scanned until they answer, and the coverage bars count them apart (the grey part).
-export type ScanFilter = 'all' | 'never' | 'stale' | 'offline'
+export type ScanFilter = 'all' | 'never' | 'stale' | 'offline' | 'gone'
 export const STALE_DAYS = 30
 
 export const isOffline = (host: HostAsset): boolean => !!host.alive?.offline
@@ -38,6 +38,7 @@ export const isOffline = (host: HostAsset): boolean => !!host.alive?.offline
 export function hostMatchesScan(host: HostAsset, filter: ScanFilter, staleDays = STALE_DAYS): boolean {
   if (filter === 'all') return true
   if (filter === 'offline') return isOffline(host)
+  if (filter === 'gone') return false   // they are not in this list: see GoneHostTable
   if (isOffline(host)) return false
   if (filter === 'never') return !host.scanned_at
   if (!host.scanned_at) return true
@@ -278,7 +279,7 @@ export function ExpandedHost({ host, companyId, alive }: { host: HostAsset; comp
 }
 
 /** Scan button of one row: queues a host scan and follows it. */
-function ScanButton({ host }: { host: string }) {
+function ScanButton({ host, companyId }: { host: string; companyId?: number }) {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const [busy, setBusy] = useState(false)
@@ -289,7 +290,7 @@ function ScanButton({ host }: { host: string }) {
     setBusy(true)
     setError(null)
     try {
-      const { data } = await axios.post('/api/host-scan', { host })
+      const { data } = await axios.post('/api/host-scan', { host, ...(companyId != null ? { company_id: companyId } : {}) })
       navigate(`/scanning/${data.scan_id}`)
     } catch (err: unknown) {
       setError(axios.isAxiosError(err)
@@ -451,7 +452,7 @@ export function HostTable({ hosts, filter, search, showCompany = false, scanFilt
                   )}
                 </td>
                 {canScan && (
-                  <td className={td}>{h.companyId != null && <ScanButton host={h.value} />}</td>
+                  <td className={td}>{h.companyId != null && <ScanButton host={h.value} companyId={h.companyId} />}</td>
                 )}
               </tr>
               {open && (
@@ -473,5 +474,70 @@ export function HostTable({ hosts, filter, search, showCompany = false, scanFilt
       </div>
     )}
     </>
+  )
+}
+
+
+/** Subdomains no longer detected (the last scans of their domain did not see them again). Not
+ *  deleted and not offline: kept apart so they neither count nor read as "to scan", and their
+ *  findings stay reachable in remediation, to close or retire. */
+export function GoneHostTable({ hosts, search, showCompany = false }: {
+  hosts: (GoneHost & { company?: string; companyId?: number })[]
+  search: string
+  showCompany?: boolean
+}) {
+  const { t } = useTranslation()
+  const [page, setPage] = useState(1)
+  const match = useMemo(() => hostSearch(search, hosts.map((h) => h.value)), [search, hosts])
+  const rows = hosts.filter((h) => match(h.value, [h.domain, ...h.ips]))
+  useEffect(() => { setPage(1) }, [search, hosts.length])
+  const shown = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+  return (
+    <div className="space-y-2">
+      <p className="text-[11px] text-dark-500">{t('hosts.gone.hint')}</p>
+      {rows.length === 0 ? (
+        <p className="text-sm text-dark-500 py-6 text-center">{t('hosts.gone.empty')}</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full">
+            <thead>
+              <tr className="border-b border-dark-800">
+                {showCompany && <th className={th}>{t('assets.col.company')}</th>}
+                <th className={th}>{t('assets.col.host')}</th>
+                <th className={th}>{t('hosts.gone.domain')}</th>
+                <th className={th}>{t('hosts.gone.lastSeen')}</th>
+                <th className={th}>{t('hosts.gone.openFindings')}</th>
+                <th className={th} />
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((h) => (
+                <tr key={`${h.companyId ?? ''}:${h.value}`} className="border-b border-dark-800/60">
+                  {showCompany && <td className={clsx(td, 'whitespace-nowrap')}>{h.company ?? '—'}</td>}
+                  <td className={clsx(td, 'font-mono text-dark-300')}>
+                    {h.value}
+                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded-full border bg-dark-900 text-dark-500 border-dark-700 font-sans">
+                      {t('hosts.gone.badge')}
+                    </span>
+                  </td>
+                  <td className={clsx(td, 'font-mono text-xs text-dark-500')}>{h.domain || '—'}</td>
+                  <td className={clsx(td, 'text-xs text-dark-500 whitespace-nowrap')}>{h.last_seen ? fmtShort(h.last_seen) : '—'}</td>
+                  <td className={clsx(td, 'text-xs', h.open_findings > 0 ? 'text-orange-700 font-semibold' : 'text-dark-500')}>{h.open_findings}</td>
+                  <td className={clsx(td, 'text-right')}>
+                    {h.companyId != null && (
+                      <Link to={`/companies/${h.companyId}/remediations?host=${encodeURIComponent(h.value)}`}
+                            className="text-xs text-cyber-700 hover:underline whitespace-nowrap">
+                        {t('hosts.gone.openRemediation')}
+                      </Link>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <Pager page={page} total={rows.length} onPage={setPage} />
+    </div>
   )
 }
