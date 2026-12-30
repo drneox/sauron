@@ -143,8 +143,13 @@ export default function ScanHistory({ onViewReport, onScanStarted, readOnly = fa
                         <Radar className="w-3 h-3" /> {t('history.discoveryBadge')}
                       </span>
                     )}
+                    {(s.kind === 'full' || !s.kind) && (
+                      <span title={t('history.fullBadgeHint')} className="text-[10px] px-1.5 py-0.5 rounded-full font-semibold border bg-sky-50 text-sky-700 border-sky-200 inline-flex items-center gap-1 font-sans">
+                        {t('history.fullBadge')}
+                      </span>
+                    )}
                     {s.kind === 'host' && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded-full font-semibold border bg-violet-50 text-violet-700 border-violet-200 inline-flex items-center gap-1 font-sans">
+                      <span title={t('history.hostBadgeHint')} className="text-[10px] px-1.5 py-0.5 rounded-full font-semibold border bg-violet-50 text-violet-700 border-violet-200 inline-flex items-center gap-1 font-sans">
                         {t('history.hostBadge')}
                       </span>
                     )}

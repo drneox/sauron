@@ -94,6 +94,11 @@ class HostExportTests(Base):
         await Finding.create(domain=self.dom, fingerprint="gone", module="headers", text="fixed", host=APP,
                              risk="critical", status="fixed", first_seen_scan_id="x", last_seen_scan_id="x",
                              first_seen_at=T0, last_seen_at=T0)
+        # The CVE columns count the open CVE findings (what the CVE panel and report count)
+        await Finding.create(domain=self.dom, fingerprint="cve1", module="vuln_alert", text="CVE-2026-0001 — Apache",
+                             host=APP, risk="critical", status="open", evidence={"cve": "CVE-2026-0001", "exploited": True},
+                             first_seen_scan_id="vuln_alert", last_seen_scan_id="vuln_alert",
+                             first_seen_at=T0, last_seen_at=T0)
         await VulnAlert.create(cve_id="CVE-2026-0001", title="Apache", kev=True, affected=[
             {"tech": "Apache", "comparable": True, "product": "Apache", "default": "unaffected",
              "versions": [{"version": "0", "lessThan": "2.4.60"}]}])
@@ -117,7 +122,7 @@ class HostExportTests(Base):
         for r in app:                                  # what is true of the host repeats on each row
             self.assertEqual(r["technologies"], "Apache 2.4.52;nginx")
             self.assertEqual((r["waf"], r["waf_names"], r["cdn"]), ("yes", "Cloudflare", "Cloudflare"))
-            self.assertEqual((r["open_findings"], r["critical"], r["high"]), ("3", "1", "2"))
+            self.assertEqual((r["open_findings"], r["critical"], r["high"]), ("4", "2", "2"))
             self.assertEqual((r["cves"], r["kev_cves"], r["admin_panels"]), ("1", "1", "1"))
             self.assertEqual((r["company_name"], r["kind"], r["last_scan"]), ("Acme", "subdomain", "2026-01-01"))
 
@@ -150,8 +155,8 @@ class HostExportTests(Base):
         ips = [r["ip"] for r in rows if r["first_of_ip"] == "true"]
         self.assertEqual(sorted(ips), sorted({IP1, IP2, IP_API, IP_ORPHAN}))
         # Summing over the unique-host rows counts each finding once.
-        self.assertEqual(sum(int(r["open_findings"]) for r in rows if r["first_of_host"] == "true"), 4)
-        self.assertEqual(sum(int(r["open_findings"]) for r in rows), 7)             # APP's 3 repeat on its second row
+        self.assertEqual(sum(int(r["open_findings"]) for r in rows if r["first_of_host"] == "true"), 5)
+        self.assertEqual(sum(int(r["open_findings"]) for r in rows), 9)             # APP's 4 repeat on its second row
 
     async def test_every_row_has_every_column(self):
         resp = await main.export_all_companies_hosts("csv")

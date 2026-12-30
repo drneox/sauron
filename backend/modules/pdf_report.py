@@ -315,13 +315,14 @@ def _kv_table(rows: list[tuple[str, str]], col_w: tuple = None) -> Table:
     return t
 
 
-def _findings_table(findings: list[dict], styles: dict) -> Table | None:
+def _findings_table(findings: list[dict], styles: dict, show_host: bool = False) -> Table | None:
     if not findings:
         return None
     rows = [
         [Paragraph("Risk", styles["label"]),
          Paragraph("Category", styles["label"]),
          Paragraph("Module", styles["label"]),
+         *([Paragraph("Asset", styles["label"])] if show_host else []),
          Paragraph("Finding", styles["label"])],
     ]
     for f in findings:
@@ -335,13 +336,21 @@ def _findings_table(findings: list[dict], styles: dict) -> Table | None:
             since = (f["offline"] or {}).get("since")
             text = (f'<font color="{C_TEXT_MUTED.hexval()}">{text}<br/><i>Host offline'
                     f'{" since " + _e(since[:10]) if since else ""} — on hold, not counted</i></font>')
+        elif f.get("status") == "accepted":
+            risk_cell = f'<font color="{C_TEXT_MUTED.hexval()}">{risk.upper()}<br/>ACCEPTED</font>'
+            text = f'<font color="{C_TEXT_MUTED.hexval()}">{text}<br/><i>Risk accepted — not counted</i></font>'
+        elif f.get("related"):
+            text = f'{text}<br/><font color="{C_TEXT_MUTED.hexval()}"><i>Domain finding that names this asset — not counted here</i></font>'
         rows.append([
             Paragraph(risk_cell, styles["body_bold"]),
             Paragraph(_e(f.get("category", "") or ""), styles["small"]),
             Paragraph(_e(f.get("module", "")), styles["small"]),
+            *([Paragraph(_e(f.get("host") or ""), styles["small"])] if show_host else []),
             Paragraph(text, styles["finding"]),
         ])
-    t = Table(rows, colWidths=[1.4*cm, 2.2*cm, 2.2*cm, COL_W - 5.8*cm])
+    widths = [1.4*cm, 2.2*cm, 2.2*cm, *([3.2*cm] if show_host else []),
+              COL_W - (9.0 if show_host else 5.8)*cm]
+    t = Table(rows, colWidths=widths)
     t.setStyle(TableStyle([
         ("BACKGROUND",   (0, 0), (-1, 0),  C_BG_BAND),
         ("TEXTCOLOR",    (0, 0), (-1, 0),  colors.white),
@@ -2224,7 +2233,9 @@ def _fmt_scan_date(value: Any) -> str:
 def _severity_counts(findings: list[dict]) -> dict[str, int]:
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
     for f in findings:
-        if f.get("offline"):        # on hold while its host is down: counted nowhere
+        # On hold while its host is down, accepted, or a domain line that only names the
+        # asset: listed, counted nowhere
+        if f.get("offline") or f.get("related") or f.get("status") in ("accepted", "offline"):
             continue
         r = (f.get("risk") or "low").lower()
         if r in counts:
@@ -2237,17 +2248,26 @@ def _build_company_cover(
     domains_data: list[dict],
     totals: dict[str, int],
     styles: dict,
+    summary: dict | None = None,
 ) -> list:
-    """Cover page for the consolidated company report."""
-    scanned = [d for d in domains_data if d.get("scan_id")]
-    scores = [d.get("score") for d in scanned if isinstance(d.get("score"), (int, float))]
-    avg_score = round(sum(scores) / len(scores)) if scores else 0
-    grade = _grade_for_score(avg_score) if scores else "?"
-    risk = "low"
-    for d in scanned:
-        r = (d.get("overall_risk") or "low").lower()
-        if _RISK_ORDER.get(r, 9) < _RISK_ORDER.get(risk, 9):
-            risk = r
+    """Cover page for the consolidated company report. `summary` is the consolidated
+    state of every asset (its grade is the scoring model over all the open findings);
+    without it, the average of the domains' grades (older callers)."""
+    scanned = [d for d in domains_data if d.get("completed_at") or d.get("scan_id")]
+    if summary is not None and summary.get("score") is not None:
+        avg_score, grade = summary["score"], summary.get("grade") or "?"
+        risk = (summary.get("overall_risk") or "low").lower()
+        score_caption = "Consolidated score of every asset (open findings)"
+    else:
+        scores = [d.get("score") for d in scanned if isinstance(d.get("score"), (int, float))]
+        avg_score = round(sum(scores) / len(scores)) if scores else 0
+        grade = _grade_for_score(avg_score) if scores else "?"
+        risk = "low"
+        for d in scanned:
+            r = (d.get("overall_risk") or "low").lower()
+            if _RISK_ORDER.get(r, 9) < _RISK_ORDER.get(risk, 9):
+                risk = r
+        score_caption = "Average score across scanned domains"
     total_findings = sum(totals.values())
     date_str = datetime.now().strftime("%B %d, %Y  %H:%M UTC")
 
@@ -2280,7 +2300,7 @@ def _build_company_cover(
     elems.append(_spacer(0.3))
 
     elems.append(Paragraph(
-        '<font color="#94a3b8">Average score across scanned domains</font>',
+        f'<font color="#94a3b8">{_e(score_caption)}</font>',
         ParagraphStyle("avg", fontName="Helvetica", fontSize=8,
                        textColor=colors.HexColor("#94a3b8"), alignment=TA_CENTER, leading=12),
     ))
@@ -2288,7 +2308,7 @@ def _build_company_cover(
 
     risk_col = RISK_COLOR.get(risk, C_INFO)
     elems.append(Paragraph(
-        f'<font color="{risk_col.hexval()}"><b>Worst Domain Risk: {risk.upper()}</b></font>',
+        f'<font color="{risk_col.hexval()}"><b>Overall Risk: {risk.upper()}</b></font>',
         ParagraphStyle("or", fontName="Helvetica-Bold", fontSize=11,
                        textColor=risk_col, alignment=TA_CENTER, leading=16),
     ))
@@ -2297,11 +2317,12 @@ def _build_company_cover(
     meta_rows = [
         ["Generated on", date_str],
         ["Domains tracked", str(len(domains_data))],
-        ["Domains scanned", str(len(scanned))],
-        ["Total Findings", str(total_findings)],
+        ["Domains evaluated", str(len(scanned))],
+        ["Open Findings", str(total_findings)],
         ["Critical / High", f"{totals['critical']} / {totals['high']}"],
         ["Medium / Low", f"{totals['medium']} / {totals['low']}"],
         ["Info", str(totals.get("info", 0))],
+        *([["Accepted / Offline", f"{summary.get('accepted', 0)} / {summary.get('offline', 0)}"]] if summary else []),
     ]
     data = [[
         Paragraph(_e(k), ParagraphStyle("mk", fontName="Helvetica-Bold", fontSize=8,
@@ -2331,21 +2352,25 @@ def _build_domain_overview(domains_data: list[dict], styles: dict) -> list:
         Paragraph("Grade", styles["label"]),
         Paragraph("Score", styles["label"]),
         Paragraph("Risk", styles["label"]),
-        Paragraph("Findings", styles["label"]),
-        Paragraph("Last Scan", styles["label"]),
+        Paragraph("Open", styles["label"]),
+        Paragraph("Last evaluated", styles["label"]),
     ]]
     for d in domains_data:
         risk = (d.get("overall_risk") or "low").lower()
         risk_col = RISK_COLOR.get(risk, C_INFO)
+        name = "IPs without a host" if d.get("holder") else d.get("domain")
+        open_n = (d.get("summary") or {}).get("open_total")
+        if open_n is None:
+            open_n = sum(_severity_counts(d.get("findings") or []).values())
         rows.append([
-            Paragraph(_e(d.get("domain")), styles["body_bold"]),
+            Paragraph(_e(name), styles["body_bold"]),
             Paragraph(f"<b>{_e(d.get('grade') or '—')}</b>", styles["body"]),
             Paragraph(_e(d.get("score") if d.get("score") is not None else "—"), styles["body"]),
             Paragraph(
-                f'<font color="{risk_col.hexval()}"><b>{risk.upper() if d.get("scan_id") else "—"}</b></font>',
+                f'<font color="{risk_col.hexval()}"><b>{risk.upper() if d.get("grade") else "—"}</b></font>',
                 styles["body"],
             ),
-            Paragraph(str(sum(1 for f in d.get("findings") or [] if not f.get("offline"))), styles["body"]),
+            Paragraph(str(open_n), styles["body"]),
             Paragraph(_e(_fmt_scan_date(d.get("completed_at"))), styles["small"]),
         ])
     t = Table(rows, colWidths=[4.6 * cm, 1.4 * cm, 1.5 * cm, 2.0 * cm, 1.8 * cm,
@@ -2367,18 +2392,19 @@ def _build_domain_overview(domains_data: list[dict], styles: dict) -> list:
 
 def _build_company_domain_section(d: dict, styles: dict) -> list:
     """One section per domain: score strip, severity counts, all findings."""
-    elems: list = [_section_header(f"DOMAIN — {str(d.get('domain', '')).upper()}", "🌐")]
+    title = "IPS WITHOUT A HOST" if d.get("holder") else f"DOMAIN — {str(d.get('domain', '')).upper()}"
+    elems: list = [_section_header(title, "🌐")]
     elems.append(_spacer(0.3))
 
-    if not d.get("scan_id"):
+    findings = d.get("findings") or []
+    if not d.get("grade") and not findings:
         elems.append(Paragraph(
-            "No completed scan for this domain yet — it is excluded from the consolidated totals.",
+            "Not evaluated yet: no completed scan of this domain or its assets, and no findings.",
             styles["body"],
         ))
         elems.append(_spacer(0.4))
         return elems
 
-    findings = d.get("findings") or []
     counts = _severity_counts(findings)
     risk = (d.get("overall_risk") or "low").lower()
     risk_col = RISK_COLOR.get(risk, C_INFO)
@@ -2389,8 +2415,8 @@ def _build_company_domain_section(d: dict, styles: dict) -> list:
         Paragraph("Grade", styles["label"]),
         Paragraph("Score", styles["label"]),
         Paragraph("Overall Risk", styles["label"]),
-        Paragraph("Findings", styles["label"]),
-        Paragraph("Scanned on", styles["label"]),
+        Paragraph("Open", styles["label"]),
+        Paragraph("Last evaluated", styles["label"]),
     ], [
         Paragraph(f"<b>{_e(grade)}</b>", ParagraphStyle("gv", fontName="Helvetica-Bold",
               fontSize=16, textColor=risk_col, alignment=TA_CENTER)),
@@ -2400,7 +2426,7 @@ def _build_company_domain_section(d: dict, styles: dict) -> list:
         Paragraph(f'<b><font color="{risk_col.hexval()}">{risk.upper()}</font></b>',
               ParagraphStyle("rv", fontName="Helvetica-Bold", fontSize=11,
                              textColor=risk_col, alignment=TA_CENTER)),
-        Paragraph(f"<b>{len(findings)}</b>", ParagraphStyle("fv", fontName="Helvetica-Bold",
+        Paragraph(f"<b>{sum(counts.values())}</b>", ParagraphStyle("fv", fontName="Helvetica-Bold",
               fontSize=16, textColor=C_TEXT, alignment=TA_CENTER)),
         Paragraph(_e(_fmt_scan_date(d.get("completed_at"))), ParagraphStyle(
             "dt", fontName="Helvetica", fontSize=8, textColor=C_TEXT, alignment=TA_CENTER)),
@@ -2440,17 +2466,57 @@ def _build_company_domain_section(d: dict, styles: dict) -> list:
     elems.append(bt)
     elems.append(_spacer(0.35))
 
-    ranked = sorted(findings, key=lambda f: _RISK_ORDER.get((f.get("risk") or "low").lower(), 9))
+    hosts = d.get("hosts") or []
+    if hosts:
+        elems.append(Paragraph(f"Assets ({len(hosts)})", styles["h2"]))
+        elems.append(_company_hosts_table(hosts, styles))
+        elems.append(_spacer(0.3))
+
+    # What counts first (by severity), then what does not: accepted, offline
+    def _rank(f: dict) -> tuple:
+        held = bool(f.get("offline") or f.get("related") or f.get("status") in ("accepted", "offline"))
+        return (held, _RISK_ORDER.get((f.get("risk") or "low").lower(), 9))
+    ranked = sorted(findings, key=_rank)
     if ranked:
-        elems.append(Paragraph(f"All {len(ranked)} Findings (by severity)", styles["h2"]))
-        t = _findings_table(ranked, styles)
+        elems.append(Paragraph(f"All {len(ranked)} Current Findings (by severity)", styles["h2"]))
+        t = _findings_table(ranked, styles, show_host=True)
         if t:
             elems.append(t)
     else:
-        elems.append(Paragraph("No findings in the latest scan.", styles["body"]))
+        elems.append(Paragraph("No current findings.", styles["body"]))
 
     elems.append(_spacer(0.5))
     return elems
+
+
+def _company_hosts_table(hosts: list[dict], styles: dict) -> Table:
+    """One row per asset of a domain: its grade and its open findings by severity."""
+    rows = [[Paragraph(h, styles["label"]) for h in
+             ("Asset", "Grade", "Score", "Crit", "High", "Med", "Low", "Accepted", "Offline", "Last scan")]]
+    for h in hosts:
+        o = h.get("open") or {}
+        rows.append([
+            Paragraph(_e(h.get("host")), styles["small"]),
+            Paragraph(f"<b>{_e(h.get('grade') or '—')}</b>", styles["small"]),
+            Paragraph(_e(h.get("score") if h.get("score") is not None else "—"), styles["small"]),
+            *[Paragraph(str(o.get(k, 0)), styles["small"]) for k in ("critical", "high", "medium", "low")],
+            Paragraph(str(h.get("accepted", 0)), styles["small"]),
+            Paragraph(str(h.get("offline", 0)), styles["small"]),
+            Paragraph(_e(_fmt_scan_date(h.get("evaluated_at"))), styles["small"]),
+        ])
+    fixed = [1.2, 1.2, 1.0, 1.0, 1.0, 1.0, 1.5, 1.4, 2.4]
+    t = Table(rows, colWidths=[COL_W - sum(fixed) * cm, *[w * cm for w in fixed]], repeatRows=1)
+    t.setStyle(TableStyle([
+        ("BACKGROUND",    (0, 0), (-1, 0),  C_BG_BAND),
+        ("TEXTCOLOR",     (0, 0), (-1, 0),  colors.white),
+        ("GRID",          (0, 0), (-1, -1), 0.3, C_BORDER),
+        ("ROWBACKGROUNDS",(0, 1), (-1, -1), [colors.white, C_BG_ROW_ALT]),
+        ("FONTSIZE",      (0, 0), (-1, -1), 7.5),
+        ("TOPPADDING",    (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    return t
 
 
 def _build_company_inventory(assets_summary: dict, styles: dict) -> list:
@@ -2763,6 +2829,7 @@ def generate_company_pdf(
     assets_detail: dict | None = None,
     attack: dict | None = None,
     cves: dict | None = None,
+    summary: dict | None = None,
 ) -> bytes:
     """
     Build a consolidated PDF report for a company from per-domain findings data
@@ -2775,9 +2842,12 @@ def generate_company_pdf(
     styles = _build_styles()
 
     totals = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-    for d in domains_data:
-        for k, v in _severity_counts(d.get("findings") or []).items():
-            totals[k] += v
+    if summary is not None and isinstance(summary.get("open"), dict):
+        totals.update({k: int(summary["open"].get(k) or 0) for k in totals})
+    else:
+        for d in domains_data:
+            for k, v in _severity_counts(d.get("findings") or []).items():
+                totals[k] += v
 
     doc = BaseDocTemplate(
         buf,
@@ -2801,7 +2871,7 @@ def generate_company_pdf(
     ])
 
     story: list = []
-    story.extend(_build_company_cover(company_name, domains_data, totals, styles))
+    story.extend(_build_company_cover(company_name, domains_data, totals, styles, summary))
     story.append(NextPageTemplate("content"))
     story.append(PageBreak())
 
@@ -2914,6 +2984,8 @@ def _build_host_summary(data: dict, styles: dict) -> list:
     if alive.get("at") and alive.get("status") in ("up", "down"):
         alive_text += f" (checked {_fmt_day(alive['at'])})"
     grade = host.get("grade")
+    sm = data.get("summary") or {}
+    o = sm.get("open") or {}
     rows = [
         ("Type", str(host.get("kind", "")).title()),
         ("Domain", host.get("domain") or "—"),
@@ -2921,7 +2993,12 @@ def _build_host_summary(data: dict, styles: dict) -> list:
         ("HTTP status", str(host["http_status"]) if host.get("http_status") is not None else "—"),
         ("Host status", alive_text),
         ("WAF", waf_text),
-        ("Last scan grade", f"{grade} ({_fmt_day(host.get('graded_at'))})" if grade else "—"),
+        ("Grade (current findings)",
+         f"{grade} — {sm.get('score')}/100 (last scan {_fmt_day(host.get('graded_at'))})" if grade and sm.get("score") is not None
+         else (f"{grade} ({_fmt_day(host.get('graded_at'))})" if grade else "Not evaluated: no scan of its own yet")),
+        ("Open findings", f"{sm.get('open_total', 0)} — critical {o.get('critical', 0)} · high {o.get('high', 0)} · "
+                          f"medium {o.get('medium', 0)} · low {o.get('low', 0)} · info {o.get('info', 0)}" if sm else "—"),
+        ("Accepted / offline", f"{sm.get('accepted', 0)} / {sm.get('offline', 0)}" if sm else "—"),
         ("First seen", _fmt_day(host.get("first_seen"))),
         ("Last seen", _fmt_day(host.get("last_seen"))),
     ]
@@ -3004,7 +3081,11 @@ def _build_host_cves(cves: list[dict], styles: dict) -> list:
 def _build_host_findings(findings: list[dict], styles: dict) -> list:
     total = len(findings)
     held = sum(1 for f in findings if f.get("offline"))
-    title = f"OPEN FINDINGS ({total - held})" + (f" · {held} OFFLINE" if held else "")
+    accepted = sum(1 for f in findings if f.get("status") == "accepted")
+    related = sum(1 for f in findings if f.get("related"))
+    title = f"CURRENT FINDINGS — {total - held - accepted - related} OPEN" + \
+        (f" · {accepted} ACCEPTED" if accepted else "") + (f" · {held} OFFLINE" if held else "") + \
+        (f" · {related} RELATED" if related else "")
     elems: list = [_section_header(title, "🚨"), _spacer(0.2)]
     shown = findings[:HOST_FINDINGS_CAP]
     elems.append(_findings_table(shown, styles))
@@ -3014,6 +3095,9 @@ def _build_host_findings(findings: list[dict], styles: dict) -> list:
         elems.append(Paragraph(f"{held} finding(s) are on hold because the host does not answer: no scan can "
                                "check them, so they count neither as open nor as fixed until it is back.",
                                styles["small"]))
+    if related:
+        elems.append(Paragraph(f"{related} related finding(s) belong to the domain as a whole and name this asset; "
+                               "they are listed for context and counted in the domain, not here.", styles["small"]))
     elems.append(_spacer(0.3))
     return elems
 

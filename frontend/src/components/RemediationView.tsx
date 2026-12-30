@@ -19,7 +19,7 @@ import {
   Undo2,
 } from 'lucide-react'
 import { Company } from '../types/report'
-import { LinkifyText, PAGE_SIZE, Pager, RiskBadge, SkeletonTable, downloadCsv } from './ui'
+import { LinkifyText, PAGE_SIZE, Pager, RiskBadge, SkeletonTable, downloadFromApi } from './ui'
 import { hostSearch } from './hostSearch'
 
 /** AI triage suggestion stored beside a finding. Only a suggestion: it never
@@ -720,33 +720,28 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
     key: v, label: v === 'none' ? t('remediation.triage.none') : t(`remediation.triage.verdict.${v}`), count: aiCounts[v],
   }))
 
-  // Exports exactly what the filters leave (every page, not just the one on screen)
-  const exportCsv = () => {
+  // Exports exactly what the filters leave (every page, not just the one on screen). The server
+  // writes it: every status kept, secrets redacted, cells neutralized for Excel, the export audited.
+  const [exporting, setExporting] = useState(false)
+  const exportCsv = async () => {
     const day = new Date().toISOString().slice(0, 10)
-    // CVE findings: what the row shows (technology, version, WAF, CVSS, KEV, EPSS); other rows leave them empty
-    const cveCols = (r: RemediationFinding): (string | number)[] => {
-      const f = cveFacts(r)
-      if (!f) return Array(9).fill('')
-      return [
-        f.cve, f.technology, f.version, r.alive ? aliveText(r.alive, t) : '', r.waf ? wafText(r.waf, t) : '', f.cvss ?? '',
-        f.kev ? t('remediation.evidenceYes') : t('remediation.evidenceNo'), f.kevAdded ?? '',
-        f.epss != null ? `${(f.epss * 100).toFixed(1)}%` : '',
-      ]
+    const q = new URLSearchParams({ format: 'csv' })
+    const narrowed = (picked: string[], all: readonly string[]) => picked.length !== all.length
+    if (narrowed(statusFilter, STATUS_KEYS)) statusFilter.forEach((v) => q.append('status', v))
+    if (narrowed(categoryFilter, CATEGORY_KEYS)) categoryFilter.forEach((v) => q.append('category', v))
+    if (narrowed(aiFilter, AI_KEYS)) aiFilter.forEach((v) => q.append('ai', v))
+    if (!company && companyPick !== null) companyPick.forEach((v) => q.append('company_id', v))
+    if (assetQuery.trim()) q.set('asset', assetQuery.trim())
+    if (hostFilter) q.set('host', hostFilter)
+    const base = company ? `/api/companies/${company.id}/findings/export` : '/api/companies/findings/export'
+    setExporting(true)
+    try {
+      await downloadFromApi(`${base}?${q}`,
+        `${t('remediation.csv.file')}-${company?.name ?? t('remediation.allCompanies')}-${day}.csv`.replace(/[^\w.-]+/g, '_'))
+    } catch (err) {
+      alert(axios.isAxiosError(err) ? err.response?.data?.detail || err.message : t('reports.downloadError'))
     }
-    const ai = (r: RemediationFinding) => (r.triage ? t(`remediation.triage.verdict.${r.triage.verdict}`) : '')
-    downloadCsv(
-      `${t('remediation.csv.file')}-${company?.name ?? t('remediation.allCompanies')}-${day}.csv`.replace(/[^\w.-]+/g, '_'),
-      [...(company ? [] : ['company']), 'domain', 'host', 'risk', 'category', 'status', 'module', 'finding', 'cve', 'technology', 'version', 'alive', 'waf', 'cvss', 'kev', 'kevSince', 'epss',
-        'ai', 'aiReason', 'notes', 'firstSeen', 'lastSeen', 'fixedAt']
-        .map((k) => t(`remediation.csv.${k}`)),
-      filtered.map((r) => [
-        ...(company ? [] : [r.company ?? '']),
-        r.domain, r.host ?? '', r.risk, t(`remediation.category.${r.category}`, { defaultValue: r.category }),
-        t(`remediation.status.${r.status}`), r.module, r.text, ...cveCols(r),
-        ai(r), r.triage?.reason ?? '', r.notes,
-        r.first_seen_at ?? '', r.last_seen_at ?? '', r.fixed_at ?? '',
-      ]),
-    )
+    setExporting(false)
   }
 
   const th = 'text-left text-[10px] font-semibold text-dark-500 uppercase tracking-wider px-3 py-2'
@@ -919,7 +914,7 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
             </span>
             <button
               onClick={exportCsv}
-              disabled={filtered.length === 0}
+              disabled={filtered.length === 0 || exporting}
               title={t('remediation.exportCsvTitle')}
               className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 border rounded-lg bg-white hover:bg-dark-900 border-dark-700 text-dark-200 disabled:opacity-50"
             >

@@ -338,8 +338,18 @@ def _without_dismissed(results: dict, dismissed: dict | None) -> dict:
     return out
 
 
+SCORED_MODULES = [
+    "whois", "dns", "subdomains", "ports", "ssl", "headers", "email",
+    "tech", "breach", "exposed", "blacklist", "cors", "cookies",
+    "js_secrets", "secret_verification", "waf", "robots", "dnssec",
+    "admin", "tls", "frontend_cve", "cloud_storage", "api_exposure",
+    "wayback", "nuclei", "kev", "mobile_apps", "reverse_ip", "subdomain_eval",
+    "smart_fuzz",
+]
+
+
 def overall_score(results: dict, dismissed: dict | None = None) -> dict:
-    """Compute a global risk score (0-100) and grade (A-F).
+    """Compute a global risk score (0-100) and grade (A-F) of one scan's results.
 
     Category-aware model: findings and module risks are weighted by their
     finding category (vulnerability 100%, misconfiguration 60%, exposure 25%)
@@ -348,26 +358,48 @@ def overall_score(results: dict, dismissed: dict | None = None) -> dict:
     misconfigurations. A domain with only inventory scores 100/A regardless of
     how large its attack surface is.
     """
-    module_names = [
-        "whois", "dns", "subdomains", "ports", "ssl", "headers", "email",
-        "tech", "breach", "exposed", "blacklist", "cors", "cookies",
-        "js_secrets", "secret_verification", "waf", "robots", "dnssec",
-        "admin", "tls", "frontend_cve", "cloud_storage", "api_exposure",
-        "wayback", "nuclei", "kev", "mobile_apps", "reverse_ip", "subdomain_eval",
-        "smart_fuzz",
-    ]
     results = _without_dismissed(results, dismissed)
+    module_risks = {name: results.get(name, {}).get("risk", "low") for name in SCORED_MODULES}
+    lines: list[tuple[str, str, str]] = []
+    for mod_name, mod in results.items():
+        if not isinstance(mod, dict):
+            continue
+        r = mod.get("risk", "low")
+        for finding in mod.get("findings") or []:
+            lines.append((mod_name, line_risk(r, finding), finding_category(mod_name, finding)))
+    return _score(module_risks, lines)
+
+
+def score_findings(findings) -> dict:
+    """The same score and grade as overall_score, over tracked findings instead of one
+    scan's results: `findings` are (module, risk, category) of the lines that count
+    (open ones). A module's risk is its worst scored line, as a scan's module risk is."""
+    module_risks: dict[str, str] = {}
+    lines: list[tuple[str, str, str]] = []
+    for module, risk, category in findings:
+        risk = (risk or "low").lower()
+        category = category if category in FINDING_CATEGORIES else finding_category(module, None)
+        lines.append((module, risk, category))
+        if category != "info" and risk in RISK_ORDER:
+            prev = module_risks.get(module)
+            module_risks[module] = risk if prev is None else max_risk(prev, risk)
+    return _score({name: module_risks.get(name, "low") for name in SCORED_MODULES}, lines)
+
+
+def _score(module_risks: dict[str, str], lines: list[tuple[str, str, str]]) -> dict:
+    """Shared by overall_score and score_findings. `module_risks`: risk of each of
+    SCORED_MODULES; `lines`: (module, line risk, category) of every finding line."""
     weights = MODULE_RISK_POINTS
-    module_risks = [results.get(name, {}).get("risk", "low") for name in module_names]
     # Base: module risks scaled by the module's category weight; info modules
     # contribute 0. The denominator stays the full module list so the scale is
     # comparable with the pre-category model. Tolerate unknown/extended risk
     # levels from modules (e.g. "info") — an exotic value must never crash the
     # aggregation of the other 28.
     avg = sum(
-        weights.get(r, 0) * score_weight(MODULE_FINDING_CATEGORY.get(name, DEFAULT_FINDING_CATEGORY), r)
-        for name, r in zip(module_names, module_risks)
-    ) / len(module_risks)
+        weights.get(module_risks[name], 0)
+        * score_weight(MODULE_FINDING_CATEGORY.get(name, DEFAULT_FINDING_CATEGORY), module_risks[name])
+        for name in SCORED_MODULES
+    ) / len(SCORED_MODULES)
     base = 100 - avg
 
     # Xpanse-style severity model: penalties come from actual findings with
@@ -379,25 +411,20 @@ def overall_score(results: dict, dismissed: dict | None = None) -> dict:
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}   # MODULES affected, per severity
     weighted = {"critical": 0.0, "high": 0.0, "medium": 0.0, "low": 0.0}
     by_category = {"vulnerability": 0, "misconfiguration": 0, "exposure": 0, "info": 0}
-    for mod_name, mod in results.items():
-        if not isinstance(mod, dict):
+    worst_of: dict[str, str] = {}
+    for mod_name, lr, cat in lines:
+        by_category[cat] = by_category.get(cat, 0) + 1
+        if cat == "info" or lr not in counts:
             continue
-        r = mod.get("risk", "low")
-        worst = None
-        for finding in mod.get("findings") or []:
-            cat = finding_category(mod_name, finding)
-            by_category[cat] += 1
-            lr = line_risk(r, finding)
-            if cat == "info" or lr not in counts:
-                continue
-            weighted[lr] += score_weight(cat, lr)
-            if worst is None or RISK_ORDER[lr] > RISK_ORDER[worst]:
-                worst = lr
-        # The displayed count is "modules affected" by their worst scored
-        # line: a module with 45 lines is one medium, not 45. The penalty above
-        # weighs each line by its own severity.
-        if worst is not None:
-            counts[worst] += 1
+        weighted[lr] += score_weight(cat, lr)
+        worst = worst_of.get(mod_name)
+        if worst is None or RISK_ORDER[lr] > RISK_ORDER[worst]:
+            worst_of[mod_name] = lr
+    # The displayed count is "modules affected" by their worst scored
+    # line: a module with 45 lines is one medium, not 45. The penalty above
+    # weighs each line by its own severity.
+    for worst in worst_of.values():
+        counts[worst] += 1
 
     penalty = sum(
         max_points * (1 - math.exp(-weighted[sev] / scale))
@@ -420,7 +447,7 @@ def overall_score(results: dict, dismissed: dict | None = None) -> dict:
     # Overall risk: only non-info modules can raise it — a large but clean
     # inventory must not read as "high risk".
     scored_risks = [
-        r for name, r in zip(module_names, module_risks)
+        module_risks[name] for name in SCORED_MODULES
         if MODULE_FINDING_CATEGORY.get(name, DEFAULT_FINDING_CATEGORY) != "info"
     ]
     overall_risk = max_risk(*scored_risks) if scored_risks else "low"

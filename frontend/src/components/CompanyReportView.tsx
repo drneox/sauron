@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import axios from 'axios'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
@@ -8,6 +8,7 @@ import CveRescanProgress from './CveRescanProgress'
 import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import {
   ArrowLeft,
+  ChevronDown,
   ClipboardCheck,
   Cpu,
   Download,
@@ -28,21 +29,56 @@ import { getToken } from '../auth'
 import { CategoryAxisTick, CategoryChartTooltip, LinkifyText, PAGE_SIZE, Pager, RiskBadge } from './ui'
 
 interface FindingRow {
+  id?: number
   module: string
   finding: string
   risk: 'low' | 'medium' | 'high' | 'critical' | 'info'
   category?: 'vulnerability' | 'misconfiguration' | 'exposure' | 'info'
+  /** The asset that owns it (a host or IP; the apex for a domain-level finding) */
+  host?: string | null
+  status?: 'open' | 'accepted' | 'offline'
   /** Its host is down: listed, but out of the counts */
   offline?: OfflineMark | null
+  /** A domain-level finding that names the asset shown: listed, counted in the domain */
+  related?: boolean
+  /** About the domain as a whole (mail, whois, leaks…): it belongs to no host */
+  domain_level?: boolean
+}
+
+type Sev = 'critical' | 'high' | 'medium' | 'low' | 'info'
+const SEVS: Sev[] = ['critical', 'high', 'medium', 'low', 'info']
+
+/** The consolidated state of one level (company, domain or asset): open findings count */
+interface LevelSummary {
+  grade: string | null
+  score: number | null
+  overall_risk: string | null
+  open: Record<Sev, number>
+  open_total: number
+  accepted: number
+  offline: number
+}
+
+interface HostRow extends LevelSummary {
+  host: string
+  evaluated_at: string | null
 }
 
 interface DomainFindings {
   domain: string
+  /** the hidden domain that holds the IPs no name points to */
+  holder?: boolean
+  /** its latest full scan, to open that scan's report */
   scan_id: string | null
   grade: string | null
   score: number | null
   overall_risk: string | null
+  /** when it, or any of its assets, was last really scanned */
   completed_at: string | null
+  summary: LevelSummary
+  /** how many of `findings` belong to the domain as a whole (not to a host) */
+  domain_findings: number
+  hosts: HostRow[]
   findings: FindingRow[]
 }
 
@@ -56,7 +92,9 @@ interface CompanyFindingsResponse {
   company_id: number
   company_name: string
   generated_at: string
-  totals: { critical: number; high: number; medium: number; low: number; info: number }
+  host: string | null
+  summary: LevelSummary
+  totals: Record<Sev, number>
   category_totals: CategoryTotals
   domains: DomainFindings[]
 }
@@ -78,29 +116,67 @@ interface Props {
 
 const RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
 
-// Full findings list of one domain, severity-sorted (critical first) and
-// paginated with its own local page state.
-function DomainFindingsList({ findings, domain }: { findings: FindingRow[]; domain: string }) {
+// What counts first (open, by severity), then what is only listed: accepted, offline, related
+const heldRank = (f: FindingRow) => (f.related ? 3 : f.offline || f.status === 'offline' ? 2 : f.status === 'accepted' ? 1 : 0)
+
+function FindingsList({ findings, showHost = false }: { findings: FindingRow[]; showHost?: boolean }) {
+  const { t } = useTranslation()
   const [page, setPage] = useState(1)
-  // The ones on hold (host down) go after everything that still counts
-  const sorted = [...findings].sort((a, b) => Number(!!a.offline) - Number(!!b.offline) || (RANK[a.risk] ?? 9) - (RANK[b.risk] ?? 9))
+  const sorted = [...findings].sort((a, b) => heldRank(a) - heldRank(b) || (RANK[a.risk] ?? 9) - (RANK[b.risk] ?? 9))
   const pageItems = sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
-  const baseUrl = `https://${domain}`
   return (
     <div className="space-y-2">
       <ul className="divide-y divide-dark-800">
-        {pageItems.map((f, i) => (
-          <li key={i} className={clsx('py-2 flex items-start gap-3', f.offline && 'opacity-60')}>
-            <RiskBadge risk={f.risk} />
-            <span className="text-[10px] px-1.5 py-0.5 rounded-full border bg-dark-900 text-dark-500 border-dark-700 font-mono whitespace-nowrap">
-              {f.module}
-            </span>
-            <LinkifyText text={f.finding} baseUrl={baseUrl} className="text-sm text-dark-200" />
-            {f.offline && <OfflineTag mark={f.offline} />}
-          </li>
-        ))}
+        {pageItems.map((f, i) => {
+          const held = heldRank(f) > 0
+          return (
+            <li key={f.id ?? i} className={clsx('py-2 flex items-start gap-3', held && 'opacity-60')}>
+              <RiskBadge risk={f.risk} />
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full border bg-dark-900 text-dark-500 border-dark-700 font-mono whitespace-nowrap">
+                {f.module}
+              </span>
+              {showHost && f.host && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded-full border bg-white text-cyber-700 border-cyber-200 font-mono whitespace-nowrap">
+                  {f.host}
+                </span>
+              )}
+              <LinkifyText text={f.finding} baseUrl={`https://${f.host ?? ''}`} className="text-sm text-dark-200 flex-1" />
+              {f.offline && <OfflineTag mark={f.offline} />}
+              {f.status === 'accepted' && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded-full border bg-amber-50 text-amber-700 border-amber-200 font-semibold whitespace-nowrap"
+                      title={t('companyReport.notCounted')}>{t('remediation.status.accepted')}</span>
+              )}
+              {f.related && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded-full border border-dashed bg-white text-dark-500 border-dark-700 font-semibold whitespace-nowrap"
+                      title={t('companyReport.relatedHint')}>{t('companyReport.related')}</span>
+              )}
+            </li>
+          )
+        })}
       </ul>
       <Pager page={page} total={findings.length} onPage={setPage} />
+    </div>
+  )
+}
+
+/** Open findings by severity, then accepted / offline (listed, not counted) */
+function SevCounts({ s, compact = false }: { s: LevelSummary; compact?: boolean }) {
+  const { t } = useTranslation()
+  return (
+    <div className={clsx('flex flex-wrap items-center', compact ? 'gap-2' : 'gap-3')}>
+      {SEVS.map((r) => (
+        <span key={r} className={clsx('inline-flex items-center gap-1', compact ? 'text-[11px]' : 'text-xs')} title={`${s.open[r]} ${r}`}>
+          <RiskBadge risk={r} />
+          <span className="font-mono font-semibold text-dark-200">{s.open[r]}</span>
+        </span>
+      ))}
+      {(s.accepted > 0 || s.offline > 0) && (
+        <span className="text-[11px] text-dark-500" title={t('companyReport.notCounted')}>
+          {s.accepted > 0 && t('companyReport.acceptedN', { count: s.accepted })}
+          {s.accepted > 0 && s.offline > 0 && ' · '}
+          {s.offline > 0 && t('companyReport.offlineN', { count: s.offline })}
+        </span>
+      )}
     </div>
   )
 }
@@ -126,6 +202,73 @@ interface CveReport {
 }
 
 // CVEs that touch the company's hosts: how many, how far remediation is, the worst ones first
+/** What the asset is: the host-level facts of the inventory (not findings) */
+interface HostFacts {
+  host: {
+    kind: string; value: string; domain: string; ips: string[]; http_status: number | null
+    first_seen: string | null; last_seen: string | null; scanned_at: string | null
+    technologies: { name: string; category: string; version?: string | null }[]
+    open_ports: { port: number; service?: string | null }[]
+    endpoints: unknown[]; admin_panels: unknown[]; exposed_files: unknown[]
+  }
+  alive: { status: string; http_status?: number | null; at?: string | null; offline?: unknown } | null
+  waf: { status: string; names: string[]; manual?: boolean } | null
+}
+
+function HostFactsCard({ facts, companyId }: { facts: HostFacts; companyId: number }) {
+  const { t } = useTranslation()
+  const h = facts.host
+  const alive = facts.alive?.status
+  const fact = (label: string, value: React.ReactNode) => (
+    <div className="min-w-0">
+      <div className="text-[11px] text-dark-500">{label}</div>
+      <div className="text-sm text-dark-100 break-words">{value}</div>
+    </div>
+  )
+  const waf = facts.waf
+  return (
+    <div className="card space-y-3">
+      <div className="flex items-center gap-2 flex-wrap">
+        <h3 className="text-[15px] font-semibold tracking-tight text-dark-100 flex-1">{t('companyReport.hostFacts')}</h3>
+        <Link to={`/companies/${companyId}/assets/${encodeURIComponent(h.value)}`} className="text-xs text-cyber-700 hover:underline">
+          {t('companyReport.hostFactsDetail')}
+        </Link>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        {fact(t('companyReport.factKind'), h.kind === 'ip' ? 'IP' : h.domain && h.value.toLowerCase() === h.domain.toLowerCase() ? t('companyReport.factApex') : t('companyReport.factSub'))}
+        {fact(t('companyReport.factDomain'), h.domain || '—')}
+        {fact(t('companyReport.factState'),
+          <span className={clsx(alive === 'up' ? 'text-emerald-600' : alive === 'down' ? 'text-red-600' : 'text-dark-400')}>
+            {t(`companyReport.alive.${alive === 'up' || alive === 'down' ? alive : 'unchecked'}`)}
+            {(facts.alive?.http_status ?? h.http_status) ? ` · HTTP ${facts.alive?.http_status ?? h.http_status}` : ''}
+          </span>)}
+        {fact('WAF', waf?.status === 'yes' ? (waf.names.join(', ') || t('vulnAlerts.waf.yes'))
+          : waf?.status === 'no' ? t('vulnAlerts.waf.no') : t('vulnAlerts.waf.unchecked'))}
+        {fact('IPs', h.ips.length ? <span className="font-mono text-xs">{h.ips.join(', ')}</span> : '—')}
+        {fact(t('companyReport.factPorts'), h.open_ports.length
+          ? <span className="font-mono text-xs">{h.open_ports.map((p) => p.service ? `${p.port}/${p.service}` : String(p.port)).join(', ')}</span> : '—')}
+        {fact(t('companyReport.factFirstSeen'), fmtDate(h.first_seen) ?? '—')}
+        {fact(t('companyReport.factLastScan'), fmtDate(h.scanned_at) ?? '—')}
+      </div>
+      {h.technologies.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[11px] text-dark-500">{t('companyReport.factTech', { count: h.technologies.length })}</div>
+          <div className="flex flex-wrap gap-1.5">
+            {h.technologies.map((tech) => (
+              <span key={`${tech.name}-${tech.version ?? ''}`} className="text-[11px] px-1.5 py-0.5 rounded border border-dark-800 bg-dark-900/40 text-dark-200">
+                {tech.name}{tech.version ? <span className="font-mono text-dark-400"> {tech.version}</span> : null}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="text-[11px] text-dark-500">
+        {t('companyReport.factCounts', { endpoints: h.endpoints.length, admin: h.admin_panels.length, files: h.exposed_files.length })}
+      </div>
+    </div>
+  )
+}
+
 function CveSection({ companyId, companyName, host }: { companyId: number; companyName: string; host: string }) {
   const { t } = useTranslation()
   const [report, setReport] = useState<CveReport | null>(null)
@@ -295,6 +438,129 @@ function CategoryBreakdownCard({ totals }: { totals: CategoryTotals }) {
   )
 }
 
+const fmtDate = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString() : null)
+
+/** One row per asset of a domain; a row opens that asset's own findings */
+function AssetsTable({ hosts, findings, companyId }: { hosts: HostRow[]; findings: FindingRow[]; companyId: number }) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState<string | null>(null)
+  const [page, setPage] = useState(1)
+  const th = 'px-2 py-1.5 text-left text-[10px] uppercase tracking-wider text-dark-500 whitespace-nowrap'
+  const td = 'px-2 py-1.5 text-xs text-dark-300 font-mono'
+  const sorted = [...hosts].sort((a, b) => (b.open.critical - a.open.critical) || (b.open.high - a.open.high)
+    || (b.open_total - a.open_total) || a.host.localeCompare(b.host))
+  const rows = sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+  return (
+    <div className="space-y-2">
+      <table className="w-full">
+        <thead>
+          <tr className="border-b border-dark-800">
+            <th className={th}>{t('companyReport.assetCol')}</th>
+            <th className={th}>{t('companyReport.gradeCol')}</th>
+            {(['critical', 'high', 'medium', 'low'] as Sev[]).map((r) => <th key={r} className={th}><RiskBadge risk={r} /></th>)}
+            <th className={th} title={t('companyReport.notCounted')}>{t('companyReport.heldCol')}</th>
+            <th className={th}>{t('companyReport.lastScanCol')}</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-dark-800">
+          {rows.map((h) => {
+            const mine = findings.filter((f) => !f.related && !f.domain_level && f.host === h.host)
+            const isOpen = open === h.host
+            return (
+              <Fragment key={h.host}>
+                <tr className={clsx(mine.length > 0 && 'cursor-pointer hover:bg-dark-800/40')}
+                    onClick={() => mine.length > 0 && setOpen(isOpen ? null : h.host)}>
+                  <td className="px-2 py-1.5 text-xs">
+                    <span className="inline-flex items-center gap-1">
+                      {mine.length > 0 && <ChevronDown className={clsx('w-3 h-3 text-dark-500 transition-transform', !isOpen && '-rotate-90')} />}
+                      <Link to={`/companies/${companyId}/assets/${encodeURIComponent(h.host)}`} onClick={(e) => e.stopPropagation()}
+                            className="font-mono text-cyber-700 hover:underline break-all">{h.host}</Link>
+                    </span>
+                  </td>
+                  <td className="px-2 py-1.5">
+                    {h.grade
+                      ? <span className={gradeChipSmall(h.grade)} title={h.score != null ? `${h.score}/100` : undefined}>{h.grade}</span>
+                      : <span className="text-[11px] text-dark-500" title={t('companyReport.notEvaluatedHint')}>{t('companyReport.notEvaluated')}</span>}
+                  </td>
+                  {(['critical', 'high', 'medium', 'low'] as Sev[]).map((r) => (
+                    <td key={r} className={clsx(td, h.open[r] === 0 && 'text-dark-600')}>{h.open[r]}</td>
+                  ))}
+                  <td className={clsx(td, 'text-dark-500')}>{h.accepted + h.offline || '—'}</td>
+                  <td className="px-2 py-1.5 text-[11px] text-dark-500 whitespace-nowrap">{fmtDate(h.evaluated_at) ?? '—'}</td>
+                </tr>
+                {isOpen && (
+                  <tr className="bg-dark-900/40">
+                    <td colSpan={8} className="px-4 py-2"><FindingsList findings={mine} /></td>
+                  </tr>
+                )}
+              </Fragment>
+            )
+          })}
+        </tbody>
+      </table>
+      <Pager page={page} total={hosts.length} onPage={setPage} />
+    </div>
+  )
+}
+
+const gradeChipSmall = (g: string | null) => clsx(gradeChipBig(g), '!w-7 !h-7 !text-xs !rounded-lg')
+
+/** A domain: its grade over its own findings and its assets', the domain-level findings, the assets */
+function DomainCard({ d, companyId, onOpenReport }: { d: DomainFindings; companyId: number; onOpenReport: (id: string) => void }) {
+  const { t } = useTranslation()
+  const domainLevel = d.findings.filter((f) => f.domain_level && !f.related)
+  const evaluated = !!d.grade || d.findings.length > 0
+  return (
+    <div className="card space-y-3">
+      <div className="flex items-center gap-3 flex-wrap">
+        <span className={gradeChipBig(d.grade)} title={d.score != null ? `${d.score}/100` : undefined}>{d.grade ?? '—'}</span>
+        <div>
+          <div className="font-mono font-semibold text-dark-100">{d.holder ? t('companyReport.ipsWithoutHost') : d.domain}</div>
+          <div className="text-xs text-dark-500">
+            {d.score != null && <span className="font-mono">{d.score}/100 · </span>}
+            {t('companyReport.assetsN', { count: d.hosts.length })}
+            {' · '}
+            {d.completed_at ? t('companyReport.lastEvaluated', { date: new Date(d.completed_at).toLocaleString() }) : t('companyReport.neverScanned')}
+          </div>
+        </div>
+        {d.overall_risk && d.grade && <RiskBadge risk={d.overall_risk as FindingRow['risk']} />}
+        <span className="flex-1" />
+        <SevCounts s={d.summary} compact />
+        {d.scan_id && (
+          <button onClick={() => onOpenReport(d.scan_id!)} className="btn-secondary inline-flex items-center gap-1.5"
+                  title={t('companyReport.lastFullScanHint')}>
+            <FileWarning className="w-4 h-4" /> {t('companyReport.viewLastFullScan')}
+          </button>
+        )}
+      </div>
+      {!evaluated ? (
+        <p className="text-sm text-dark-500">{t('companyReport.domainNotEvaluated')}</p>
+      ) : (
+        <>
+          {domainLevel.length > 0 && (
+            <div className="space-y-1">
+              <h4 className="text-xs font-semibold text-dark-400 uppercase tracking-wider">
+                {t('companyReport.domainFindings', { count: domainLevel.length })}
+              </h4>
+              <p className="text-[11px] text-dark-500">{t('companyReport.domainFindingsHint')}</p>
+              <FindingsList findings={domainLevel} />
+            </div>
+          )}
+          {d.hosts.length > 0 && (
+            <div className="space-y-1">
+              <h4 className="text-xs font-semibold text-dark-400 uppercase tracking-wider">{t('companyReport.assetsTitle', { count: d.hosts.length })}</h4>
+              <AssetsTable hosts={d.hosts} findings={d.findings} companyId={companyId} />
+            </div>
+          )}
+          {domainLevel.length === 0 && d.hosts.length === 0 && (
+            <p className="text-sm text-dark-500">{t('companyReport.noCurrentFindings')}</p>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 const ASSET_CARDS: { key: keyof AssetSummary; labelKey: string; icon: LucideIcon }[] = [
   { key: 'subdomains', labelKey: 'subdomains', icon: Globe },
   { key: 'ips', labelKey: 'ips', icon: Network },
@@ -313,6 +579,7 @@ export default function CompanyReportView({ company, onBack, onOpenReport }: Pro
   const hostFilter = searchParams.get('host') ?? ''
   const [data, setData] = useState<CompanyFindingsResponse | null>(null)
   const [assets, setAssets] = useState<AssetSummary | null>(null)
+  const [facts, setFacts] = useState<HostFacts | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [downloadingPdf, setDownloadingPdf] = useState(false)
@@ -345,9 +612,12 @@ export default function CompanyReportView({ company, onBack, onOpenReport }: Pro
   const load = async () => {
     setLoading(true)
     setError('')
+    // A host report describes that asset; the company one, the whole inventory
     const [findingsRes, assetsRes] = await Promise.allSettled([
       axios.get<CompanyFindingsResponse>(`/api/companies/${company.id}/findings`, { params: hostFilter ? { host: hostFilter } : {} }),
-      axios.get<{ summary: AssetSummary }>(`/api/companies/${company.id}/assets`),
+      hostFilter
+        ? axios.get<HostFacts>(`/api/companies/${company.id}/hosts/${encodeURIComponent(hostFilter)}`)
+        : axios.get<{ summary: AssetSummary }>(`/api/companies/${company.id}/assets`),
     ])
     if (findingsRes.status === 'fulfilled') {
       setData(findingsRes.value.data)
@@ -355,17 +625,23 @@ export default function CompanyReportView({ company, onBack, onOpenReport }: Pro
       const err = findingsRes.reason
       setError(axios.isAxiosError(err) ? err.response?.data?.detail || err.message : t('companyReport.loadError'))
     }
+    setFacts(null)
+    setAssets(null)
     if (assetsRes.status === 'fulfilled') {
-      setAssets(assetsRes.value.data.summary)
+      if (hostFilter) setFacts(assetsRes.value.data as HostFacts)
+      else setAssets((assetsRes.value.data as { summary: AssetSummary }).summary)
     }
     setLoading(false)
   }
 
   useEffect(() => { load() }, [company.id, hostFilter]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const scanned = data?.domains.filter((d) => d.scan_id) ?? []
-  const scores = scanned.map((d) => d.score).filter((s): s is number => s != null)
-  const avgScore = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null
+  const evaluatedDomains = data?.domains.filter((d) => !d.holder && (d.completed_at || d.findings.length > 0)) ?? []
+  const anything = !!data && data.domains.some((d) => d.completed_at || d.findings.length > 0)
+  const hostDomain = hostFilter ? data?.domains[0] : undefined
+  const hostRow = hostDomain?.hosts[0]
+  const ownFindings = hostDomain?.findings.filter((f) => !f.related) ?? []
+  const relatedFindings = hostDomain?.findings.filter((f) => f.related) ?? []
 
   return (
     <div className="space-y-4">
@@ -375,39 +651,24 @@ export default function CompanyReportView({ company, onBack, onOpenReport }: Pro
           <ArrowLeft className="w-4 h-4" /> {t('common.back')}
         </button>
         <div className="flex-1 min-w-[200px]">
-          <h2 className="text-xl font-semibold tracking-tight text-dark-100">{t('companyReport.reportTitle', { name: company.name })}</h2>
+          <h2 className="text-xl font-semibold tracking-tight text-dark-100">
+            {hostFilter ? t('companyReport.hostReportTitle', { host: hostFilter, name: company.name }) : t('companyReport.reportTitle', { name: company.name })}
+          </h2>
           {hostFilter && (
             <button
               onClick={() => setSearchParams({})}
               title={t('remediation.hostFilterClear')}
               className="mt-1 inline-flex items-center gap-1 rounded-full border border-cyber-300 bg-cyber-50 px-2 py-0.5 font-mono text-xs text-cyber-700 hover:bg-cyber-100"
             >
-              {t('remediation.hostFilter', { host: hostFilter })} ✕
+              {t('companyReport.backToCompany')} ✕
             </button>
           )}
           {data && (
             <div className="text-xs text-dark-500">
-              {t('companyReport.latestPerDomain')} · {t('companyReport.generated', { date: new Date(data.generated_at).toLocaleString() })}
-              {avgScore != null && (
-                <>
-                  {' · '}{t('companyReport.averageScore')}{' '}
-                  <span className="font-mono font-semibold text-dark-200">{avgScore}/100</span>{' '}
-                  {t('companyReport.acrossScanned', { count: scanned.length })}
-                </>
-              )}
+              {t(hostFilter ? 'companyReport.currentStateHost' : 'companyReport.currentState')} · {t('companyReport.generated', { date: new Date(data.generated_at).toLocaleString() })}
             </div>
           )}
         </div>
-        {data && (
-          <div className="flex items-center gap-2">
-            {(['critical', 'high', 'medium', 'low', 'info'] as const).map((r) => (
-              <span key={r} className="inline-flex items-center gap-1.5 text-xs">
-                <RiskBadge risk={r} />
-                <span className="font-mono font-semibold text-dark-200">{data.totals[r]}</span>
-              </span>
-            ))}
-          </div>
-        )}
         <Link
           to={`/companies/${company.id}/remediations${hostFilter ? `?host=${encodeURIComponent(hostFilter)}` : ''}`}
           className="btn-secondary inline-flex items-center gap-1.5"
@@ -417,7 +678,7 @@ export default function CompanyReportView({ company, onBack, onOpenReport }: Pro
         </Link>
         <button
           onClick={handleDownloadPdf}
-          disabled={downloadingPdf}
+          disabled={downloadingPdf || !anything}
           className="btn-secondary inline-flex items-center gap-1.5 disabled:opacity-50"
         >
           <Download className="w-4 h-4" /> {t('companyReport.downloadPdf')}
@@ -443,70 +704,62 @@ export default function CompanyReportView({ company, onBack, onOpenReport }: Pro
         </div>
       )}
 
-      {data && scanned.length === 0 && !error && (
+      {data && !anything && !error && (
         <div className="card text-center text-dark-500 py-12 text-sm space-y-3">
           <ScanSearch className="w-8 h-8 mx-auto text-dark-600" />
-          <p>{t('companyReport.noScans')}</p>
-          <p className="text-xs">{t('companyReport.noScansHint')}</p>
+          <p>{t(hostFilter ? 'companyReport.hostNotEvaluated' : 'companyReport.nothingEvaluated')}</p>
+          <p className="text-xs">{t(hostFilter ? 'companyReport.hostNotEvaluatedHint' : 'companyReport.nothingEvaluatedHint')}</p>
         </div>
       )}
 
-      {data && scanned.length > 0 && <CategoryBreakdownCard totals={data.category_totals} />}
+      {/* The level shown: its grade (scoring model over its open findings) and what it holds */}
+      {data && anything && (
+        <div className="card flex flex-wrap items-center gap-4">
+          <span className={clsx(gradeChipBig(data.summary.grade), '!w-16 !h-16 !text-3xl')}>{data.summary.grade ?? '—'}</span>
+          <div className="space-y-1 flex-1 min-w-[220px]">
+            <div className="text-sm text-dark-200">
+              {data.summary.score != null && <span className="font-mono font-semibold">{data.summary.score}/100 · </span>}
+              {t('companyReport.openN', { count: data.summary.open_total })}
+              {!hostFilter && <> · {t('companyReport.domainsEvaluated', { evaluated: evaluatedDomains.length, total: data.domains.filter((d) => !d.holder).length })}</>}
+            </div>
+            <p className="text-[11px] text-dark-500">{t(hostFilter ? 'companyReport.hostHint' : 'companyReport.consolidatedHint')}</p>
+          </div>
+          <SevCounts s={data.summary} />
+        </div>
+      )}
+
+      {hostFilter && facts && <HostFactsCard facts={facts} companyId={company.id} />}
+
+      {data && anything && <CategoryBreakdownCard totals={data.category_totals} />}
       {data && <CveSection companyId={company.id} companyName={company.name} host={hostFilter} />}
 
-      {/* Per-domain cards */}
-      {data?.domains.map((d) => {
-        const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 }
-        for (const f of d.findings) {
-          if (f.risk in counts) counts[f.risk]++
-        }
-        return (
-          <div key={d.domain} className="card space-y-3">
-            <div className="flex items-center gap-3 flex-wrap">
-              <span className={gradeChipBig(d.grade)}>{d.grade ?? '—'}</span>
-              <div>
-                <div className="font-mono font-semibold text-dark-100">{d.domain}</div>
-                <div className="text-xs text-dark-500">
-                  {d.score != null && <span className="font-mono">{d.score}/100 · </span>}
-                  {d.completed_at
-                    ? t('companyReport.scannedAt', { date: new Date(d.completed_at).toLocaleString() })
-                    : t('companyReport.neverScanned')}
-                </div>
-              </div>
-              {d.overall_risk && <RiskBadge risk={d.overall_risk as FindingRow['risk']} />}
-              <span className="flex-1" />
-              {d.scan_id && (
-                <div className="flex items-center gap-2">
-                  {(['critical', 'high', 'medium', 'low', 'info'] as const).map((r) => (
-                    <span key={r} className="inline-flex items-center gap-1 text-[11px]" title={`${counts[r]} ${r}`}>
-                      <RiskBadge risk={r} />
-                      <span className="font-mono font-semibold text-dark-200">{counts[r]}</span>
-                    </span>
-                  ))}
-                </div>
-              )}
-              {d.scan_id && (
-                <button
-                  onClick={() => onOpenReport(d.scan_id!)}
-                  className="btn-secondary inline-flex items-center gap-1.5"
-                >
-                  <FileWarning className="w-4 h-4" /> {t('companyReport.viewFullReport')}
-                </button>
-              )}
-            </div>
-            {!d.scan_id ? (
-              <p className="text-sm text-dark-500">{t('companyReport.noDomainScans')}</p>
-            ) : d.findings.length === 0 ? (
-              <p className="text-sm text-dark-500">{t('companyReport.noFindings')}</p>
-            ) : (
-              <DomainFindingsList findings={d.findings} domain={d.domain} />
-            )}
+      {/* One asset: its own findings (they count), then the domain-level ones that name it */}
+      {hostFilter && hostDomain && (
+        <div className="card space-y-3">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-[15px] font-semibold tracking-tight text-dark-100 flex-1">
+              {t('companyReport.hostFindings', { host: hostFilter })}
+            </h3>
+            {hostRow?.evaluated_at && <span className="text-xs text-dark-500">{t('companyReport.lastEvaluated', { date: new Date(hostRow.evaluated_at).toLocaleString() })}</span>}
           </div>
-        )
-      })}
+          {ownFindings.length > 0 ? <FindingsList findings={ownFindings} /> : <p className="text-sm text-dark-500">{t('companyReport.noCurrentFindings')}</p>}
+          {relatedFindings.length > 0 && (
+            <div className="space-y-1 pt-2 border-t border-dark-800">
+              <h4 className="text-xs font-semibold text-dark-400 uppercase tracking-wider">{t('companyReport.relatedTitle', { count: relatedFindings.length })}</h4>
+              <p className="text-[11px] text-dark-500">{t('companyReport.relatedHint')}</p>
+              <FindingsList findings={relatedFindings} />
+            </div>
+          )}
+        </div>
+      )}
 
-      {/* Asset inventory summary */}
-      {assets && (
+      {/* Company: one card per domain (and the IPs no name points to) */}
+      {!hostFilter && data?.domains.map((d) => (
+        <DomainCard key={d.domain} d={d} companyId={company.id} onOpenReport={onOpenReport} />
+      ))}
+
+      {/* Asset inventory summary (company report only) */}
+      {!hostFilter && assets && (
         <div className="card space-y-3">
           <div className="flex items-center gap-2">
             <h3 className="text-[15px] font-semibold tracking-tight text-dark-100 flex-1">

@@ -4,8 +4,8 @@ import { useTranslation } from 'react-i18next'
 import { ChevronDown, Download, FileText } from 'lucide-react'
 import { downloadFromApi } from './ui'
 
-export type ReportKind = 'hosts' | 'ips' | 'technologies' | 'ports' | 'endpoints' | 'admin_panels' | 'exposed_files' | 'apps' | 'cves'
-const KINDS: ReportKind[] = ['hosts', 'ips', 'technologies', 'ports', 'endpoints', 'admin_panels', 'exposed_files', 'apps', 'cves']
+export type ReportKind = 'hosts' | 'ips' | 'technologies' | 'ports' | 'endpoints' | 'admin_panels' | 'exposed_files' | 'apps' | 'cves' | 'findings'
+const KINDS: ReportKind[] = ['hosts', 'ips', 'technologies', 'ports', 'endpoints', 'admin_panels', 'exposed_files', 'apps', 'cves', 'findings']
 
 /** The report of what the list below shows (null when that category has none) */
 export const reportOfCategory = (category: string): ReportKind | null => ({

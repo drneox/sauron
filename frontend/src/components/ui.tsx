@@ -160,7 +160,8 @@ export function downloadCsv(
 ) {
   const esc = (v: string | number | null | undefined): string => {
     if (v == null) return ''
-    const s = String(v)
+    // A text cell starting with = + - @ would run as a formula in Excel/Sheets: neutralize it
+    const s = typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? `'${v}` : String(v)
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
   }
   const csv = [headers, ...rows].map((r) => r.map(esc).join(',')).join('\r\n')
