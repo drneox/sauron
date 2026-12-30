@@ -24,12 +24,12 @@ def _dom(id_, domain, company_id):
     return SimpleNamespace(id=id_, domain=domain, company_id=company_id)
 
 
-def _resolve(domains, assets, host):
+def _resolve(domains, assets, host, company_id=None):
     domain_model = SimpleNamespace(filter=lambda **kw: _Query([d for d in domains if d.domain == kw["domain"]]))
     asset_model = SimpleNamespace(
         filter=lambda **kw: _Query([a for a in assets if a.value == kw["value"]]))
     with mock.patch.object(main, "Domain", domain_model), mock.patch.object(main, "Asset", asset_model):
-        return asyncio.run(main._resolve_host_domain(host))
+        return asyncio.run(main._resolve_host_domain(host, company_id))
 
 
 class ResolveHostDomainTests(unittest.TestCase):
@@ -57,6 +57,16 @@ class ResolveHostDomainTests(unittest.TestCase):
     def test_between_two_owned_rows_the_newest_wins(self):
         a, b = _dom(29, "shared.example", 13), _dom(77, "shared.example", 38)
         self.assertIs(_resolve([a, b], [], "shared.example"), b)
+
+
+    def test_a_host_in_two_companies_goes_to_the_company_it_was_launched_from(self):
+        a, b = _dom(29, "shared.example", 13), _dom(77, "other.example", 38)
+        assets = [SimpleNamespace(value="app.shared.example", domain=a),
+                  SimpleNamespace(value="app.shared.example", domain=b)]
+        self.assertIs(_resolve([a, b], assets, "app.shared.example", company_id=13), a)
+        self.assertIs(_resolve([a, b], assets, "app.shared.example", company_id=38), b)
+        # a company that does not hold it changes nothing
+        self.assertIs(_resolve([a, b], assets, "app.shared.example", company_id=99), b)
 
 
 if __name__ == "__main__":
