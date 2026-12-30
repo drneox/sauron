@@ -81,6 +81,29 @@ class ScanHistoryPageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(total)
         self.assertEqual(len(rows), 31)
 
+    async def test_a_scan_that_just_ended_is_not_listed_at_zero(self):
+        # Done in memory (its report is already served) while the row still says running at 0%
+        await Scan.create(id="end1", domain=self.dom, kind="full", status="running", progress=0,
+                          started_at=T0 + timedelta(days=50))
+        main.SCANS["end1"] = {"scan_id": "end1", "domain": "example.com", "status": "completed", "progress": 100,
+                              "kind": "full", "started_at": (T0 + timedelta(days=50)).isoformat(),
+                              "completed_at": (T0 + timedelta(days=50, hours=1)).isoformat(),
+                              "result": {"scorecard": {"grade": "B"}}}
+        rows, _ = await self.page(limit=5)
+        row = next(r for r in rows if r["scan_id"] == "end1")
+        self.assertEqual((row["status"], row["progress"], row["grade"]), ("completed", 100, "B"))
+        rows, _ = await self.page()
+        row = next(r for r in rows if r["scan_id"] == "end1")
+        self.assertEqual((row["status"], row["progress"]), ("completed", 100))
+
+    async def test_active_lists_only_scans_in_flight(self):
+        self.live("q1")
+        self.live("r1", "running", day=101)
+        main.SCANS["c1"] = {"scan_id": "c1", "domain": "example.com", "status": "completed", "progress": 100,
+                            "kind": "full", "started_at": T0.isoformat(), "domain_id": self.dom.id}
+        rows = await main.list_scans(Response(), domain=None, limit=None, offset=0, active=True)
+        self.assertEqual([r["scan_id"] for r in rows], ["r1", "q1"])
+
     async def test_beyond_the_last_page_is_empty(self):
         rows, total = await self.page(limit=10, offset=100)
         self.assertEqual((rows, total), ([], "30"))

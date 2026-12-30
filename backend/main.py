@@ -3572,7 +3572,7 @@ async def get_scan(scan_id: str, req: Request):
 
 def _scan_row_db(s: Scan) -> dict:
     target = s.scan_target or s.domain.domain
-    return {
+    row = {
         "scan_id": s.id,
         "domain": s.domain.domain,
         "target": target,
@@ -3584,13 +3584,23 @@ def _scan_row_db(s: Scan) -> dict:
         "kind": s.kind or (s.result or {}).get("kind", "full"),
         "note": ((s.result or {}).get("interrupted") or {}).get("reason"),
         "requeued_as": ((s.result or {}).get("interrupted") or {}).get("requeued_as"),
+        "domain_id": s.domain_id,
     }
+    # A scan that just ended is done in memory (its report is served from there) while its
+    # row still says "running" at 0% until the post-processing writes it (findings, alerts,
+    # learned paths): the history shows what the memory says, not the stale row.
+    mem = SCANS.get(s.id)
+    if mem is not None and mem.get("status") == "completed" and s.status in ("queued", "running"):
+        row.update(status="completed", progress=100, completed_at=mem.get("completed_at"),
+                   grade=((mem.get("result") or {}).get("scorecard") or {}).get("grade"))
+    return row
 
 
 def _scan_row_live(s: dict) -> dict:
     return {
         "scan_id": s["scan_id"],
         "domain": s["domain"],
+        "domain_id": s.get("domain_id"),
         "target": s["domain"],
         "status": s["status"],
         "progress": s["progress"],
@@ -3614,13 +3624,20 @@ async def list_scans(
     domain: str | None = Query(default=None),
     limit: int | None = Query(default=None, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    active: bool = Query(default=False),
 ):
     """Scan history, newest first, in-flight scans on top.
+
+    With `active=true` only the scans queued or running right now (from memory, no
+    database read): what the dashboard polls to know whether to refresh.
 
     With `limit` it returns one page and the total in the X-Total-Count header
     (the History view). Without it the whole list comes back, which the
     dashboard and the host detail still rely on."""
     wanted = domain.strip().lower() if domain else None
+
+    if active is True:   # (a direct call without it gets the Query default, not False)
+        return [_scan_row_live(s) for s in _live_scans(wanted)]
 
     if limit is not None:
         live = _live_scans(wanted)
@@ -5309,7 +5326,7 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
         "findings_by_severity": {"critical": 0, "high": 0, "medium": 0, "low": 0},
         "findings_by_category": {"vulnerability": 0, "misconfiguration": 0, "exposure": 0, "info": 0},
         "per_company": [], "surface_timeline": [], "rating_trend": [], "remediation": [],
-        "assets_per_company": [], "coverage": None,
+        "assets_per_company": [], "coverage": None, "scans_per_company": [],
     }
     if not domain_ids:
         return empty
@@ -5320,11 +5337,12 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
     rating_trend: list[dict] = []
 
     for d in domains:
+        # Only the scorecards: a whole Scan row carries its full result (megabytes per domain)
         latest = await Scan.filter(domain_id=d.id, status="completed",
                                    kind__in=["full", "discover"]) \
-            .order_by("-completed_at", "-started_at").first()
-        if latest and latest.scorecard:
-            sc = latest.scorecard
+            .order_by("-completed_at", "-started_at").first().values("scorecard")
+        if latest and latest.get("scorecard"):
+            sc = latest["scorecard"]
             sev = sc.get("findings_by_severity") or {}
             cat = sc.get("findings_by_category") or {}
             cid = d.company_id
@@ -5341,12 +5359,13 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
             pc["score"] = sc.get("score")
             pc["grade"] = sc.get("grade")
         # Rating trend: one point per scan with a score
-        async for s in Scan.filter(domain_id=d.id, status="completed", kind="full").order_by("completed_at"):
-            sc = s.scorecard or {}
-            if sc.get("score") is None or not s.completed_at:
+        for completed_at, sc in await Scan.filter(domain_id=d.id, status="completed", kind="full") \
+                .order_by("completed_at").values_list("completed_at", "scorecard"):
+            sc = sc or {}
+            if sc.get("score") is None or not completed_at:
                 continue
             rating_trend.append({
-                "date": s.completed_at.date().isoformat(),
+                "date": completed_at.date().isoformat(),
                 "company": comp_map.get(d.company_id, "?"),
                 "score": sc.get("score"),
             })
@@ -5394,6 +5413,9 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
         rm[f.status if f.status in rm else "open"] += 1
 
     coverage = await _scan_coverage(domains, subdomain_values, ip_hostnames)
+    scans_per_company = _scans_per_company(
+        await Scan.filter(domain_id__in=domain_ids).values_list("domain_id", "kind", "status", "started_at"),
+        dom_to_company, comp_map, datetime.now(timezone.utc))
     category_timeline = _category_timeline(await Finding.filter(domain_id__in=domain_ids).values_list(
         "category", "status", "first_seen_at", "fixed_at", "offline_since"))
 
@@ -5408,7 +5430,41 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
         "rating_trend": rating_trend,
         "remediation": sorted(remediation_map.values(), key=lambda r: r["company"]),
         "assets_per_company": sorted(assets_per_company.values(), key=lambda p: p["company"]),
+        "scans_per_company": scans_per_company,
     }
+
+
+SCAN_COUNT_KINDS = ("full", "host", "module", "discover", "agent")
+SCAN_FAILED_STATUSES = ("failed", "error", "interrupted")
+
+
+def _scans_per_company(rows, dom_to_company: dict[int, int], comp_map: dict[int, str],
+                       now: datetime, recent_days: int = 30) -> list[dict]:
+    """How many scans each company has had: in all, in the last `recent_days`, by kind
+    (full, host, module, discovery, agent), how many failed or were interrupted, and when
+    the last one started. `rows` are (domain_id, kind, status, started_at)."""
+    since = now - timedelta(days=recent_days)
+    out: dict[int, dict] = {}
+    for domain_id, kind, status, started_at in rows:
+        cid = dom_to_company.get(domain_id)
+        if cid is None:
+            continue
+        e = out.setdefault(cid, {"company": comp_map.get(cid, "?"), "company_id": cid, "total": 0, "recent": 0,
+                                 "failed": 0, "running": 0, "last_at": None, **{k: 0 for k in SCAN_COUNT_KINDS}})
+        e["total"] += 1
+        k = kind if kind in SCAN_COUNT_KINDS else "full"
+        e[k] += 1
+        if status in SCAN_FAILED_STATUSES:
+            e["failed"] += 1
+        elif status in ("queued", "running"):
+            e["running"] += 1
+        if started_at is not None:
+            at = started_at if started_at.tzinfo else started_at.replace(tzinfo=timezone.utc)
+            if at >= since:
+                e["recent"] += 1
+            if e["last_at"] is None or at.isoformat() > e["last_at"]:
+                e["last_at"] = at.isoformat()
+    return sorted(out.values(), key=lambda e: (-e["total"], e["company"]))
 
 
 @app.get("/api/companies/{company_id}/report.pdf")
