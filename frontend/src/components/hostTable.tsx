@@ -1,10 +1,11 @@
-import { Fragment, useEffect, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import axios from 'axios'
 import { Link, useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
 import { useTranslation } from 'react-i18next'
 import { HostAsset, HostKind, WithCompany } from '../types/report'
-import { RiskBadge, pathUrl } from './ui'
+import { PAGE_SIZE, Pager, RiskBadge, pathUrl } from './ui'
+import { hostSearch } from './hostSearch'
 import { gradeChipColor } from './assetTable'
 import { SourceChip } from './assetTable'
 import { aliveText, type AliveInfo } from './RemediationView'
@@ -26,12 +27,18 @@ export type HostFilter =
   | 'exposed_files'
   | 'ports'
 
-// Scan-state filter of the host list: every host, never scanned, or not scanned for STALE_DAYS
-export type ScanFilter = 'all' | 'never' | 'stale'
+// Scan-state filter of the host list: every host, never scanned, not scanned for STALE_DAYS,
+// or confirmed down. "never" and "stale" leave out the hosts that are down: they cannot be
+// scanned until they answer, and the coverage bars count them apart (the grey part).
+export type ScanFilter = 'all' | 'never' | 'stale' | 'offline'
 export const STALE_DAYS = 30
+
+export const isOffline = (host: HostAsset): boolean => !!host.alive?.offline
 
 export function hostMatchesScan(host: HostAsset, filter: ScanFilter, staleDays = STALE_DAYS): boolean {
   if (filter === 'all') return true
+  if (filter === 'offline') return isOffline(host)
+  if (isOffline(host)) return false
   if (filter === 'never') return !host.scanned_at
   if (!host.scanned_at) return true
   return Date.now() - new Date(host.scanned_at).getTime() > staleDays * 86_400_000
@@ -317,17 +324,21 @@ export function HostTable({ hosts, filter, search, showCompany = false, scanFilt
 }) {
   const { t } = useTranslation()
   const [expanded, setExpanded] = useState<string | null>(null)
+  const [page, setPage] = useState(1)
   const q = search.trim().toLowerCase()
+  const matches = useMemo(() => hostSearch(search, hosts.map((h) => h.value)), [search, hosts])
   const rows = hosts
     .filter((h) => hostMatchesFilter(h, filter))
     // The "hosts" list under a scan filter is the coverage figure's population: names, not IPs (those have their own filter)
     .filter((h) => hostMatchesScan(h, scanFilter) && !(scanFilter !== 'all' && filter === 'hosts' && h.kind === 'ip'))
-    .filter((h) => !q || h.value.toLowerCase().includes(q)
-      || (h.ips ?? []).some((ip) => ip.includes(q))
-      || (h.technologies ?? []).some((tech) => tech.name.toLowerCase().includes(q)))
+    .filter((h) => matches(h.value, [...(h.ips ?? []), ...(h.technologies ?? []).map((tech) => tech.name)]))
+  // A new filter or search starts again from the first page
+  useEffect(() => { setPage(1) }, [search, filter, scanFilter, hosts.length])
+  const pageRows = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
   const cols = (showCompany ? 11 : 10) + (canScan ? 1 : 0)
 
   return (
+    <>
     <table className="w-full">
       <thead>
         <tr>
@@ -352,7 +363,7 @@ export function HostTable({ hosts, filter, search, showCompany = false, scanFilt
               {q ? t('hosts.emptyFiltered') : t('hosts.empty')}
             </td>
           </tr>
-        ) : rows.map((h) => {
+        ) : pageRows.map((h) => {
           const key = `${h.company ?? ''}:${h.value}`
           const open = expanded === key
           const detailTo = h.companyId != null
@@ -455,5 +466,12 @@ export function HostTable({ hosts, filter, search, showCompany = false, scanFilt
         })}
       </tbody>
     </table>
+    {rows.length > PAGE_SIZE && (
+      <div className="flex items-center justify-between gap-3 px-3 py-2 border-t border-dark-800 text-[11px] text-dark-500">
+        <span>{t('hosts.pageCount', { from: (page - 1) * PAGE_SIZE + 1, to: Math.min(page * PAGE_SIZE, rows.length), total: rows.length })}</span>
+        <Pager page={page} total={rows.length} onPage={setPage} />
+      </div>
+    )}
+    </>
   )
 }

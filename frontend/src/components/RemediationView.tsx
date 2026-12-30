@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { Company } from '../types/report'
 import { LinkifyText, PAGE_SIZE, Pager, RiskBadge, SkeletonTable, downloadCsv } from './ui'
+import { hostSearch } from './hostSearch'
 
 /** AI triage suggestion stored beside a finding. Only a suggestion: it never
  * changes the status or the score; a person accepts it or ignores it. */
@@ -583,16 +584,18 @@ export default function RemediationView({ company, readOnly = false, onBack }: P
   const assetOptions = useMemo(() => {
     const counts = new Map<string, number>()
     rows.forEach((r) => { const h = r.host ?? r.domain; counts.set(h, (counts.get(h) ?? 0) + 1) })
-    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 200).map(([h]) => h)
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([h]) => h)
   }, [rows])
+  // Same rules as the host list: an exact host name is that host only (not its subdomains),
+  // "*.acme.com" its subdomains, any other text (a CVE, a word) is searched by substring
+  const assetMatch = useMemo(() => hostSearch(assetQuery, assetOptions), [assetQuery, assetOptions])
   // Every filter as a test on one row. The boxes of a filter count the rows that pass all the
   // OTHER filters (a funnel): pick a company and the statuses, types and verdicts show that
   // company's numbers, while the boxes of the company filter itself keep showing every company.
   const passes = {
     status: (r: Row) => statusFilter.includes(r.status),
     company: (r: Row) => company != null || companyPick === null || companyPick.includes(String(r.companyId)),
-    asset: (r: Row) => !assetNeedle || (r.host ?? r.domain).toLowerCase().includes(assetNeedle)
-      || r.domain.toLowerCase().includes(assetNeedle) || r.text.toLowerCase().includes(assetNeedle),
+    asset: (r: Row) => !assetNeedle || assetMatch(r.host ?? r.domain, [r.domain, r.text]),
     category: (r: Row) => categoryFilter.includes(r.category),
     ai: (r: Row) => aiFilter.includes(aiKeyOf(r)),
   }

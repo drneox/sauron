@@ -57,6 +57,8 @@ interface Analytics {
   rating_trend: { date: string; company: string; score: number }[]
   remediation: { company: string; open: number; accepted: number; fixed: number; false_positive?: number; offline?: number }[]
   assets_per_company: Record<string, string | number>[]
+  /** Scans per company: in all, in the last 30 days, by kind, failed/interrupted, in flight, last start */
+  scans_per_company?: ScanCount[]
   coverage: {
     days: number
     /** offline: every host confirmed down; *_offline: how many of the scanned ones are down */
@@ -68,12 +70,85 @@ interface Analytics {
   category_timeline?: { date: string; vulnerability: number; misconfiguration: number; exposure: number; info: number }[]
 }
 
+interface ScanCount {
+  company: string; company_id: number; total: number; recent: number; failed: number; running: number
+  last_at: string | null; full: number; host: number; module: number; discover: number; agent: number
+}
+const SCAN_KIND_KEYS = ['full', 'host', 'module', 'discover', 'agent'] as const
+const SCANS_SHOWN = 10
+
+/** A table, not a chart: the figures are what one reads ("how many scans did X have?") */
+function ScansPerCompany({ rows }: { rows: ScanCount[] }) {
+  const { t } = useTranslation()
+  const [all, setAll] = useState(false)
+  const shown = all ? rows : rows.slice(0, SCANS_SHOWN)
+  const sum = (k: keyof ScanCount) => rows.reduce((n, r) => n + (Number(r[k]) || 0), 0)
+  const kinds = SCAN_KIND_KEYS.filter((k) => sum(k) > 0)
+  const th = 'px-2 py-1 text-[10px] font-semibold text-dark-500 uppercase tracking-wider text-right whitespace-nowrap'
+  const td = 'px-2 py-1 text-xs text-dark-300 tabular-nums text-right'
+  return (
+    <div className="border border-dark-800 rounded-xl p-3 md:col-span-2">
+      <div className="flex items-baseline justify-between gap-2 mb-2">
+        <h4 className="text-xs font-semibold text-dark-500 uppercase tracking-wider">{t('analytics.scans.title')}</h4>
+        <span className="text-[11px] text-dark-500 tabular-nums">
+          {t('analytics.scans.summary', { total: sum('total').toLocaleString(), recent: sum('recent').toLocaleString() })}
+        </span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full">
+          <thead>
+            <tr className="border-b border-dark-800">
+              <th className={clsxLeft(th)}>{t('analytics.scans.company')}</th>
+              <th className={th}>{t('analytics.scans.total')}</th>
+              <th className={th} title={t('analytics.scans.recentTitle')}>{t('analytics.scans.recent')}</th>
+              {kinds.map((k) => <th key={k} className={th}>{t(`analytics.scans.kind.${k}`)}</th>)}
+              <th className={th} title={t('analytics.scans.failedTitle')}>{t('analytics.scans.failed')}</th>
+              <th className={th}>{t('analytics.scans.last')}</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-dark-800">
+            {shown.map((r) => (
+              <tr key={r.company_id}>
+                <td className="px-2 py-1 text-xs text-dark-200 font-semibold break-all">
+                  {r.company}
+                  {r.running > 0 && <span className="ml-1.5 text-[10px] text-cyber-700 font-normal animate-pulse">{t('analytics.scans.running', { count: r.running })}</span>}
+                </td>
+                <td className={clsxStrong(td)}>{r.total.toLocaleString()}</td>
+                <td className={td}>{r.recent.toLocaleString()}</td>
+                {kinds.map((k) => <td key={k} className={td}>{r[k] ? r[k].toLocaleString() : '—'}</td>)}
+                <td className={r.failed ? `${td} text-amber-700` : td}>{r.failed ? r.failed.toLocaleString() : '—'}</td>
+                <td className={`${td} whitespace-nowrap`} title={r.last_at ?? undefined}>{r.last_at ? new Date(r.last_at).toLocaleDateString() : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {rows.length > SCANS_SHOWN && (
+        <button onClick={() => setAll(!all)} className="mt-1 text-[11px] text-cyber-700 hover:underline">
+          {all ? t('analytics.scans.less') : t('analytics.scans.more', { count: rows.length })}
+        </button>
+      )}
+    </div>
+  )
+}
+const clsxLeft = (c: string) => c.replace('text-right', 'text-left')
+const clsxStrong = (c: string) => `${c} font-semibold text-dark-200`
+
 const pct = (n: number, total: number) => (total > 0 ? Math.round((n / total) * 100) : 0)
 
-function CoverageBar({ label, hint, value, total, color, action, offline = 0, scannedOffline = 0, pendingKey = 'pending' }: {
+// Three parts of a coverage bar that do not overlap: scanned and online | offline | left to scan.
+// The links under the bar count with the same figures, so "N left" says what the bar says.
+function coverageParts(value: number, total: number, offline = 0, scannedOffline = 0) {
+  const online = Math.max(0, value - scannedOffline)
+  return { online, pending: Math.max(0, total - online - offline) }
+}
+
+type BarAction = { text: string; onClick: () => void }
+
+function CoverageBar({ label, hint, value, total, color, actions = [], offline = 0, scannedOffline = 0, pendingKey = 'pending' }: {
   label: string; hint?: string; value: number; total: number; color: string
-  /** A link under the bar: opens the list of what the bar leaves out */
-  action?: { text: string; onClick: () => void }
+  /** Links under the bar: open the list of what the bar leaves out */
+  actions?: BarAction[]
   /** Every one that is offline (confirmed down), scanned or not: the grey part */
   offline?: number
   /** How many of the scanned (`value`) are offline: they move from the coloured part to the grey one */
@@ -82,9 +157,7 @@ function CoverageBar({ label, hint, value, total, color, action, offline = 0, sc
   pendingKey?: string
 }) {
   const { t } = useTranslation()
-  // Three parts that do not overlap: scanned and online | offline | left to scan
-  const online = Math.max(0, value - scannedOffline)
-  const pending = Math.max(0, total - online - offline)
+  const { online, pending } = coverageParts(value, total, offline, scannedOffline)
   const p = pct(online, total)
   const po = offline > 0 ? Math.max(1, Math.min(100 - p, pct(offline, total))) : 0
   return (
@@ -106,8 +179,12 @@ function CoverageBar({ label, hint, value, total, color, action, offline = 0, sc
         )}
         {' '}· {t(`analytics.coverage.${pendingKey}`, { count: pending.toLocaleString(), pct: pct(pending, total) })}
       </div>
-      {action && (
-        <button onClick={action.onClick} className="mt-1 text-[11px] text-cyber-700 hover:underline">{action.text}</button>
+      {actions.length > 0 && (
+        <div className="mt-1 flex flex-wrap gap-x-3 text-[11px]">
+          {actions.map((a) => (
+            <button key={a.text} onClick={a.onClick} className="text-cyber-700 hover:underline">{a.text}</button>
+          ))}
+        </div>
       )}
     </div>
   )
@@ -224,7 +301,7 @@ function AutoCoverageLine({ canControl }: { canControl: boolean }) {
 export default function DashboardAnalytics({ companyId, domain = null, onShowHosts, canControl = false }: {
   companyId: number | null
   domain?: string | null
-  onShowHosts?: (mode: 'never' | 'stale', kind?: 'hosts' | 'ips') => void
+  onShowHosts?: (mode: 'never' | 'stale' | 'offline', kind?: 'hosts' | 'ips') => void
   canControl?: boolean
 }) {
   const { t } = useTranslation()
@@ -276,9 +353,21 @@ export default function DashboardAnalytics({ companyId, domain = null, onShowHos
   const hasRatings = ratingRows.length > 1
   const hasRemediation = data.remediation.length > 0
   const hasAssetsPerCompany = data.assets_per_company.length > 1
+  const scanCounts = data.scans_per_company ?? []
+  const hasScans = scanCounts.length > 0
   const cov = data.coverage
   const hasCoverage = !!cov && cov.hosts.total > 0
-  if (!hasCoverage && !hasFindings && !hasSurface && !hasRatings && !hasRemediation && !hasAssetsPerCompany) return null
+  const neverHosts = cov ? coverageParts(cov.hosts.scanned, cov.hosts.total, cov.hosts.offline, cov.hosts.scanned_offline).pending : 0
+  const staleHosts = cov ? coverageParts(cov.hosts.recent, cov.hosts.total, cov.hosts.offline, cov.hosts.recent_offline).pending : 0
+  const neverIps = cov ? coverageParts(cov.ips.scanned, cov.ips.total, cov.ips.offline, cov.ips.scanned_offline).pending : 0
+  const barActions = (pending: number, offline: number, showPending: () => void, showOffline: () => void): BarAction[] => {
+    if (!onShowHosts) return []
+    const out: BarAction[] = []
+    if (pending > 0) out.push({ text: t('analytics.coverage.showNever', { count: pending.toLocaleString() }), onClick: showPending })
+    if (offline > 0) out.push({ text: t('analytics.coverage.showOffline', { count: offline.toLocaleString() }), onClick: showOffline })
+    return out
+  }
+  if (!hasCoverage && !hasFindings && !hasSurface && !hasRatings && !hasRemediation && !hasAssetsPerCompany && !hasScans) return null
 
   return (
     <SectionCard title={t('analytics.title')} icon={<BarChart3 />}>
@@ -293,22 +382,20 @@ export default function DashboardAnalytics({ companyId, domain = null, onShowHos
               <CoverageBar label={t('analytics.coverage.hosts')} hint={t('analytics.coverage.hostsHint')}
                 value={cov.hosts.scanned} total={cov.hosts.total} color="#7c3aed"
                 offline={cov.hosts.offline} scannedOffline={cov.hosts.scanned_offline}
-                action={onShowHosts && cov.hosts.scanned < cov.hosts.total
-                  ? { text: t('analytics.coverage.showNever', { count: cov.hosts.total - cov.hosts.scanned }), onClick: () => onShowHosts('never') }
-                  : undefined} />
+                actions={barActions(neverHosts, cov.hosts.offline ?? 0, () => onShowHosts?.('never'), () => onShowHosts?.('offline'))} />
               <CoverageBar label={t('analytics.coverage.hostsRecent', { days: cov.days })}
                 value={cov.hosts.recent} total={cov.hosts.total} color="#059669" pendingKey="pendingRecent"
                 offline={cov.hosts.offline} scannedOffline={cov.hosts.recent_offline}
-                action={onShowHosts && cov.hosts.recent < cov.hosts.total
-                  ? { text: t('analytics.coverage.showStale', { days: cov.days }), onClick: () => onShowHosts('stale') }
-                  : undefined} />
+                actions={onShowHosts && staleHosts > 0
+                  ? [{ text: t('analytics.coverage.showStale', { days: cov.days }), onClick: () => onShowHosts('stale') }]
+                  : []} />
               {cov.ips.total > 0 && (
                 <CoverageBar label={t('analytics.coverage.ips')} hint={t('analytics.coverage.ipsHint')}
                   value={cov.ips.scanned} total={cov.ips.total} color="#0891b2"
                   offline={cov.ips.offline} scannedOffline={cov.ips.scanned_offline}
-                  action={onShowHosts && cov.ips.scanned < cov.ips.total
-                    ? { text: t('analytics.coverage.showIps', { count: cov.ips.total - cov.ips.scanned }), onClick: () => onShowHosts('never', 'ips') }
-                    : undefined} />
+                  actions={onShowHosts && neverIps > 0
+                    ? [{ text: t('analytics.coverage.showIps', { count: neverIps.toLocaleString() }), onClick: () => onShowHosts('never', 'ips') }]
+                    : []} />
               )}
               {cov.ips.loose > 0 && (
                 <CoverageBar label={t('analytics.coverage.loose')} hint={t('analytics.coverage.looseHint')}
@@ -435,6 +522,8 @@ export default function DashboardAnalytics({ companyId, domain = null, onShowHos
             </ResponsiveContainer>
           </div>
         )}
+
+        {hasScans && <ScansPerCompany rows={scanCounts} />}
 
         {hasRemediation && (
           <div className="border border-dark-800 rounded-xl p-3">

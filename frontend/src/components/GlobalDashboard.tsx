@@ -33,7 +33,7 @@ import { NewVulnStrip, VulnAlertFocus, VulnAlertPanel, hostsFor, hostsOf, useNew
 import DashSection, { SectionBadge } from './DashSection'
 import ReportMenu from './ReportMenu'
 import DashNav, { NavItem } from './DashNav'
-import { DashboardSkeleton, LinkifyText, RiskBadge, SkeletonTable, SkeletonTiles } from './ui'
+import { DashboardSkeleton, LinkifyText, PAGE_SIZE, Pager, RiskBadge, SkeletonTable, SkeletonTiles } from './ui'
 import AddAppModal from './AddAppModal'
 import AddHostModal from './AddHostModal'
 import AttackSurfaceGraph, { type IpGroup } from './AttackSurfaceGraph'
@@ -93,8 +93,6 @@ const MODULE_RESCAN: Partial<Record<GlobalCategory, string>> = {
   exposed_files: 'exposed',
   ports: 'ports',
 }
-
-const MAX_COMPANIES = 20
 
 const errorMessage = (err: unknown, fallback: string) =>
   axios.isAxiosError(err)
@@ -203,7 +201,11 @@ function CompaniesTable({ companies, search, onOpenCompany }: {
   const { t } = useTranslation()
   const q = search.trim().toLowerCase()
   const rows = companies.filter((c) => !q || c.name.toLowerCase().includes(q))
+  const [page, setPage] = useState(1)
+  useEffect(() => { setPage(1) }, [q, companies.length])
+  const pageRows = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
   return (
+    <>
     <table className="w-full">
       <thead>
         <tr>
@@ -220,7 +222,7 @@ function CompaniesTable({ companies, search, onOpenCompany }: {
               {q ? t('dashboard.noResults') : t('dashboard.noCompaniesYet')}
             </td>
           </tr>
-        ) : rows.map((c) => {
+        ) : pageRows.map((c) => {
           const lastScanned = c.domains
             .filter((d) => d.last_scan_at)
             .sort((a, b) => (b.last_scan_at ?? '').localeCompare(a.last_scan_at ?? ''))[0]
@@ -244,6 +246,13 @@ function CompaniesTable({ companies, search, onOpenCompany }: {
         })}
       </tbody>
     </table>
+    {rows.length > PAGE_SIZE && (
+      <div className="flex items-center justify-between gap-3 px-3 py-2 border-t border-dark-800 text-[11px] text-dark-500">
+        <span>{t('hosts.pageCount', { from: (page - 1) * PAGE_SIZE + 1, to: Math.min(page * PAGE_SIZE, rows.length), total: rows.length })}</span>
+        <Pager page={page} total={rows.length} onPage={setPage} />
+      </div>
+    )}
+    </>
   )
 }
 
@@ -620,21 +629,31 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
       .catch(() => setConstellationOn(false))
   }, [])
 
-  const load = useCallback(async (silent = false) => {
+  // `only`: refresh just those companies' inventories (a scan in progress touches its own
+  // company): the others keep what they had instead of being downloaded again every 10 s.
+  const load = useCallback(async (silent = false, only?: Set<number>) => {
     if (!silent) setLoading(true)
     try {
       const limited = locked
         ? [locked]
-        : (await axios.get<Company[]>('/api/companies')).data.slice(0, MAX_COMPANIES)
+        : (await axios.get<Company[]>('/api/companies')).data
       setCompanies(limited)
       setError('')
+      const present = new Set(limited.map((c) => c.id))
+      const wanted = only ? limited.filter((c) => only.has(c.id)) : limited
+      // Fresh rows replace their company's; a full load replaces everything
+      const merge = <T extends { company: Company }>(prev: T[], fresh: T[]): T[] => {
+        if (!only) return fresh
+        const ids = new Set(fresh.map((x) => x.company.id))
+        return [...prev.filter((x) => present.has(x.company.id) && !ids.has(x.company.id)), ...fresh]
+      }
 
       // Assets and hosts are asked together (they used to go one after the other); each fills its
       // part as soon as it arrives. The host list is an independent failure path: a /hosts outage
       // must not blank the legacy inventory (the table just falls back to empty).
       const assetsJob = (async () => {
         const results = await Promise.allSettled(
-          limited.map(async (company) => {
+          wanted.map(async (company) => {
             const { data } = await axios.get<CompanyAssets>(`/api/companies/${company.id}/assets`)
             return { company, data }
           }),
@@ -643,22 +662,23 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
         const failed: string[] = []
         results.forEach((r, i) => {
           if (r.status === 'fulfilled') ok.push(r.value)
-          else failed.push(limited[i].name)
+          else failed.push(wanted[i].name)
         })
-        setLoaded(ok)
-        setFailedCompanies(failed)
+        setLoaded((prev) => merge(prev, ok))
+        if (!only) setFailedCompanies(failed)
         if (failed.length > 0) setPartialErrorDismissed(false)
       })()
       const hostsJob = (async () => {
         const hostResults = await Promise.allSettled(
-          limited.map(async (company) => {
+          wanted.map(async (company) => {
             const { data } = await axios.get<CompanyHosts>(`/api/companies/${company.id}/hosts`)
             return { company, data }
           }),
         )
-        setLoadedHosts(hostResults
+        const fresh = hostResults
           .filter((r): r is PromiseFulfilledResult<{ company: Company; data: CompanyHosts }> => r.status === 'fulfilled')
-          .map((r) => r.value))
+          .map((r) => r.value)
+        setLoadedHosts((prev) => merge(prev, fresh))
       })().finally(() => setHostsLoading(false))
       await assetsJob
       if (!silent) setLoading(false)
@@ -674,42 +694,57 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
 
   useEffect(() => { load() }, [load])
 
-  // Live refresh: while any known domain has a queued/running scan,
-  // reload all inventories every 10s. No polling when nothing is active.
+  // Live refresh: while a scan of a known company is queued or running, reload that company's
+  // inventory every 10 s (and once more when its scans end). The poll asks only for the scans in
+  // flight, not the whole history. No polling when nothing is active.
+  const domainKey = companies.map((c) => `${c.id}:${c.domains.map((d) => `${d.id}=${d.domain}`).join(',')}`).join('|')
   useEffect(() => {
-    const domainNames = new Set(companies.flatMap((c) => c.domains.map((d) => d.domain)))
-    if (domainNames.size === 0) return
+    const companyOfDomain = new Map<number, number>()
+    const companyOfName = new Map<string, number>()
+    for (const c of companies) {
+      for (const d of c.domains) {
+        companyOfDomain.set(d.id, c.id)
+        companyOfName.set(d.domain.toLowerCase(), c.id)
+      }
+    }
+    if (companyOfName.size === 0) return
     let timer: ReturnType<typeof setInterval> | null = null
     let cancelled = false
+    let busy = new Set<number>()   // companies with a scan in flight at the last check
 
-    const checkActiveScans = async (): Promise<boolean> => {
+    const activeCompanies = async (): Promise<Set<number> | null> => {
       try {
-        const { data: scans } = await axios.get<ScanListItem[]>('/api/scans')
-        if (cancelled) return false
-        const active = scans.some(
-          (s) => domainNames.has(s.domain) && (s.status === 'running' || s.status === 'queued'),
-        )
-        setScanInProgress(active)
-        return active
+        const { data: scans } = await axios.get<(ScanListItem & { domain_id?: number | null })[]>('/api/scans', { params: { active: true } })
+        if (cancelled) return null
+        const out = new Set<number>()
+        for (const s of scans) {
+          const id = (s.domain_id != null ? companyOfDomain.get(s.domain_id) : undefined)
+            ?? companyOfName.get(s.domain.toLowerCase())
+          if (id != null) out.add(id)
+        }
+        setScanInProgress(out.size > 0)
+        return out
       } catch {
-        return false
+        return null
       }
     }
 
     const tick = async () => {
-      const active = await checkActiveScans()
-      if (cancelled) return
-      if (active) {
-        load(true)
-      } else if (timer) {
+      const now = await activeCompanies()
+      if (cancelled || now === null) return
+      // The ones still scanning, plus the ones that just finished (their final assets)
+      const refresh = new Set([...now, ...busy])
+      busy = now
+      if (refresh.size > 0) load(true, refresh)
+      if (now.size === 0 && timer) {
         clearInterval(timer)
         timer = null
-        load(true) // final refresh to pick up the completed scan's assets
       }
     }
 
-    checkActiveScans().then((active) => {
-      if (cancelled || !active) return
+    activeCompanies().then((now) => {
+      if (cancelled || !now || now.size === 0) return
+      busy = now
       timer = setInterval(tick, 10000)
     })
 
@@ -717,7 +752,10 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
       cancelled = true
       if (timer) clearInterval(timer)
     }
-  }, [companies, load])
+    // domainKey stands for `companies`: a silent reload hands a new array with the same domains,
+    // which must not restart the poll
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [domainKey, load])
 
   const totals = emptyTotals()
   for (const { data } of loaded) {
@@ -1444,6 +1482,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t('dashboard.filterPlaceholder', { category: t(`dashboard.categories.${category}`).toLowerCase() })}
+                title={isHostView ? t('hosts.searchHint') : undefined}
                 spellCheck={false}
                 className="bg-white border border-dark-700 rounded-lg px-3 py-1.5 text-xs text-dark-100 placeholder:text-dark-600 focus:outline-none focus:border-cyber-500 focus:ring-2 focus:ring-cyber-500/20 transition-colors duration-150 w-64"
               />
@@ -1457,6 +1496,7 @@ export default function GlobalDashboard({ onGoToCompanies, onOpenCompany, locked
                     <option value="all">{t('hosts.scanFilter.all')}</option>
                     <option value="never">{t('hosts.scanFilter.never')}</option>
                     <option value="stale">{t('hosts.scanFilter.stale', { days: 30 })}</option>
+                    <option value="offline">{t('hosts.scanFilter.offline')}</option>
                   </select>
                 )}
                 {category !== 'companies' && category !== 'domains' && (
