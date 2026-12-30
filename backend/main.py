@@ -5294,8 +5294,17 @@ async def _scan_coverage(domains: list, subdomains: set[str], ip_hostnames: dict
 
     # Hosts: the apex domains plus their subdomains, each counted once by name
     hosts: dict[str, datetime | None] = {d.domain.lower(): apex_done.get(d.id) for d in _real(domains)}
+    # A subdomain that is also a domain of the company (www.acme.com added as its own domain)
+    # is listed as that domain, scanned by its full scan: count it the same way
+    company_ids = {d.company_id for d in domains if d.company_id is not None}
+    as_apex: dict[str, datetime] = {}
+    if subdomains and company_ids:
+        others = [d for d in _real(await Domain.filter(company_id__in=list(company_ids), domain__in=list(subdomains)))]
+        _h, other_done = await _scan_done_maps([d.id for d in others]) if others else ({}, {})
+        as_apex = {d.domain.lower(): other_done[d.id] for d in others if other_done.get(d.id)}
     for sub in subdomains:
-        hosts.setdefault(sub, host_done.get(sub))
+        done = [t for t in (host_done.get(sub), as_apex.get(sub)) if t]
+        hosts.setdefault(sub, max(done) if done else None)
     ever = sum(1 for v in hosts.values() if v is not None)
     recent = sum(1 for v in hosts.values() if v is not None and v >= since)
     # Three parts that do not overlap: scanned and online, offline (confirmed down, scanned or
