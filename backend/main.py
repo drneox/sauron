@@ -44,6 +44,7 @@ import finding_fingerprint
 import learned_paths
 import coverage_auto
 import offline_findings
+import consolidated
 from scoring import (
     CATEGORY_SCORE_WEIGHT,
     DEFAULT_FINDING_CATEGORY,
@@ -4363,124 +4364,138 @@ async def delete_company(company_id: int, user=Depends(require_role("admin"))):
     return {"message": "Deleted"}
 
 
-async def _build_company_findings(company: Company, host: str | None = None) -> dict:
-    """Latest-scan findings per domain. With `host`, only the findings about
-    that host (a subdomain's findings live in its parent domain's scan)."""
-    host = (host or "").strip().lower() or None
+CONSOLIDATED_FIELDS = ("id", "domain_id", "module", "text", "risk", "category", "status", "host", "evidence",
+                       "offline_since", "status_before", "first_seen_at", "last_seen_at")
+
+
+async def _consolidated_tree(company: Company) -> tuple[dict, dict[int, str]]:
+    """The current state of a company (consolidated.build) and, per domain, its latest
+    completed full scan (the link to "the full report of the last scan")."""
     domains = list(await Domain.filter(company_id=company.id).order_by("domain"))
-    # Findings resolved or accepted in the remediation tracker are excluded so
-    # the report (and the PDF built from it) reflects the same open backlog as
-    # the remediation view instead of the raw scan snapshot.
-    closed_fps: dict[int, set[str]] = {}
-    async for rec in Finding.filter(domain_id__in=[d.id for d in domains],
-                                    status__in=["accepted", "fixed", "false_positive", offline_findings.RETIRED]):
-        closed_fps.setdefault(rec.domain_id, set()).add(rec.fingerprint)
-    # The findings of a down host stay in the report, marked as such, and out of its totals
-    held: dict[int, dict[str, dict]] = {}
-    async for rec in Finding.filter(domain_id__in=[d.id for d in domains], status=offline_findings.OFFLINE):
-        held.setdefault(rec.domain_id, {})[rec.fingerprint] = {
-            "since": rec.offline_since.isoformat() if rec.offline_since else None,
-            "status_before": rec.status_before}
-    # The open alert findings are not in any scan's result: they join the report from here
-    alert_findings: dict[int, list[dict]] = {}
-    async for rec in Finding.filter(domain_id__in=[d.id for d in domains], module=VULN_ALERT_MODULE,
-                                    status__in=["open", offline_findings.OFFLINE]):
-        if host and (rec.host or "").lower() != host:
-            continue
-        row = {"module": rec.module, "finding": rec.text, "risk": rec.risk, "category": rec.category,
-               "host": rec.host, "evidence": rec.evidence}
-        if rec.status == offline_findings.OFFLINE:
-            row["offline"] = held.get(rec.domain_id, {}).get(rec.fingerprint)
-        alert_findings.setdefault(rec.domain_id, []).append(row)
+    ids = [d.id for d in domains]
+    rows = [dict(r) for r in await Finding.filter(domain_id__in=ids, status__in=list(consolidated.CURRENT_STATUSES))
+            .values(*CONSOLIDATED_FIELDS)] if ids else []
+    host_scans: dict[int, dict[str, datetime]] = {}
+    domain_scans: dict[int, datetime] = {}
+    last_full: dict[int, tuple[datetime, str]] = {}
+    if ids:
+        for did, target, done in await Scan.filter(domain_id__in=ids, kind="host", status="completed") \
+                .values_list("domain_id", "scan_target", "completed_at"):
+            if target and done:
+                cur = host_scans.setdefault(did, {})
+                key = target.strip().lower()
+                if key not in cur or done > cur[key]:
+                    cur[key] = done
+        for sid, did, done in await Scan.filter(domain_id__in=ids, kind="full", status="completed") \
+                .values_list("id", "domain_id", "completed_at"):
+            if done and (did not in domain_scans or done > domain_scans[did]):
+                domain_scans[did] = done
+                last_full[did] = (done, sid)
+    tree = consolidated.build(
+        [{"id": d.id, "domain": d.domain, "holder": d.origin == HOLDER_ORIGIN} for d in domains],
+        rows, host_scans, domain_scans)
+    return tree, {did: sid for did, (_, sid) in last_full.items()}
+
+
+def _consolidated_row(r: dict, related: bool = False) -> dict:
+    """One finding as the reports show it."""
+    row = {"id": r["id"], "module": r["module"], "finding": r["text"], "risk": r["risk"],
+           "category": r.get("category"), "host": r.get("owner") or r.get("host"), "status": r["status"],
+           # about the domain as a whole (consolidated.owner): belongs to no host
+           "domain_level": "owner" in r and r["owner"] is None,
+           "evidence": r.get("evidence"),
+           "first_seen_at": r["first_seen_at"].isoformat() if r.get("first_seen_at") else None}
+    if r["status"] == offline_findings.OFFLINE:
+        row["offline"] = {"since": r["offline_since"].isoformat() if r.get("offline_since") else None,
+                          "status_before": r.get("status_before")}
+    if related:
+        row["related"] = True
+    return row
+
+
+def _iso(v) -> str | None:
+    return v.isoformat() if isinstance(v, datetime) else v
+
+
+def _summary_out(sm: dict) -> dict:
+    return {"grade": sm["grade"], "score": sm["score"], "overall_risk": sm["overall_risk"],
+            "open": sm["open"], "open_total": sm["open_total"], "accepted": sm["accepted"],
+            "offline": sm["offline"], "by_category": sm["by_category"]}
+
+
+_RISK_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+async def _host_current_findings(company: Company, key: str) -> tuple[list[dict], list[dict]]:
+    """(own, related) findings of one host, as the reports show them: own ones by what
+    counts first (open by severity, then accepted, then offline), related ones after."""
+    tree, _last = await _consolidated_tree(company)
+    view = consolidated.host_view(tree, key)
+    if view is None:
+        return [], []
+    order = {"open": 0, "accepted": 1, "offline": 2}
+    own = sorted(view["findings"], key=lambda r: (order.get(r["status"], 9), _RISK_RANK.get(r["risk"], 9)))
+    related = sorted(view["related"], key=lambda r: _RISK_RANK.get(r["risk"], 9))
+    return [_consolidated_row(r) for r in own], [_consolidated_row(r, related=True) for r in related]
+
+
+async def _build_company_findings(company: Company, host: str | None = None) -> dict:
+    """The company report: the consolidated current state of all its assets (see
+    consolidated). Per domain: its grade over its own findings plus its hosts', the findings
+    (domain-level and of every host) and a summary row per host. With `host`, only that
+    asset: its own findings (they count) and the domain-level ones that name it (related,
+    they do not)."""
+    tree, last_full = await _consolidated_tree(company)
+    host = (host or "").strip().lower() or None
     out_domains: list[dict] = []
-    for d in domains:
-        latest = await Scan.filter(domain_id=d.id, status="completed",
-                                   kind__in=["full", "discover"]).order_by("-completed_at", "-started_at").first()
-        sources = [latest] if latest is not None and latest.result else []
+    summary = tree["summary"]
+    for d in tree["domains"]:
+        if d["holder"] and not d["hosts"] and not d["domain_findings"]:
+            continue        # the holder of loose IPs, with nothing on any of them
+        hosts = d["hosts"]
         if host:
-            # A host scan is where a subdomain gets its deepest evaluation; the
-            # domain-wide report never reads it, a per-host one must.
-            host_scan = await Scan.filter(domain_id=d.id, status="completed", kind="host",
-                                          scan_target=host).order_by("-completed_at", "-started_at").first()
-            if host_scan is not None and host_scan.result:
-                sources.append(host_scan)
-        if not sources:
-            if d.origin == HOLDER_ORIGIN and not alert_findings.get(d.id):
-                continue        # the holder of loose IPs has no scan of its own: nothing to list
-            out_domains.append({"domain": d.domain, "scan_id": None, "grade": None, "score": None,
-                                "completed_at": None, "findings": list(alert_findings.get(d.id, []))})
-            continue
-        primary = max(sources, key=lambda sc: sc.completed_at or sc.started_at)
-        closed = closed_fps.get(d.id) or set()
-        on_hold = held.get(d.id) or {}
-        findings = []
-        seen: set[str] = set()
-        for sc in sources:
-            result = sc.result or {}
-            scan_target = result.get("domain")
-            for f in result.get("findings") or []:
-                if isinstance(f, dict) and (closed or on_hold or host):
-                    text = _finding_text(f.get("finding"))
-                    if text:
-                        module = f.get("module") or "unknown"
-                        f_host = _finding_host(module, text, scan_target, result) or d.domain
-                        if host and f_host.lower() != host:
-                            continue
-                        fp = _finding_fingerprint(f_host, module, text)
-                        if fp in closed or fp in seen:
-                            continue
-                        seen.add(fp)
-                        if fp in on_hold:
-                            f = {**f, "offline": on_hold[fp]}
-                    elif host:
-                        continue
-                findings.append(f)
-        scorecard = primary.scorecard or {}
-        out_domains.append({
-            "domain": d.domain,
-            "scan_id": primary.id,
-            "grade": scorecard.get("grade"),
-            "score": scorecard.get("score"),
-            "overall_risk": scorecard.get("overall_risk"),
-            "completed_at": primary.completed_at,
-            "findings": findings + alert_findings.get(d.id, []),
-        })
-    if host:
-        out_domains = [d for d in out_domains if d["findings"]]
-    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-    # Category totals mirror the scoring model's classification (see
-    # MODULE_FINDING_CATEGORY / _finding_category) — vulnerability/
-    # misconfiguration/exposure are the categories that actually affect the
-    # score; `info` (neutral inventory) is intentionally excluded here since
-    # it never penalizes and would just be chart noise.
-    category_counts = {"vulnerability": 0, "misconfiguration": 0, "exposure": 0}
-    offline_count = 0
-    for d in out_domains:
-        for f in d["findings"]:
-            if f.get("offline"):
-                offline_count += 1
+            hosts = [h for h in hosts if h["host"] == host]
+            if not hosts:
                 continue
-            r = f.get("risk", "low")
-            if r in counts:
-                counts[r] += 1
-            cat = f.get("category")
-            if cat in category_counts:
-                category_counts[cat] += 1
+            h = hosts[0]
+            findings = [_consolidated_row(r) for r in h["findings"]] + \
+                [_consolidated_row(r, related=True) for r in h["related"]]
+            sm, evaluated_at = h["summary"], h["evaluated_at"]
+            summary = sm
+        else:
+            findings = [_consolidated_row(r) for r in d["domain_findings"]] + \
+                [_consolidated_row(r) for h in hosts for r in h["findings"]]
+            sm, evaluated_at = d["summary"], d["evaluated_at"]
+        out_domains.append({
+            "domain": d["domain"],
+            "holder": d["holder"],
+            "scan_id": last_full.get(d["domain_id"]),
+            "grade": sm["grade"], "score": sm["score"], "overall_risk": sm["overall_risk"],
+            "completed_at": _iso(evaluated_at),
+            "summary": _summary_out(sm),
+            "domain_findings": 0 if host else len(d["domain_findings"]),
+            "hosts": [{"host": h["host"], **_summary_out(h["summary"]),
+                       "evaluated_at": _iso(h["evaluated_at"])} for h in hosts],
+            "findings": findings,
+        })
     return {
         "company_id": company.id,
         "company_name": company.name,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "totals": counts,
-        "category_totals": category_counts,
-        "offline_total": offline_count,
+        "host": host,
+        "summary": _summary_out(summary),
+        "totals": summary["open"],
+        "category_totals": summary["by_category"],
+        "offline_total": summary["offline"],
+        "accepted_total": summary["accepted"],
         "domains": out_domains,
     }
 
 
 @app.get("/api/companies/{company_id}/findings")
 async def company_findings(company_id: int, host: str | None = None):
-    """Consolidated findings per company: for each domain, the findings of its
-    latest completed scan, with the scan_id so the UI can drill into the report."""
+    """The company report: the consolidated current state of every asset (see
+    _build_company_findings), with the latest full scan of each domain to drill into."""
     company = await Company.get_or_none(id=company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
@@ -5331,34 +5346,35 @@ async def dashboard_analytics(company_id: int | None = Query(default=None), doma
     if not domain_ids:
         return empty
 
+    # Open findings by severity and category, and each company's grade: the consolidated
+    # current state (the same numbers as the company report and remediation)
     sev_totals = {"critical": 0, "high": 0, "medium": 0, "low": 0}
     cat_totals = {"vulnerability": 0, "misconfiguration": 0, "exposure": 0, "info": 0}
     per_company: dict[int, dict] = {}
     rating_trend: list[dict] = []
+    wanted_domain = domain.strip().lower() if domain else None
+    for company in companies:
+        tree, _last = await _consolidated_tree(company)
+        parts = [d for d in tree["domains"] if not wanted_domain or d["domain"].lower() == wanted_domain]
+        if not parts:
+            continue
+        sm = parts[0]["summary"] if wanted_domain else tree["summary"]
+        if sm["open_total"] == 0 and sm["grade"] is None:
+            continue
+        pc = per_company.setdefault(company.id, {
+            "company": company.name, "company_id": company.id,
+            "critical": 0, "high": 0, "medium": 0, "low": 0,
+            "score": sm["score"], "grade": sm["grade"],
+        })
+        for k in sev_totals:
+            sev_totals[k] += sm["open"][k]
+            pc[k] += sm["open"][k]
+        for k in ("vulnerability", "misconfiguration", "exposure"):
+            cat_totals[k] += sm["by_category"][k]
+        cat_totals["info"] += sm["open"]["info"]
 
     for d in domains:
-        # Only the scorecards: a whole Scan row carries its full result (megabytes per domain)
-        latest = await Scan.filter(domain_id=d.id, status="completed",
-                                   kind__in=["full", "discover"]) \
-            .order_by("-completed_at", "-started_at").first().values("scorecard")
-        if latest and latest.get("scorecard"):
-            sc = latest["scorecard"]
-            sev = sc.get("findings_by_severity") or {}
-            cat = sc.get("findings_by_category") or {}
-            cid = d.company_id
-            pc = per_company.setdefault(cid, {
-                "company": comp_map.get(cid, "?"), "company_id": cid,
-                "critical": 0, "high": 0, "medium": 0, "low": 0,
-                "score": None, "grade": None,
-            })
-            for k in sev_totals:
-                sev_totals[k] += int(sev.get(k) or 0)
-                pc[k] += int(sev.get(k) or 0)
-            for k in cat_totals:
-                cat_totals[k] += int(cat.get(k) or 0)
-            pc["score"] = sc.get("score")
-            pc["grade"] = sc.get("grade")
-        # Rating trend: one point per scan with a score
+        # Rating trend: one point per scan with a score (history: what each scan graded)
         for completed_at, sc in await Scan.filter(domain_id=d.id, status="completed", kind="full") \
                 .order_by("completed_at").values_list("completed_at", "scorecard"):
             sc = sc or {}
@@ -5475,12 +5491,12 @@ async def company_report_pdf(company_id: int, host: str | None = None):
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
     findings_payload = await _build_company_findings(company, host)
-    scanned = [d for d in findings_payload["domains"] if d.get("scan_id")]
-    if not scanned:
+    # Something to report: an evaluated asset (any completed scan) or a current finding
+    if not any(d.get("completed_at") or d.get("findings") for d in findings_payload["domains"]):
         raise HTTPException(
             status_code=409,
-            detail=(f"No findings for host {host} in the latest scans" if host
-                    else "No completed scans in any domain of this company"),
+            detail=(f"Nothing evaluated or found yet on host {host}" if host
+                    else "Nothing evaluated yet in this company: no completed scan and no findings"),
         )
     try:
         assets_payload = await _build_company_assets(company)
@@ -5507,6 +5523,7 @@ async def company_report_pdf(company_id: int, host: str | None = None):
         pdf_bytes = pdf_report.generate_company_pdf(
             f"{company.name} — {host}" if host else company.name,
             findings_payload["domains"], assets_summary, assets_detail, attack, cve_report,
+            summary=findings_payload.get("summary"),
         )
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{company.name}_{host}" if host else company.name).strip("_") or "company"
         return Response(
@@ -5523,7 +5540,8 @@ async def company_report_pdf(company_id: int, host: str | None = None):
 CVE_CSV_COLUMNS = ["company_id", "company_name", "cve", "title", "cvss", "epss", "kev", "kev_added",
                    "host", "technology", "version", "state", "status",
                    # new ones go last: sheets that read the columns by position keep working
-                   "status_before", "host_status", "offline_since"]
+                   "status_before", "host_status", "offline_since",
+                   "waf", "published", "summary", "check_result", "check_detail", "checked_at"]
 CVE_STATUSES = ("open", "accepted", "fixed", "false_positive", "offline", "retired")
 
 
@@ -5543,6 +5561,13 @@ async def _cve_report(companies: list[Company]) -> dict:
     by_cve: dict[str, dict] = {}
     records = await Finding.filter(module=VULN_ALERT_MODULE, domain_id__in=list(domains))
     alive = await _coverage_json(COVERAGE_ALIVE_KEY)
+    hosts_of = {(f.host or "").lower() for f in records if f.host}
+    wafs = await _waf_states(hosts_of) if hosts_of else {}
+    # The nuclei verdict of each (alert, host), when the alert's check ran on it
+    checks: dict[tuple, dict] = {}
+    for r in await VulnCheckResult.filter(host__in=sorted(hosts_of)) if hosts_of else []:
+        checks[(r.alert_id, r.host.lower())] = {"status": r.status, "detail": r.detail,
+                                                "at": r.checked_at.date().isoformat() if r.checked_at else ""}
     for f in records:
         ev = f.evidence or {}
         cve = ev.get("cve")
@@ -5554,6 +5579,8 @@ async def _cve_report(companies: list[Company]) -> dict:
             "cvss": alert.cvss if alert else ev.get("cvss"), "epss": alert.epss if alert else ev.get("epss"),
             "kev": bool(alert.kev) if alert else bool(ev.get("exploited")),
             "kev_added": (alert.kev_added if alert and alert.kev else ev.get("kev_added")),
+            "published": alert.published.date().isoformat() if alert and alert.published else None,
+            "summary": (alert.summary or alert.description or "") if alert else "",
             "open": 0, "accepted": 0, "fixed": 0, "false_positive": 0, "offline": 0, "retired": 0,
             "affected_open": 0, "hosts": [],
         })
@@ -5573,6 +5600,8 @@ async def _cve_report(companies: list[Company]) -> dict:
             "status_before": f.status_before if status in HELD_STATUSES else None,
             "offline_since": f.offline_since.isoformat() if f.offline_since and status in HELD_STATUSES else None,
             "host_status": host_status,
+            "waf": wafs.get((f.host or "").lower(), {}).get("status") if f.host else None,
+            "check": checks.get((alert.id if alert else None, (f.host or "").lower())),
         })
     cves = []
     for e in by_cve.values():
@@ -5636,6 +5665,12 @@ def _cve_report_rows(report: dict, companies: list[Company]) -> list[dict]:
                 "status_before": h.get("status_before") or "",
                 "host_status": _host_status_cell(h.get("host_status")),
                 "offline_since": (h.get("offline_since") or "")[:10],
+                "waf": h.get("waf") or "",
+                "published": e.get("published") or "",
+                "summary": " ".join((e.get("summary") or "").split())[:500],
+                "check_result": (h.get("check") or {}).get("status", ""),
+                "check_detail": " ".join(((h.get("check") or {}).get("detail") or "").split())[:300],
+                "checked_at": (h.get("check") or {}).get("at", ""),
             })
     return rows
 
@@ -5669,7 +5704,8 @@ REPORT_KINDS = {
     "endpoints": ("endpoints", "endpoint"), "admin_panels": ("admin_panels", "admin_panel"),
     "exposed_files": ("exposed_files", "exposed_file"),
 }
-REPORT_ORDER = ["hosts", "ips", "technologies", "ports", "endpoints", "admin_panels", "exposed_files", "apps", "cves"]
+REPORT_ORDER = ["hosts", "ips", "technologies", "ports", "endpoints", "admin_panels", "exposed_files", "apps", "cves",
+                "findings"]
 
 
 async def _report_companies(company_id: int | None) -> list[Company]:
@@ -5696,6 +5732,8 @@ async def reports_catalog(company_id: int | None = Query(default=None),
             counts[kind] += summary.get(key, 0)
         counts["apps"] += summary.get("apps", 0)
     counts["cves"] = (await _cve_report(companies))["totals"]["cves"]
+    counts["findings"] = await Finding.filter(domain__company_id__in=[c.id for c in companies]).count() \
+        if companies else 0
     return {"company_id": company_id, "counts": counts, "order": REPORT_ORDER}
 
 
@@ -5728,6 +5766,8 @@ async def _report_dataset(kind: str, companies: list[Company]) -> tuple[list[str
         return ["company_id", "company_name", "ip", "open_ports", "risk", "first_seen", "last_seen", "last_scan"], rows
     if kind == "cves":
         return CVE_CSV_COLUMNS, _cve_report_rows(await _cve_report(companies), companies)
+    if kind == "findings":
+        return FINDINGS_CSV_COLUMNS, await _findings_export_rows(companies)
     rows: list[dict] = []
     for company in companies:
         payload = await _build_company_assets(company)
@@ -5764,7 +5804,7 @@ async def report_dataset(kind: str, req: Request, company_id: int | None = Query
         detail={"dataset": f"report_{kind}", "format": "csv", "via": "reports",
                 "filters": [f[:100] for f in filters[:MAX_FILTERS]] or None}, ip=_client_ip(req))
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+    writer = _SafeDictWriter(buf, fieldnames=columns, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows)
     scope = re.sub(r"[^A-Za-z0-9._-]+", "_", companies[0].name).strip("_") if company_id else "all"
@@ -6320,20 +6360,18 @@ async def _collect_company_hosts(company: Company) -> dict:
     # 7) risk per host + final ordering (riskiest first, then alphabetical)
     for key, host in hosts.items():
         host["risk"] = _SEV_NAMES[risk_rank.get(key, 0)]
-    # Letter grade: only a host that was scored on its own has one — the latest
-    # completed host scan, or the domain's full scan for the apex. Hosts that
-    # only went through the chained evaluation stay ungraded (None), which
-    # reads as "not evaluated", not as a bad grade.
+    # Letter grade: only a host that was scored on its own has one (a completed host scan
+    # aimed at it, or the domain's full scan for the apex), and it is the grade of its
+    # CURRENT findings (consolidated: the same number the company report shows for it).
+    # Hosts that only went through the chained evaluation stay ungraded (None), which reads
+    # as "not evaluated", not as a bad grade. An IP scan runs two modules: no letter.
     if dom_names:
-        async for sc in Scan.filter(domain_id__in=list(dom_names), status="completed",
-                                    kind__in=["host", "full"]).order_by("-completed_at").values(
-                "scan_target", "domain_id", "scorecard", "completed_at"):
-            target = (sc["scan_target"] or dom_names.get(sc["domain_id"], "")).lower()
-            host = hosts.get(target)
-            grade = (sc["scorecard"] or {}).get("grade")
-            # An IP scan runs two modules: its letter would say nothing.
-            if host is not None and host["kind"] != "ip" and host["grade"] is None and grade:
-                host["grade"], host["graded_at"] = grade, sc["completed_at"]
+        tree, _last = await _consolidated_tree(company)
+        for d in tree["domains"]:
+            for h in d["hosts"]:
+                host = hosts.get(h["host"])
+                if host is not None and host["kind"] != "ip" and h["evaluated_at"] and h["summary"]["grade"]:
+                    host["grade"], host["graded_at"] = h["summary"]["grade"], h["evaluated_at"]
     # When each host was last really scanned: same rule as the coverage figure
     # (a completed host scan aimed at it, the full scan for the apex).
     if dom_names:
@@ -6393,21 +6431,6 @@ async def company_hosts(company_id: int):
     return await _build_company_hosts(company)
 
 
-async def _host_open_findings(company_id: int, key: str, apexes: set[str],
-                              with_offline: bool = False) -> list[Finding]:
-    """Open findings of one host, riskiest first: its own, plus the domain-level
-    ones that name it (a "sensitive subdomain" line is filed under the apex).
-    with_offline adds the ones on hold while the host is down."""
-    statuses = ["open", offline_findings.OFFLINE] if with_offline else ["open"]
-    records = await Finding.filter(domain__company_id=company_id, status__in=statuses)
-    out = []
-    for f in sorted(records, key=lambda f: -_sev_rank(f.risk)):
-        f_host = (f.host or "").lower()
-        if f_host == key or (key not in apexes and f_host in apexes | {""} and key in f.text.lower()):
-            out.append(f)
-    return out
-
-
 @app.get("/api/companies/{company_id}/hosts/{host_value}")
 async def company_host_detail(company_id: int, host_value: str):
     company = await Company.get_or_none(id=company_id)
@@ -6458,21 +6481,17 @@ async def company_host_detail(company_id: int, host_value: str):
             "grade": (s.scorecard or {}).get("grade"),
         } for s in scans]
 
-    # Open findings of this host, plus the domain-level ones that name it (a
-    # "sensitive subdomain" line is filed under the apex).
-    apexes = {d.domain.lower() for d in collected["domains"]}
-    for f in (await _host_open_findings(company.id, key, apexes, with_offline=True))[:50]:
-        row = {"module": f.module, "finding": f.text, "risk": f.risk}
-        if f.status == offline_findings.OFFLINE:
-            row["offline"] = {"since": f.offline_since.isoformat() if f.offline_since else None,
-                              "status_before": f.status_before}
-        related_findings.append(row)
+    # The host's current findings (consolidated: the ones it owns count, accepted and offline
+    # ones are marked) and, after them, the domain-level ones that name it (related, uncounted)
+    own, related = await _host_current_findings(company, key)
+    related_findings.extend((own + related)[:50])
 
     return {
         "company_id": company.id,
         "company_name": company.name,
         "host": host,
         "alive": (await _alive_states([host["value"]]))[host["value"].strip().lower()],
+        "waf": await _waf_state(host["value"]),
         "history": history,
         "recent_scans": recent_scans,
         "related_findings": related_findings,
@@ -6487,12 +6506,9 @@ async def _host_report_data(company: Company, host_value: str) -> dict:
     domains = await Domain.filter(company_id=company.id)
     apexes = {d.domain.lower() for d in domains}
 
-    findings = [{
-        "module": f.module, "finding": f.text, "risk": f.risk, "category": f.category,
-        "first_seen_at": f.first_seen_at.isoformat() if f.first_seen_at else None,
-        **({"offline": {"since": f.offline_since.isoformat() if f.offline_since else None,
-                        "status_before": f.status_before}} if f.status == offline_findings.OFFLINE else {}),
-    } for f in await _host_open_findings(company.id, key, apexes, with_offline=True)]
+    own, related = await _host_current_findings(company, key)
+    findings = own + related
+    summary = (consolidated.host_view((await _consolidated_tree(company))[0], key) or {}).get("summary")
 
     inventory = await _technology_inventory()
     results: dict[int, VulnCheckResult] = {
@@ -6515,9 +6531,10 @@ async def _host_report_data(company: Company, host_value: str) -> dict:
     return {
         "company_name": company.name,
         "host": host,
-        "waf": await _waf_state(host["value"]),
+        "waf": detail["waf"],
         "alive": detail["alive"],
         "findings": findings,
+        "summary": _summary_out(summary) if summary else None,
         "cves": cves,
         "attack": await attack_chains.analyze_domains([d.id for d in domains], key),
         "history": detail["history"][:25],
@@ -7486,6 +7503,26 @@ def _assets_csv_rows(payload: dict) -> list[dict]:
 
 
 CSV_BOM = "\ufeff"   # without it Excel/Numbers read UTF-8 as MacRoman and show accents as "√"
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cell(value):
+    """A text cell that a spreadsheet would run as a formula (=, +, -, @ first) gets a leading
+    quote: finding texts, titles and paths come from scanned sites, and a CSV gets opened in
+    Excel. Numbers are left as they are."""
+    if isinstance(value, str) and value.startswith(_FORMULA_START):
+        return "'" + value
+    return value
+
+
+class _SafeDictWriter(csv.DictWriter):
+    """csv.DictWriter whose text cells cannot turn into spreadsheet formulas (_csv_cell)."""
+    def writerow(self, rowdict):
+        return super().writerow({k: _csv_cell(v) for k, v in rowdict.items()})
+
+    def writerows(self, rowdicts):
+        for r in rowdicts:
+            self.writerow(r)
 
 
 def _csv_response(text: str, filename: str) -> Response:
@@ -7524,7 +7561,7 @@ HOSTS_CSV_COLUMNS = [
     "company_id", "company_name", "domain", "subdomain", "host", "ip", "kind", "hosts_on_ip",
     "open_ports", "risky_ports",
     "technologies", "alive", "alive_reason", "alive_checked_at", "waf", "waf_names", "waf_source", "cdn", "waf_checked_at", "last_scan",
-    "risk", "grade", "open_findings", "critical", "high", "medium", "low",
+    "risk", "grade", "open_findings", "critical", "high", "medium", "low", "info",
     "cves", "kev_cves", "admin_panels", "admin_paths", "exposed_files", "exposed_paths", "endpoints",
     "first_seen", "last_seen", "is_new", "first_of_host", "first_of_ip",
 ]
@@ -7533,26 +7570,26 @@ NAME_KINDS = ("domain", "subdomain")
 
 
 async def _host_cve_counts() -> dict[tuple, dict]:
-    """{(company_id, host): {"cves": n, "kev": n}} over the live vulnerability alerts."""
-    inventory = await _technology_inventory()
+    """{(company_id, host): {"cves": n, "kev": n}} of the OPEN CVE findings: the same ones
+    the CVE panel and the CVE report count (a host closed as a false positive, fixed or
+    accepted no longer counts)."""
     counts: dict[tuple, dict] = {}
-    for alert in await VulnAlert.filter(dismissed=False):
-        exposed, _safe = vuln_alerts.exposure(alert, inventory)
-        for h in exposed:
-            cell = counts.setdefault((h.get("company_id"), h["host"].lower()), {"cves": 0, "kev": 0})
-            cell["cves"] += 1
-            cell["kev"] += 1 if alert.kev else 0
+    rows = await Finding.filter(module=VULN_ALERT_MODULE, status="open").values_list(
+        "host", "evidence", "domain__company_id")
+    for host, ev, cid in rows:
+        if not host:
+            continue
+        cell = counts.setdefault((cid, host.lower()), {"cves": 0, "kev": 0})
+        cell["cves"] += 1
+        cell["kev"] += 1 if (ev or {}).get("exploited") else 0
     return counts
 
 
-async def _open_finding_counts(company_id: int) -> dict[str, dict[str, int]]:
-    """{host: {risk: n}} of the open findings, by the host each is filed on."""
-    out: dict[str, dict[str, int]] = {}
-    for host, apex, risk in await Finding.filter(domain__company_id=company_id, status="open").values_list(
-            "host", "domain__domain", "risk"):
-        cell = out.setdefault((host or apex or "").lower(), {})
-        cell[risk] = cell.get(risk, 0) + 1
-    return out
+async def _open_finding_counts(company: Company) -> dict[str, dict[str, int]]:
+    """{host: {risk: n}} of the open findings each host OWNS (consolidated.owner): the same
+    figures as the company report. Domain-level findings (mail, leaks…) belong to no host."""
+    tree, _last = await _consolidated_tree(company)
+    return {h["host"]: dict(h["summary"]["open"]) for d in tree["domains"] for h in d["hosts"]}
 
 
 async def _ip_facts() -> dict[str, dict]:
@@ -7645,7 +7682,7 @@ def _host_ip_row(company: Company, h: dict | None, ip: str, ip_facts: dict, find
         "risk": h.get("risk") or "",
         "grade": h.get("grade") or "",
         "open_findings": sum(risk.values()),
-        **{k: risk.get(k, 0) for k in ("critical", "high", "medium", "low")},
+        **{k: risk.get(k, 0) for k in ("critical", "high", "medium", "low", "info")},
         "cves": cves.get("cves", 0),
         "kev_cves": cves.get("kev", 0),
         "admin_panels": len(h.get("admin_panels") or []),
@@ -7673,7 +7710,7 @@ async def _hosts_export_rows(companies: list[Company]) -> list[dict]:
     seen_hosts: set[tuple] = set()
     seen_ips: set[str] = set()
     for company, hosts in payloads:
-        findings = await _open_finding_counts(company.id)
+        findings = await _open_finding_counts(company)
         named = [h for h in hosts if h["kind"] in NAME_KINDS]
         covered: set[str] = set()
         pairs: list[tuple[dict | None, str]] = []
@@ -7705,13 +7742,13 @@ def _hosts_export_response(rows: list[dict], fmt: str, filename: str) -> Respons
                         media_type="application/json",
                         headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=HOSTS_CSV_COLUMNS)
+    writer = _SafeDictWriter(buf, fieldnames=HOSTS_CSV_COLUMNS)
     writer.writeheader()
     writer.writerows(rows)
     return _csv_response(buf.getvalue(), f"{filename}.csv")
 
 
-FILTER_OPS = ("eq", "ne", "contains", "not_empty", "empty", "gte")
+FILTER_OPS = ("eq", "ne", "contains", "not_empty", "empty", "gte", "in")
 MAX_FILTERS = 5
 
 
@@ -7726,7 +7763,7 @@ def _parse_filters(raw: list[str] | None, columns: list[str]) -> list[tuple[str,
             raise HTTPException(status_code=400, detail=f"filter column must be one of: {', '.join(columns)}")
         if op not in FILTER_OPS:
             raise HTTPException(status_code=400, detail=f"filter operation must be one of: {', '.join(FILTER_OPS)}")
-        if op in ("eq", "ne", "contains", "gte") and not value.strip():
+        if op in ("eq", "ne", "contains", "gte", "in") and not value.strip():
             raise HTTPException(status_code=400, detail=f"filter '{col}:{op}' needs a value")
         out.append((col, op, value))
     if len(out) > MAX_FILTERS:
@@ -7736,8 +7773,8 @@ def _parse_filters(raw: list[str] | None, columns: list[str]) -> list[tuple[str,
 
 def _apply_filters(rows: list[dict], filters: list[tuple[str, str, str]]) -> list[dict]:
     """Keep the rows that satisfy every filter. Comparisons ignore case and
-    surrounding spaces; `gte` compares numbers and drops cells that are not one.
-    Multi-value cells ("a;b") match with `contains`."""
+    surrounding spaces; `gte` compares numbers and drops cells that are not one;
+    `in` takes "a|b|c". Multi-value cells ("a;b") match with `contains`."""
     def keep(row: dict) -> bool:
         for col, op, value in filters:
             cell = str(row.get(col) if row.get(col) is not None else "").strip().lower()
@@ -7747,6 +7784,8 @@ def _apply_filters(rows: list[dict], filters: list[tuple[str, str, str]]) -> lis
             if op == "ne" and cell == want:
                 return False
             if op == "contains" and want not in cell:
+                return False
+            if op == "in" and cell not in {v.strip() for v in want.split("|")}:
                 return False
             if op == "empty" and cell:
                 return False
@@ -7830,7 +7869,7 @@ def _paths_export_response(rows: list[dict], fmt: str, filename: str) -> Respons
                         media_type="application/json",
                         headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=PATHS_CSV_COLUMNS)
+    writer = _SafeDictWriter(buf, fieldnames=PATHS_CSV_COLUMNS)
     writer.writeheader()
     writer.writerows(rows)
     return _csv_response(buf.getvalue(), f"{filename}.csv")
@@ -7863,20 +7902,91 @@ async def export_company_paths(company_id: int, format: str = Query(default="csv
 
 
 # ── Findings export: one row per tracked finding ─────────────────────────────
+# The remediation list as a spreadsheet: every status (it is the work list and its history),
+# the same filters as the remediation view. New columns go last: sheets that read the
+# columns by position keep working.
 FINDINGS_CSV_COLUMNS = [
     "company_id", "company_name", "domain", "host", "module", "category", "risk", "status",
     "finding", "first_seen_at", "last_seen_at",
     "status_before", "offline_since",      # set while the host is down (status offline) or once retired
+    "fixed_at", "notes", "cve", "technology", "version", "cvss", "kev", "kev_added", "epss",
+    "alive", "waf", "ai_verdict", "ai_reason",
 ]
+AI_VERDICTS = ("confirmed", "public_by_design", "noise")
+_RISK_SORT = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
-async def _findings_export_rows(companies: list[Company]) -> list[dict]:
-    """Tracked findings of the companies' domains. The text is redacted like the
-    chat's: a finding line can quote a secret and a spreadsheet gets forwarded."""
+def _host_search(query: str, known) -> Callable[[str, list[str]], bool]:
+    """The host search of the host list and remediation (frontend hostSearch): "*.acme.com" is
+    its subdomains, a query that is exactly a known host is that host alone, anything else
+    a substring of the asset or the extra texts."""
+    q = (query or "").strip().lower()
+    if not q:
+        return lambda value, extra=(): True
+    if q.startswith("*.") and len(q) > 2:
+        suffix = q[1:]
+        return lambda value, extra=(): value.lower().endswith(suffix)
+    if any(k.lower() == q for k in known):
+        return lambda value, extra=(): value.lower() == q
+    return lambda value, extra=(): q in value.lower() or any(q in x.lower() for x in extra)
+
+
+def _as_list(v) -> list[str]:
+    """A repeatable query parameter (a direct call leaves the Query default)."""
+    return [x for x in v if isinstance(x, str) and x.strip()] if isinstance(v, list) else []
+
+
+async def _findings_export_rows(companies: list[Company], statuses=None, categories=None,
+                                ai=None, asset: str | None = None, host: str | None = None) -> list[dict]:
+    """Tracked findings of the companies' domains, riskiest first. The text is redacted like
+    the chat's: a finding line can quote a secret and a spreadsheet gets forwarded. The
+    optional filters are the remediation view's: statuses, categories, AI verdicts ("none"
+    = not judged) and the asset search."""
     owner = {d.id: (c, d.domain) for c in companies for d in await Domain.filter(company_id=c.id)}
+    qs = Finding.filter(domain_id__in=list(owner))
+    if statuses:
+        qs = qs.filter(status__in=statuses)
+    if categories:
+        qs = qs.filter(category__in=categories)
+    records = await qs
+    if ai:
+        def verdict(f):
+            v = (f.triage or {}).get("verdict")
+            return v if v in AI_VERDICTS else "none"
+        records = [f for f in records if verdict(f) in ai]
+    host = (host or "").strip().lower() if isinstance(host, str) else ""
+    if host:        # exactly that asset, as the remediation view's ?host=
+        records = [f for f in records if (f.host or owner[f.domain_id][1]).lower() == host]
+    if asset:
+        match = _host_search(asset, {(f.host or owner[f.domain_id][1]) for f in records})
+        records = [f for f in records if match(f.host or owner[f.domain_id][1], [owner[f.domain_id][1], f.text or ""])]
+    cve_modules = (VULN_ALERT_MODULE, "frontend_cve")
+    cve_hosts = {(f.host or "").lower() for f in records if f.module in cve_modules and f.host}
+    wafs = await _waf_states(cve_hosts) if cve_hosts else {}
+    alives = await _alive_states(cve_hosts) if cve_hosts else {}
+    fe = {f.id: _frontend_cve_info(f.text) for f in records if f.module == "frontend_cve"}
+    known = {a.cve_id: a for a in await VulnAlert.filter(
+        cve_id__in=sorted({i["cve"] for i in fe.values() if i and i.get("cve")}))} if fe else {}
+    records.sort(key=lambda f: (_RISK_SORT.get(f.risk, 9), f.status != "open", owner[f.domain_id][1], f.text or ""))
     rows: list[dict] = []
-    for f in await Finding.filter(domain_id__in=list(owner)).order_by("domain_id", "id"):
+    for f in records:
         company, apex = owner[f.domain_id]
+        ev = f.evidence or {}
+        cve = {}
+        if f.module == VULN_ALERT_MODULE:
+            cve = {"cve": ev.get("cve"), "technology": ev.get("technology"), "version": ev.get("version"),
+                   "cvss": ev.get("cvss"), "kev": bool(ev.get("exploited")), "kev_added": ev.get("kev_added"),
+                   "epss": ev.get("epss")}
+        elif fe.get(f.id):
+            info, alert = fe[f.id], known.get(fe[f.id].get("cve") or "")
+            cve = {"cve": info.get("cve"), "technology": info.get("technology"), "version": info.get("version"),
+                   "cvss": alert.cvss if alert else None, "kev": bool(alert.kev) if alert else None,
+                   "kev_added": alert.kev_added if alert and alert.kev else None,
+                   "epss": alert.epss if alert else None}
+        host_key = (f.host or "").lower()
+        alive = alives.get(host_key) if cve else None
+        waf = wafs.get(host_key) if cve else None
+        triage_v = f.triage or {}
         rows.append({
             "company_id": company.id, "company_name": company.name, "domain": apex,
             "host": f.host or apex, "module": f.module, "category": f.category, "risk": f.risk,
@@ -7885,6 +7995,18 @@ async def _findings_export_rows(companies: list[Company]) -> list[dict]:
             "last_seen_at": f.last_seen_at.date().isoformat() if f.last_seen_at else "",
             "status_before": f.status_before or "",
             "offline_since": f.offline_since.date().isoformat() if f.offline_since else "",
+            "fixed_at": f.fixed_at.date().isoformat() if f.fixed_at else "",
+            "notes": chat_guardrails.redact_secrets(f.notes or "")[0],
+            "cve": cve.get("cve") or "", "technology": cve.get("technology") or "",
+            "version": cve.get("version") or "",
+            "cvss": cve["cvss"] if cve.get("cvss") is not None else "",
+            "kev": ("true" if cve["kev"] else "false") if cve.get("kev") is not None else "",
+            "kev_added": cve.get("kev_added") or "",
+            "epss": cve["epss"] if cve.get("epss") is not None else "",
+            "alive": _host_status_cell(alive) if alive and alive.get("status") != "unchecked" else "",
+            "waf": (waf or {}).get("status", "") if waf else "",
+            "ai_verdict": triage_v.get("verdict") if triage_v.get("verdict") in AI_VERDICTS else "",
+            "ai_reason": triage_v.get("reason") or "",
         })
     return rows
 
@@ -7894,7 +8016,7 @@ def _findings_export_response(rows: list[dict], fmt: str, filename: str) -> Resp
         return Response(content=json.dumps(rows, ensure_ascii=False, default=str), media_type="application/json",
                         headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=FINDINGS_CSV_COLUMNS)
+    writer = _SafeDictWriter(buf, fieldnames=FINDINGS_CSV_COLUMNS)
     writer.writeheader()
     writer.writerows(rows)
     return _csv_response(buf.getvalue(), f"{filename}.csv")
@@ -7902,19 +8024,37 @@ def _findings_export_response(rows: list[dict], fmt: str, filename: str) -> Resp
 
 @app.get("/api/companies/findings/export", dependencies=[Depends(audit_export("findings"))])
 async def export_all_companies_findings(format: str = Query(default="csv"),
-                                        filters: list[str] = Query(default=[], alias="filter")):
-    """Every tracked finding of every company, one row each. `filter=column:op:value`
-    (repeatable) keeps the matching rows, e.g. `filter=risk:eq:critical&filter=status:eq:open`."""
+                                        filters: list[str] = Query(default=[], alias="filter"),
+                                        status: list[str] = Query(default=[]),
+                                        category: list[str] = Query(default=[]),
+                                        ai: list[str] = Query(default=[]),
+                                        company_id: list[int] = Query(default=[]),
+                                        asset: str | None = Query(default=None),
+                                        host: str | None = Query(default=None)):
+    """Every tracked finding of every company (or of the `company_id`s given), one row each.
+    status / category / ai / asset narrow it as the remediation view does; `filter=column:op:value`
+    (repeatable) keeps the matching rows, e.g. `filter=risk:eq:critical`."""
     if format not in ("csv", "json"):
         raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
     wanted = _parse_filters(filters, FINDINGS_CSV_COLUMNS)
-    rows = _apply_filters(await _findings_export_rows(await Company.all().order_by("name")), wanted)
-    return _findings_export_response(rows, format, _filtered_name("all_findings", wanted))
+    companies = await Company.all().order_by("name")
+    ids = [i for i in company_id if isinstance(i, int)] if isinstance(company_id, list) else []
+    if ids:
+        companies = [c for c in companies if c.id in ids]
+    rows = await _findings_export_rows(companies, _as_list(status), _as_list(category), _as_list(ai),
+                                       asset if isinstance(asset, str) else None, host)
+    narrowed = wanted or _as_list(status) or _as_list(category) or _as_list(ai) or ids or (isinstance(asset, str) and asset) or (isinstance(host, str) and host)
+    return _findings_export_response(_apply_filters(rows, wanted), format, _filtered_name("all_findings", narrowed))
 
 
 @app.get("/api/companies/{company_id}/findings/export", dependencies=[Depends(audit_export("findings"))])
 async def export_company_findings(company_id: int, format: str = Query(default="csv"),
-                                  filters: list[str] = Query(default=[], alias="filter")):
+                                  filters: list[str] = Query(default=[], alias="filter"),
+                                  status: list[str] = Query(default=[]),
+                                  category: list[str] = Query(default=[]),
+                                  ai: list[str] = Query(default=[]),
+                                  asset: str | None = Query(default=None),
+                                  host: str | None = Query(default=None)):
     company = await Company.get_or_none(id=company_id)
     if company is None:
         raise HTTPException(status_code=404, detail="Company not found")
@@ -7922,8 +8062,10 @@ async def export_company_findings(company_id: int, format: str = Query(default="
         raise HTTPException(status_code=400, detail="format must be 'csv' or 'json'")
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", company.name).strip("_") or "company"
     wanted = _parse_filters(filters, FINDINGS_CSV_COLUMNS)
-    rows = _apply_filters(await _findings_export_rows([company]), wanted)
-    return _findings_export_response(rows, format, _filtered_name(f"{safe}_findings", wanted))
+    rows = await _findings_export_rows([company], _as_list(status), _as_list(category), _as_list(ai),
+                                       asset if isinstance(asset, str) else None, host)
+    narrowed = wanted or _as_list(status) or _as_list(category) or _as_list(ai) or (isinstance(asset, str) and asset) or (isinstance(host, str) and host)
+    return _findings_export_response(_apply_filters(rows, wanted), format, _filtered_name(f"{safe}_findings", narrowed))
 
 
 # ── Declarative exports: scans and leaked emails ────────────────────────────────────
@@ -7997,7 +8139,7 @@ def _rows_export_response(rows: list[dict], fmt: str, filename: str, columns: li
         return Response(content=json.dumps(rows, ensure_ascii=False, default=str), media_type="application/json",
                         headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=columns)
+    writer = _SafeDictWriter(buf, fieldnames=columns)
     writer.writeheader()
     writer.writerows(rows)
     return _csv_response(buf.getvalue(), f"{filename}.csv")
@@ -8062,7 +8204,7 @@ async def export_all_companies_assets_summary(format: str = Query(default="csv")
             headers={"Content-Disposition": 'attachment; filename="assets_summary_by_company.json"'},
         )
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=SUMMARY_CSV_COLUMNS)
+    writer = _SafeDictWriter(buf, fieldnames=SUMMARY_CSV_COLUMNS)
     writer.writeheader()
     for row in rows:
         writer.writerow(row)
@@ -8089,7 +8231,7 @@ async def export_all_companies_assets(format: str = Query(default="csv")):
             headers={"Content-Disposition": 'attachment; filename="all_assets.json"'},
         )
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=ALL_ASSETS_CSV_COLUMNS)
+    writer = _SafeDictWriter(buf, fieldnames=ALL_ASSETS_CSV_COLUMNS)
     writer.writeheader()
     for row in rows:
         writer.writerow(row)
@@ -8112,7 +8254,7 @@ async def export_company_assets(company_id: int, format: str = Query(default="cs
             headers={"Content-Disposition": f'attachment; filename="{safe_name}_assets.json"'},
         )
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=ASSETS_CSV_COLUMNS)
+    writer = _SafeDictWriter(buf, fieldnames=ASSETS_CSV_COLUMNS)
     writer.writeheader()
     for row in _assets_csv_rows(payload):
         writer.writerow(row)

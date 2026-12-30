@@ -86,8 +86,12 @@ class HostReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c["host"] for c in data["attack"]["chains"]], [HOST])
 
     async def test_graded_host_renders_whatever_date_type_the_inventory_holds(self):
+        # The grade is the one of its current findings (an open high caps it at C), not the
+        # letter a past scan stored
+        await self.finding("Missing Content-Security-Policy", HOST)
         data = await self.report()
         self.assertEqual(data["host"]["grade"], "C")
+        self.assertEqual(data["summary"]["open"]["high"], 1)
         self.assertTrue(data["host"]["graded_at"])
         self.assertTrue(pdf_report.generate_host_pdf(data).startswith(b"%PDF"))
         self.assertEqual(pdf_report._fmt_day(T0), "2026-01-01")

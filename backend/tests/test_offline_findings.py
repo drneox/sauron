@@ -200,7 +200,8 @@ class ScoreAndReportTests(unittest.TestCase):
         held = next(r for r in rows if r["host"] == "old.example.com")
         self.assertEqual((held["status"], held["status_before"], held["host_status"], held["offline_since"]),
                          ("offline", "open", "down (no_response)", "2026-12-20"))
-        self.assertEqual(list(rows[0])[-3:], ["status_before", "host_status", "offline_since"])
+        # Columns are only ever appended: these three keep their place after the original ones
+        self.assertEqual(list(rows[0])[13:16], ["status_before", "host_status", "offline_since"])
         self.assertEqual(list(rows[0]), main.CVE_CSV_COLUMNS)
 
 
