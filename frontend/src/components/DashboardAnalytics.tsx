@@ -99,9 +99,9 @@ function ScansPerCompany({ rows }: { rows: ScanCount[] }) {
           <thead>
             <tr className="border-b border-dark-800">
               <th className={clsxLeft(th)}>{t('analytics.scans.company')}</th>
-              <th className={th}>{t('analytics.scans.total')}</th>
+              <th className={th} title={t('analytics.scans.totalTitle')}>{t('analytics.scans.total')}</th>
               <th className={th} title={t('analytics.scans.recentTitle')}>{t('analytics.scans.recent')}</th>
-              {kinds.map((k) => <th key={k} className={th}>{t(`analytics.scans.kind.${k}`)}</th>)}
+              {kinds.map((k) => <th key={k} className={th} title={t(`analytics.scans.kindTitle.${k}`)}>{t(`analytics.scans.kind.${k}`)}</th>)}
               <th className={th} title={t('analytics.scans.failedTitle')}>{t('analytics.scans.failed')}</th>
               <th className={th}>{t('analytics.scans.last')}</th>
             </tr>
